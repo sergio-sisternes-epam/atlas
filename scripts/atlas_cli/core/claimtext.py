@@ -27,33 +27,69 @@ def _find_closing_bracket(text: str, start: int) -> int | None:
 
 
 def _find_inline_destination_close(text: str, start: int) -> int | None:
-    """Find the closing parenthesis of a CommonMark inline destination."""
+    """Find the closing parenthesis of a CommonMark inline link."""
     index = start + 1
-    depth = 0
-    angle = False
     if index < len(text) and text[index].isspace():
         while index < len(text) and text[index].isspace():
             index += 1
+
+    if index < len(text) and text[index] == "<":
+        index += 1
+        while index < len(text):
+            if text[index] == "\\":
+                index += 2
+                continue
+            if text[index] == ">":
+                index += 1
+                break
+            if text[index] in "\r\n":
+                return None
+            index += 1
+        else:
+            return None
+    else:
+        depth = 0
+        while index < len(text):
+            char = text[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    return index
+                depth -= 1
+            elif char.isspace() and depth == 0:
+                break
+            index += 1
+
+    while index < len(text) and text[index].isspace():
+        index += 1
+    if index >= len(text):
+        return None
+    if text[index] == ")":
+        return index
+    if text[index] not in "\"'(":
+        return None
+
+    quote = text[index]
+    close_quote = ")" if quote == "(" else quote
+    index += 1
     while index < len(text):
         char = text[index]
         if char == "\\":
             index += 2
             continue
-        if angle:
-            if char == ">":
-                angle = False
+        if char == close_quote:
             index += 1
-            continue
-        if char == "<" and (index == start + 1 or text[index - 1].isspace()):
-            angle = True
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            if depth == 0:
-                return index
-            depth -= 1
+            break
         index += 1
-    return None
+    else:
+        return None
+    while index < len(text) and text[index].isspace():
+        index += 1
+    return index if index < len(text) and text[index] == ")" else None
 
 
 def _replace_inline_links(text: str) -> str:
@@ -80,7 +116,9 @@ def _replace_inline_links(text: str) -> str:
             output.append(text[marker:index + 1])
             index += 1
             continue
-        output.append(text[label_start + 1:close])
+        label = text[label_start + 1:close]
+        label = _replace_inline_links(label)
+        output.append(label)
         index = end + 1
     return "".join(output)
 
@@ -106,6 +144,29 @@ def _strip_inline_links(text: str) -> str:
             continue
         index = end + 1
     return "".join(output)
+
+
+def _inline_link_labels(text: str) -> list[str]:
+    labels: list[str] = []
+    index = 0
+    while index < len(text):
+        label_start = index + 1 if text[index] == "!" and index + 1 < len(text) and text[index + 1] == "[" else index
+        if text[index] != "[" and label_start != index + 1:
+            index += 1
+            continue
+        close = _find_closing_bracket(text, label_start)
+        if close is None or close + 1 >= len(text) or text[close + 1] != "(":
+            index += 1
+            continue
+        end = _find_inline_destination_close(text, close + 1)
+        if end is None:
+            index += 1
+            continue
+        label = text[label_start + 1:close]
+        nested = _inline_link_labels(label)
+        labels.extend(nested or [_replace_inline_links(label).strip()])
+        index = end + 1
+    return labels
 
 
 def _protect_inline_code(text: str, placeholders: dict[str, str]) -> str:
@@ -176,27 +237,75 @@ def normalised_contains(needle: str, haystack: str) -> bool:
     return bool(normalised_needle) and normalised_needle in normalise_claim_text(haystack)
 
 
-_NAV_WORDS = {
-    "back", "next", "previous", "prev", "up", "home", "index", "top",
-    "return", "to", "see", "also", "contents", "toc", "course", "module",
+_NAV_LABELS = {
+    "back", "back to index", "back to top", "next", "previous", "prev",
+    "up", "home", "index", "top", "contents", "table of contents", "toc",
 }
-_NAV_SEPARATORS = re.compile(r"[>\u203a\u00bb/|·•\-→←:]+")
+_LINK_ONLY_SEPARATORS = re.compile(r"^[\s·•|_\-*→←«»><\u203a\u00bb/]*$")
+_BREADCRUMB_SEPARATOR = re.compile(r"^[ \t]*[>\u203a\u00bb/][ \t]*$")
+
+
+def _inline_link_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(text):
+        label_start = index + 1 if text[index] == "!" and index + 1 < len(text) and text[index + 1] == "[" else index
+        if text[index] != "[" and label_start != index + 1:
+            index += 1
+            continue
+        close = _find_closing_bracket(text, label_start)
+        if close is None or close + 1 >= len(text) or text[close + 1] != "(":
+            index += 1
+            continue
+        end = _find_inline_destination_close(text, close + 1)
+        if end is None:
+            index += 1
+            continue
+        spans.append((index, end + 1))
+        index = end + 1
+    return spans
+
+
+def _link_spans(text: str) -> list[tuple[int, int]]:
+    spans = _inline_link_spans(text)
+    spans.extend((match.start(), match.end()) for match in re.finditer(r"!?\[\[[^\]]+\]\]", text))
+    return sorted(spans)
 
 
 def is_navigation_line(line: str) -> bool:
-    """Return whether a line contains only navigation markup/short navigation language."""
-    text = _strip_inline_links(line)
-    text = _WIKILINK.sub("", text)
+    """Conservative navigation test: nav labels or breadcrumb markup only."""
+    text = re.sub(r"^\s*(?:>\s*)+", "", line)
     text = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", text)
-    text = _NAV_SEPARATORS.sub(" ", text)
-    words = re.findall(r"[^\s]+", text)
-    if not words:
-        return True
-    return all(
-        word.strip("[](){}.,;").lower() in _NAV_WORDS
-        or word.strip("[](){}.,;").isdigit()
-        for word in words
-    )
+
+    labels = _inline_link_labels(text)
+    wikilabels = _WIKILINK.findall(text)
+    for group in wikilabels:
+        labels.append(next((part for part in group if part), ""))
+    if not labels:
+        return False
+
+    remaining = _strip_inline_links(text)
+    remaining = _WIKILINK.sub("", remaining)
+    spans = _link_spans(text)
+    if len(spans) >= 2:
+        if text[:spans[0][0]].strip():
+            return False
+        if text[spans[-1][1]:].strip():
+            return False
+        gaps = [
+            text[spans[index][1]:spans[index + 1][0]]
+            for index in range(len(spans) - 1)
+        ]
+        if all(_BREADCRUMB_SEPARATOR.fullmatch(gap) for gap in gaps):
+            return True
+    if not _LINK_ONLY_SEPARATORS.fullmatch(remaining):
+        return False
+
+    for label in labels:
+        normalised = re.sub(r"^[\s«»←→]+|[\s«»←→]+$", "", label, flags=re.I).strip().lower()
+        if normalised not in _NAV_LABELS:
+            return False
+    return True
 
 
 def navigation_only_lines(body: str) -> set[int]:
@@ -260,25 +369,9 @@ def navigation_only_lines(body: str) -> set[int]:
                 break
             end += 1
 
-        run_start = index
-        while run_start < end:
-            if not is_navigation_line(lines[run_start]):
-                run_start += 1
-                continue
-            run_end = run_start
-            while run_end < end and is_navigation_line(lines[run_end]):
-                run_end += 1
-            if run_end - run_start == end - index:
-                result.update(range(run_start + 1, run_end + 1))
-            elif run_end - run_start > 1:
-                result.update(range(run_start + 1, run_end + 1))
-            else:
-                previous = run_start - 1
-                following = run_end
-                if previous >= index and following < end:
-                    if is_navigation_line(lines[previous]) or is_navigation_line(lines[following]):
-                        result.add(run_start + 1)
-            run_start = run_end
+        block = [line.strip() for line in lines[index:end]]
+        if block and all(is_navigation_line(item) for item in block):
+            result.update(range(index + 1, end + 1))
         index = end
     return result
 

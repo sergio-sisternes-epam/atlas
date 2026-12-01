@@ -587,6 +587,14 @@ relates_to:
             "diagram",
         )
         self.assertEqual(
+            normalise_claim_text('[the deployment guide](guide.md "draft) notes")'),
+            "the deployment guide",
+        )
+        self.assertEqual(
+            normalise_claim_text("[![diagram](thumb.png)](full.png)"),
+            "diagram",
+        )
+        self.assertEqual(
             normalise_claim_text('The call is `print("a  b")` now.'),
             'The call is `print("a  b")` now.',
         )
@@ -622,12 +630,31 @@ relates_to:
         nav = "[Previous](a.md)\n[Next](b.md)\n"
         self.assertEqual(normalise_claim_text(evidence_text(nav)), "")
 
+    def test_linked_continuation_and_nested_image_remain_grounded(self) -> None:
+        body = (
+            "The worker sends each production request\n"
+            "[only after approval](approval.md)\n"
+            "through the audited gateway."
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        complete = "The worker sends each production request only after approval through the audited gateway."
+        self.assertTrue(normalised_contains(normalise_claim_text(complete), claim_text))
+        self.assertTrue(atlas_optimise._grounded(normalise_claim_text(complete), {}, body))
+
+        image_body = "The [![diagram](thumb.png)](full.png) shows steady flow."
+        image_claim = normalise_claim_text("The diagram shows steady flow.")
+        self.assertTrue(normalised_contains(image_claim, image_body))
+        self.assertTrue(atlas_optimise._grounded(image_claim, {}, image_body))
+
     def test_navigation_lines_are_excluded_from_claim_and_evidence_text(self) -> None:
         body = (
             "[Previous](a.md) · [Next](b.md)\n"
             "[Back to index](index.md)\n"
-            "[Home](../index.md) > [Course](index.md) > Module 2\n"
             "[[Back]]\n"
+            "\n"
+            "[Home](../index.md) > [Course](index.md) > Module 2\n"
+            "\n"
             "The garden plan keeps water levels steady."
         )
         claims = atlas_optimise._claim_lines(body)
@@ -641,6 +668,34 @@ relates_to:
         self.assertNotIn("Back to index", filtered)
         self.assertIn("garden plan", filtered)
         self.assertFalse(normalised_contains("Back to index", evidence_text(body)))
+
+    def test_navigation_requires_link_only_or_strict_breadcrumb_markup(self) -> None:
+        permission = "only after [security](security.md) / [operations](operations.md) approval."
+        comparison = "[cost](a.md) > [benefit](b.md) in most cases"
+
+        self.assertFalse(is_navigation_line(permission))
+        self.assertFalse(is_navigation_line(comparison))
+
+        evidence = (
+            "The request proceeds "
+            f"{permission}\n"
+            "The choice is "
+            f"{comparison}\n"
+        )
+        claim_text = evidence
+        self.assertIn("security", evidence_text(claim_text))
+        self.assertIn("benefit", evidence_text(claim_text))
+        self.assertTrue(normalised_contains(
+            "The request proceeds only after security / operations approval.",
+            evidence_text(claim_text),
+        ))
+        self.assertFalse(normalised_contains(
+            "The choice is cost-benefit in most cases",
+            evidence_text(claim_text),
+        ))
+
+        self.assertTrue(is_navigation_line("[cost](a.md) / [benefit](b.md)"))
+        self.assertTrue(is_navigation_line("[Previous](a.md) · [Next](b.md)"))
 
     def test_apply_journal_restores_files_and_removes_created_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -700,6 +755,10 @@ relates_to:
             "Use `2**3` and `__init__`.",
             "Run 2**3 and name a__b.",
             "> ![chart](chart.png)\n> [weekly review](review.md)",
+            '[the deployment guide](guide.md "draft) notes")',
+            "[![diagram](thumb.png)](full.png)",
+            "[Previous](a.md) · [Next](b.md)",
+            "[Home](../index.md) > [Course](index.md) > Module 2",
         )
         for sample in samples:
             once = normalise_claim_text(sample)
