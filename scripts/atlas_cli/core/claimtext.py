@@ -290,14 +290,24 @@ def is_navigation_line(line: str) -> bool:
     if len(spans) >= 2:
         if text[:spans[0][0]].strip():
             return False
-        if text[spans[-1][1]:].strip():
-            return False
         gaps = [
             text[spans[index][1]:spans[index + 1][0]]
             for index in range(len(spans) - 1)
         ]
         if all(_BREADCRUMB_SEPARATOR.fullmatch(gap) for gap in gaps):
-            return True
+            tail = text[spans[-1][1]:].strip()
+            if not tail:
+                return True
+            separator = re.match(r"^([>\u203a\u00bb/])[ \t]*(.+)$", tail)
+            if separator:
+                label = separator.group(2).strip()
+                if (
+                    len(label.split()) <= 6
+                    and not re.search(r"[.!?;:,]", label)
+                    and not _link_spans(label)
+                ):
+                    return True
+            return False
     if not _LINK_ONLY_SEPARATORS.fullmatch(remaining):
         return False
 
