@@ -18,6 +18,9 @@ ATLAS = ROOT / "scripts" / "atlas.py"
 OPT = ROOT / "scripts" / "atlas_optimise.py"
 
 sys.path.insert(0, str(ROOT / "scripts"))
+import atlas_optimise  # noqa: E402
+from atlas_cli.core.claimtext import normalise_claim_text  # noqa: E402
+from atlas_cli.core.frontmatter import split_fm, split_fm_v2  # noqa: E402
 from atlas_cli.core.schema import CURRENT_RELEASE  # noqa: E402
 
 
@@ -495,6 +498,133 @@ relates_to:
         self.assertIn(claim, gist.split("---", 2)[-1])
         self.assertNotIn("Words that the bare memory never says", gist)
         self.assertEqual((notes / "bare.md").read_bytes(), parent)
+
+    def test_wrapped_sentence_with_quoted_scalar_plans_applies_and_compiles(self) -> None:
+        root = init_store(self.base)
+        notes = root / "notes"
+        notes.mkdir()
+        (notes / "index.md").write_text("# Notes\n", encoding="utf-8")
+        page(
+            notes / "x.md",
+            "type: document\ntitle: Synthetic garden guide\ncreated: 2026-10-06",
+            "Synthetic garden guide with enough text to remain a valid fixture.",
+        )
+        claim = (
+            "The team's plan: phase 1 stores a carefully wrapped sentence "
+            "with a garden guide for later."
+        )
+        memory_page(
+            notes,
+            "topic.md",
+            description=None,
+            body=(
+                "## Content\n\n"
+                "The team's **plan: phase 1** stores a carefully\n"
+                "wrapped sentence with a [garden guide](x.md) for later. "
+                "A separate sentence follows."
+            ),
+        )
+        planned = run(
+            OPT, "plan", "--root", str(root), "--target", "notes",
+            "--auto-verbatim", "--out-dir", str(self.base / "wrapped-out"), "--json",
+        )
+        self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+        plan_data = json.loads(planned.stdout)
+        fill = next(t for t in tasks(plan_data) if t["kind"] == "missing-gist-fill")
+        self.assertEqual(fill["evidence"]["extract"], claim)
+        self.assertEqual(fill["evidence"]["excerpt_rule"], "first-claim-line")
+        self.assertEqual(fill["class"], "auto")
+        schema = next(t for t in tasks(plan_data) if t["kind"] == "schema-fill")
+        applied = run(
+            OPT, "apply", "--root", str(root), "--target", "notes",
+            "--plan", str(self.base / "wrapped-out" / "plan.json"),
+            "--confirm", schema["id"],
+        )
+        self.assertIn(applied.returncode, (0, 1), applied.stdout + applied.stderr)
+        gist_path = notes / "topic.gist.md"
+        gist = gist_path.read_text(encoding="utf-8")
+        self.assertRegex(gist, r'(?m)^description: "The team\'s plan: phase 1.*"$')
+        parsed, _ = split_fm(gist)
+        self.assertEqual(parsed.get("description"), claim)
+        code, critical = compile_findings(root)
+        self.assertEqual(code, 0)
+        self.assertNotIn("stale_upper_page", critical)
+
+    def test_yaml_scalar_quotes_and_roundtrips_with_both_readers(self) -> None:
+        values = (
+            "plain value",
+            "the team's plan",
+            'say "go"',
+            "plan: phase 1",
+            "heading # value",
+            r"path\name",
+            "- item",
+            "?item",
+        )
+        for version, reader in (("1.0", split_fm), ("2.0", split_fm_v2)):
+            for value in values:
+                with self.subTest(version=version, value=value):
+                    scalar = atlas_optimise._yaml_scalar(value, version)
+                    self.assertIsNotNone(scalar)
+                    parsed, _ = reader(f"---\nk: {scalar}\n---\n")
+                    self.assertEqual(parsed.get("k"), value)
+
+    def test_claim_text_normalises_markup_without_removing_single_underscores(self) -> None:
+        self.assertEqual(
+            normalise_claim_text(
+                "> **Garden** `water` and ![chart](chart.png) with "
+                "[weekly review](review.md)\n> work_id"
+            ),
+            "Garden water and chart with weekly review work_id",
+        )
+
+    def test_oversized_related_component_splits_and_apply_rejects_hand_edited_task(self) -> None:
+        root = init_store(self.base)
+        notes = root / "notes"
+        for index in range(8):
+            relates = ""
+            if index < 7:
+                relates = (
+                    f"relates_to:\n"
+                    f"  - path: notes/page-{index + 1}.md\n"
+                    "    kind: related\n"
+                )
+            memory_page(
+                notes,
+                f"page-{index}.md",
+                description=LONG,
+                body="## Content\n\nThe page records a clear claim with enough useful text.",
+            )
+            path = notes / f"page-{index}.md"
+            text = path.read_text(encoding="utf-8")
+            text = text.replace("created: 2026-10-06\n", "created: 2026-10-06\n" + relates)
+            path.write_text(text, encoding="utf-8")
+        planned = run(
+            OPT, "plan", "--root", str(root), "--target", "notes",
+            "--out-dir", str(self.base / "cluster-out"), "--json",
+        )
+        self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+        plan_data = json.loads(planned.stdout)
+        fills = [t for t in tasks(plan_data) if t["kind"] == "missing-gist-fill"]
+        self.assertEqual(len(fills), 8)
+        self.assertTrue(all(len(t["evidence"]["parents"]) == 1 for t in fills))
+        self.assertTrue(all(t["evidence"]["cluster_split"] == "oversized" for t in fills))
+
+        forged = fills[0]
+        forged["evidence"]["parents"] = [f"notes/page-{index}.md" for index in range(6)]
+        forged["hashes"].update({
+            key: hashlib.sha256((root / key).read_bytes()).hexdigest()
+            for key in forged["evidence"]["parents"]
+        })
+        forged["paths"] = [forged["evidence"]["new_path"], *forged["evidence"]["parents"]]
+        plan_path = self.base / "cluster-out" / "plan.json"
+        plan_path.write_text(json.dumps(plan_data), encoding="utf-8")
+        refused = run(
+            OPT, "apply", "--root", str(root), "--target", "notes",
+            "--plan", str(plan_path), "--confirm", forged["id"],
+        )
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("cluster limit", refused.stdout + refused.stderr)
 
     def test_empty_parent_is_handoff_and_residual_does_not_fail(self) -> None:
         root = init_store(self.base)

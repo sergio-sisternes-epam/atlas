@@ -2,6 +2,10 @@
 
 ## Unreleased (targets 0.14.0)
 
+- Fixed wrapped gist claims: compile and optimise now match exactly after
+  whitespace and common Markdown markup normalisation; optimise extracts
+  whole first sentences, verifies quoted scalars with the store reader, and
+  splits fill clusters larger than five into recorded singletons.
 - Fixed structure cue checks for wrapped list items, fenced examples, and HTML comments.
 - Added SGM (Schema, Gist, Memory) index-cue guidance and memory-page recall
   receipt rules. Optimise writes schema cues at the top of folder indexes.

@@ -1629,9 +1629,8 @@ def main() -> int:
             f"exit={code} critical={payload.get('critical')}",
         )
 
-        # A non-empty gist description must be an exact substring of its memory
-        # parent. N>1 shared gists pass when at least one derived_from parent
-        # still contains that substring.
+        # A non-empty gist description must occur in a memory parent after
+        # whitespace and common Markdown markup normalisation.
         d = beta3_store("stale-upper-page")
         write_index(d / "notes")
         write_page(d / "notes" / "memory.memory.md", "memory", body="The underlying claim was changed.")
@@ -1644,7 +1643,7 @@ def main() -> int:
         write_page(d / "notes" / "s.schema.md", "schema", [{"path": "notes/g1.gist.md", "kind": "related"}])
         code, payload = run_json(["compile", "--root", str(d), "--json"])
         check(
-            "stale_upper_page: changed memory claim fails exact description check",
+            "stale_upper_page: changed memory claim fails description check",
             code != 0 and "stale_upper_page" in findings_by_id(payload, "critical"),
             f"exit={code} critical={payload.get('critical')}",
         )
@@ -1657,6 +1656,67 @@ def main() -> int:
         check(
             "stale_upper_page: exact claim in memory body passes",
             code == 0 and "stale_upper_page" not in findings_by_id(payload, "critical"),
+            f"exit={code} critical={payload.get('critical')}",
+        )
+
+        wrapped = beta3_store("stale-upper-page-wrapped")
+        write_index(wrapped / "notes")
+        write_page(
+            wrapped / "notes" / "guide.md",
+            "document",
+            body="Synthetic garden guide, included only as the target of the sample link.",
+        )
+        wrapped_claim = (
+            "The garden plan keeps water levels steady with a weekly review."
+        )
+        write_page(
+            wrapped / "notes" / "memory.memory.md",
+            "memory",
+            body=(
+                "The garden plan keeps **water levels** steady with a\n"
+                "weekly [review](guide.md). More unrelated prose follows."
+            ),
+        )
+        write_page(
+            wrapped / "notes" / "g1.gist.md",
+            "gist",
+            [{"path": "notes/memory.memory.md", "kind": "derived_from"}],
+            description=wrapped_claim,
+        )
+        write_page(
+            wrapped / "notes" / "s.schema.md",
+            "schema",
+            [{"path": "notes/g1.gist.md", "kind": "related"}],
+        )
+        code, payload = run_json(["compile", "--root", str(wrapped), "--json"])
+        check(
+            "stale_upper_page: wrapped bold and linked sentence passes",
+            code == 0 and "stale_upper_page" not in findings_by_id(payload, "critical"),
+            f"exit={code} critical={payload.get('critical')}",
+        )
+
+        reordered = beta3_store("stale-upper-page-reordered")
+        write_index(reordered / "notes")
+        write_page(
+            reordered / "notes" / "memory.memory.md",
+            "memory",
+            body="Gardens need water every day.\n\nIn spring, the plants wake up.",
+        )
+        write_page(
+            reordered / "notes" / "g1.gist.md",
+            "gist",
+            [{"path": "notes/memory.memory.md", "kind": "derived_from"}],
+            description="Water gardens in spring.",
+        )
+        write_page(
+            reordered / "notes" / "s.schema.md",
+            "schema",
+            [{"path": "notes/g1.gist.md", "kind": "related"}],
+        )
+        code, payload = run_json(["compile", "--root", str(reordered), "--json"])
+        check(
+            "stale_upper_page: reordered claims across paragraphs fail",
+            code != 0 and "stale_upper_page" in findings_by_id(payload, "critical"),
             f"exit={code} critical={payload.get('critical')}",
         )
 
