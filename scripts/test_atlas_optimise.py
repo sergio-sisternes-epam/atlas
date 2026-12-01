@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 ATLAS = ROOT / "scripts" / "atlas.py"
@@ -523,7 +524,46 @@ relates_to:
         parsed, _ = split_fm(gist)
         self.assertEqual(parsed.get("description"), claim)
         code, critical = compile_findings(root)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, critical)
+        self.assertNotIn("stale_upper_page", critical)
+
+    def test_wrapped_code_span_extract_plans_applies_and_compiles(self) -> None:
+        root = init_store(self.base)
+        notes = root / "notes"
+        notes.mkdir()
+        (notes / "index.md").write_text("# Notes\n", encoding="utf-8")
+        claim = "The retry gate requires `count > 0` before sending another request."
+        memory_page(
+            notes,
+            "topic.md",
+            description=None,
+            body=(
+                "## Content\n\n"
+                "The retry gate requires `count >\n"
+                "0` before sending another request.\n"
+                "A separate sentence follows."
+            ),
+        )
+        out = self.base / "wrapped-code-out"
+        planned = run(
+            OPT, "plan", "--root", str(root), "--target", "notes",
+            "--auto-verbatim", "--out-dir", str(out), "--json",
+        )
+        self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+        plan_data = json.loads(planned.stdout)
+        fill = next(t for t in tasks(plan_data) if t["kind"] == "missing-gist-fill")
+        self.assertEqual(fill["evidence"]["extract"], claim)
+        schema = next(t for t in tasks(plan_data) if t["kind"] == "schema-fill")
+        applied = run(
+            OPT, "apply", "--root", str(root), "--target", "notes",
+            "--plan", str(out / "plan.json"),
+            "--confirm", schema["id"],
+        )
+        self.assertIn(applied.returncode, (0, 1), applied.stdout + applied.stderr)
+        parsed, _ = split_fm((notes / "topic.gist.md").read_text(encoding="utf-8"))
+        self.assertEqual(parsed.get("description"), claim)
+        code, critical = compile_findings(root)
+        self.assertEqual(code, 0, critical)
         self.assertNotIn("stale_upper_page", critical)
 
     def test_yaml_scalar_quotes_and_roundtrips_with_both_readers(self) -> None:
@@ -661,11 +701,13 @@ relates_to:
         claim_text = "\n".join(claim["text"] for claim in claims)
         self.assertIn("garden plan", claim_text)
         self.assertNotIn("Previous", claim_text)
+        self.assertNotIn("Module 2", claim_text)
         self.assertTrue(is_navigation_line("[Back to index](index.md)"))
         self.assertTrue(is_navigation_line("[[Back]]"))
         filtered = evidence_text(body)
         self.assertNotIn("Previous", filtered)
         self.assertNotIn("Back to index", filtered)
+        self.assertNotIn("Module 2", filtered)
         self.assertIn("garden plan", filtered)
         self.assertFalse(normalised_contains("Back to index", evidence_text(body)))
 
@@ -675,6 +717,15 @@ relates_to:
 
         self.assertFalse(is_navigation_line(permission))
         self.assertFalse(is_navigation_line(comparison))
+        self.assertTrue(is_navigation_line(
+            "[Home](../index.md) > [Course](index.md) > Module 2"
+        ))
+        self.assertFalse(is_navigation_line(
+            "[cost](a.md) > [benefit](b.md) in most cases"
+        ))
+        self.assertFalse(is_navigation_line(
+            "[Home](../index.md) > [Course](index.md) > Module 2 has an extra sentence."
+        ))
 
         evidence = (
             "The request proceeds "
@@ -713,6 +764,21 @@ relates_to:
             self.assertFalse(created.exists())
             self.assertFalse(created.parent.exists())
         self.assertIn("Back to index", "[Back to index](index.md)")
+
+    def test_apply_journal_reports_monkeypatched_restore_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            original = root / "existing.md"
+            original.write_text("before", encoding="utf-8")
+            journal = atlas_optimise._ApplyJournal(root)
+            journal.write(original, "after")
+            with patch.object(Path, "write_bytes", autospec=True,
+                              side_effect=OSError("restore denied")):
+                with self.assertRaises(atlas_optimise.Refusal) as caught:
+                    journal.rollback()
+            self.assertIn("rollback incomplete", str(caught.exception))
+            self.assertIn(str(original.resolve()), str(caught.exception))
+            self.assertEqual(journal.failed_paths, [str(original.resolve())])
 
     def test_sentence_boundaries_ignore_code_abbreviations_and_nested_fences(self) -> None:
         claims = atlas_optimise._claim_lines(
@@ -975,6 +1041,29 @@ relates_to:
         forced = run(OPT, "apply", "--root", str(root), "--target", "notes", "--plan", str(self.base / "out" / "plan.json"))
         self.assertEqual(forced.returncode, 2)
         self.assertFalse((root / "notes" / "secret.gist.md").exists())
+
+    def test_security_scan_catches_split_and_link_destination_secrets(self) -> None:
+        root = init_store(self.base)
+        memory_page(
+            root / "notes",
+            "split-secret.md",
+            description=None,
+            body="## Content\n\nThe credential is ghp_\nAAAAAAAAAAAAAAAAAAAA for this synthetic page.",
+        )
+        memory_page(
+            root / "notes",
+            "linked-secret.md",
+            description=None,
+            body="## Content\n\nRead [AKIAIOSFODNN7EXAMPLE](guide.md) for the synthetic setup.",
+        )
+        planned = run(
+            OPT, "plan", "--root", str(root), "--target", "notes",
+            "--out-dir", str(self.base / "secret-normalised-out"), "--json",
+        )
+        data = json.loads(planned.stdout)
+        by_id = {t["id"]: t for t in tasks(data)}
+        self.assertEqual(by_id["missing-gist-fill:notes/split-secret.md"]["class"], "blocked")
+        self.assertEqual(by_id["missing-gist-fill:notes/linked-secret.md"]["class"], "blocked")
 
     def test_modes_and_cost_ceiling(self) -> None:
         root = init_store(self.base)

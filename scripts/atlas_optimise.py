@@ -647,20 +647,36 @@ def _parents_with_gist(store: Store) -> dict[str, list[str]]:
 
 def _scan_findings(text: str) -> list[dict]:
     findings = []
-    for rule, pattern in SECRET_RULES:
-        if text and pattern.search(text):
-            findings.append({"class": "secret", "severity": "high", "rule": rule, "type": "secret"})
-    for rule, pattern in PII_RULES:
-        if text and pattern.search(text):
-            findings.append({"class": "pii", "severity": "high", "rule": rule, "type": "pii"})
-    for rule, pattern in MEDIUM_RULES:
-        if text and pattern.search(text):
-            findings.append({
-                "class": "booking",
-                "severity": "medium",
-                "rule": rule,
-                "type": "booking_manage_reference",
-            })
+    scan_texts = (
+        text,
+        normalise_claim_text(text),
+        re.sub(r"[\r\n]+", "", text),
+    ) if text else ()
+    seen = set()
+    for scan_text in scan_texts:
+        for rule, pattern in SECRET_RULES:
+            if scan_text and pattern.search(scan_text):
+                key = ("secret", rule)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({"class": "secret", "severity": "high", "rule": rule, "type": "secret"})
+        for rule, pattern in PII_RULES:
+            if scan_text and pattern.search(scan_text):
+                key = ("pii", rule)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({"class": "pii", "severity": "high", "rule": rule, "type": "pii"})
+        for rule, pattern in MEDIUM_RULES:
+            if scan_text and pattern.search(scan_text):
+                key = ("booking", rule)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({
+                        "class": "booking",
+                        "severity": "medium",
+                        "rule": rule,
+                        "type": "booking_manage_reference",
+                    })
     return findings
 
 
@@ -894,6 +910,17 @@ def _evidence_pack(store: Store, parent_key: str) -> dict:
         excerpt_rule = "first-claim-line"
         sufficient = True
         reason = "first claim line"
+    if extract:
+        existing = {(item.get("class"), item.get("rule")) for item in findings}
+        for item in _scan_findings(extract):
+            key = (item.get("class"), item.get("rule"))
+            if key not in existing:
+                item.setdefault("path", parent_key)
+                item.setdefault("page_type", store.ptype(parent_key))
+                findings.append(item)
+                existing.add(key)
+    blocked = any(item["severity"] in ("critical", "high") for item in findings)
+    medium = any(item.get("rule") == "booking_manage_reference" for item in findings)
     prose = _gist_body_prose(extract, [item["text"] for item in claims]) if extract else None
     if sufficient and (prose is None or _yaml_scalar(extract or "", store.version) is None):
         sufficient = False
@@ -2125,6 +2152,7 @@ class _ApplyJournal:
         self.root = root.resolve()
         self.originals: dict[Path, bytes | None] = {}
         self.created_dirs: list[Path] = []
+        self.failed_paths: list[str] = []
 
     def record(self, path: Path) -> None:
         path = path.resolve(strict=False)
@@ -2157,6 +2185,7 @@ class _ApplyJournal:
             path.unlink()
 
     def rollback(self) -> int:
+        successful = 0
         for path in reversed(list(self.originals)):
             original = self.originals[path]
             try:
@@ -2166,8 +2195,21 @@ class _ApplyJournal:
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(original)
-            except OSError:
+                successful += 1
+            except (OSError, PermissionError):
+                self.failed_paths.append(str(path))
+        for directory in reversed(self.created_dirs):
+            try:
+                directory.rmdir()
+            except (OSError, PermissionError):
                 pass
+        if self.failed_paths:
+            failed = ", ".join(sorted(self.failed_paths))
+            raise Refusal(
+                f"rollback incomplete; failed paths: {failed}; "
+                f"rolled back {successful} path(s)"
+            )
+        return successful
         for directory in reversed(self.created_dirs):
             try:
                 directory.rmdir()
@@ -2798,7 +2840,10 @@ def apply_plan(root: Path, target: str, plan: dict, include_opt_in: bool, confir
             root, target, [], enforce_ceiling=False, **options,
         )
     except Exception as exc:
-        rolled_back = journal.rollback()
+        try:
+            rolled_back = journal.rollback()
+        except Refusal as rollback_error:
+            raise Refusal(f"{exc}; {rollback_error}") from exc
         raise Refusal(f"{exc}; rolled back {rolled_back} path(s)") from exc
     finally:
         _ACTIVE_APPLY_JOURNAL = None
