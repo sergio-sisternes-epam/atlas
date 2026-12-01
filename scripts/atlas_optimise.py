@@ -41,6 +41,7 @@ from atlas_cli.commands.validate import GIST_PARENT_TYPES, MISSING_GIST_TYPES  #
 from atlas_cli.core.claimtext import (  # noqa: E402
     evidence_text,
     is_navigation_line,
+    navigation_only_lines,
     normalise_claim_text,
     normalised_contains,
 )
@@ -729,6 +730,7 @@ def _claim_lines(body: str) -> list[dict]:
     fence_char = ""
     fence_length = 0
     in_comment = False
+    nav_lines = navigation_only_lines(body)
 
     def flush() -> None:
         nonlocal current, current_line, current_section
@@ -746,7 +748,7 @@ def _claim_lines(body: str) -> list[dict]:
 
     for number, line in enumerate(body.splitlines(), 1):
         raw = line.strip()
-        if is_navigation_line(raw):
+        if number in nav_lines:
             flush()
             continue
         opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
@@ -810,12 +812,13 @@ def _plain_description(store: Store, key: str) -> str | None:
     parsed = _fm_lines(path.read_text(encoding="utf-8", errors="replace"))
     if parsed is None or _single_line_value(parsed[0], "description") is None:
         return None
-    return re.sub(r"\s+", " ", desc).strip()
+    return desc
 
 
 def _yaml_scalar(value: str, schema_version: str = "1.0") -> str | None:
-    """One-line scalar verified with the frontmatter reader for this store."""
-    value = re.sub(r"\s+", " ", value).strip()
+    """One-line scalar verified with the frontmatter reader without changing value."""
+    if "\n" in value or "\r" in value:
+        return None
     if not value:
         return None
     plain = False
@@ -880,7 +883,7 @@ def _evidence_pack(store: Store, parent_key: str) -> dict:
     sufficient = False
     reason = "insufficient evidence: no plain description and no claim sentences"
     if description:
-        extract = description
+        extract = normalise_claim_text(description)
         extract_kind = "description"
         excerpt_rule = "parent-description"
         sufficient = True

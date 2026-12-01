@@ -606,6 +606,51 @@ relates_to:
         once = normalise_claim_text("Use ``two`ticks`` and `__init__`.")
         self.assertEqual(normalise_claim_text(once), once)
 
+    def test_commonmark_destinations_and_verbatim_code_spans(self) -> None:
+        self.assertEqual(
+            normalise_claim_text("[the guide](docs/guide_(latest).md)"),
+            "the guide",
+        )
+        self.assertEqual(
+            normalise_claim_text("![diagram](images/a_(draft).png \"Diagram\")"),
+            "diagram",
+        )
+        self.assertEqual(
+            normalise_claim_text('The call is `print("a  b")` now.'),
+            'The call is `print("a  b")` now.',
+        )
+        self.assertFalse(normalised_contains(
+            'print("a b")',
+            'The call is `print("a  b")` now.',
+        ))
+
+    def test_yaml_scalar_preserves_content_but_rejects_newlines(self) -> None:
+        value = "Garden  plan"
+        scalar = atlas_optimise._yaml_scalar(value)
+        self.assertIsNotNone(scalar)
+        parsed, _ = split_fm(f"---\nk: {scalar}\n---\n")
+        self.assertEqual(parsed.get("k"), value)
+        self.assertIsNone(atlas_optimise._yaml_scalar("two\nlines"))
+        self.assertIsNone(atlas_optimise._yaml_scalar("two\r\nlines"))
+
+    def test_navigation_filter_is_block_aware(self) -> None:
+        body = (
+            "The worker sends each production request\n"
+            "[only after approval](approval.md)\n"
+            "through the audited gateway."
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertIn("only after approval", normalise_claim_text(claim_text))
+        self.assertFalse(normalised_contains(
+            "The worker sends each production request through the audited gateway.",
+            claim_text,
+        ))
+        self.assertIn("only after approval", normalise_claim_text(evidence_text(body)))
+
+        nav = "[Previous](a.md)\n[Next](b.md)\n"
+        self.assertEqual(normalise_claim_text(evidence_text(nav)), "")
+
     def test_navigation_lines_are_excluded_from_claim_and_evidence_text(self) -> None:
         body = (
             "[Previous](a.md) · [Next](b.md)\n"
