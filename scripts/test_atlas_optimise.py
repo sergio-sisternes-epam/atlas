@@ -19,7 +19,7 @@ OPT = ROOT / "scripts" / "atlas_optimise.py"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import atlas_optimise  # noqa: E402
-from atlas_cli.core.claimtext import normalise_claim_text  # noqa: E402
+from atlas_cli.core.claimtext import normalise_claim_text, normalised_contains  # noqa: E402
 from atlas_cli.core.frontmatter import split_fm, split_fm_v2  # noqa: E402
 from atlas_cli.core.schema import CURRENT_RELEASE  # noqa: E402
 
@@ -568,6 +568,13 @@ relates_to:
                     self.assertIsNotNone(scalar)
                     parsed, _ = reader(f"---\nk: {scalar}\n---\n")
                     self.assertEqual(parsed.get("k"), value)
+        double_only = atlas_optimise._yaml_scalar('say "go"', "1.0")
+        self.assertEqual(double_only, "'say \"go\"'")
+        both_quotes = atlas_optimise._yaml_scalar('say "go" and \'stop\'', "1.0")
+        self.assertEqual(both_quotes, '"say "go" and \'stop\'"')
+        self.assertEqual(normalise_claim_text("Use `2**3` in code."), "Use 2**3 in code.")
+        self.assertFalse(normalised_contains("23", "Use `2**3` in code"))
+        self.assertTrue(normalised_contains("2**3", "Use `2**3` in code"))
 
     def test_claim_text_normalises_markup_without_removing_single_underscores(self) -> None:
         self.assertEqual(
@@ -576,6 +583,21 @@ relates_to:
                 "[weekly review](review.md)\n> work_id"
             ),
             "Garden water and chart with weekly review work_id",
+        )
+        self.assertEqual(normalise_claim_text("Use `2**3` and `__init__`."), "Use 2**3 and __init__.")
+        self.assertEqual(normalise_claim_text("Run 2**3 and name a__b."), "Run 2**3 and name a__b.")
+        self.assertEqual(normalise_claim_text("The **garden** plan uses __steady__ flow."),
+                         "The garden plan uses steady flow.")
+
+    def test_numbered_claim_extract_keeps_full_sentence(self) -> None:
+        claims = atlas_optimise._claim_lines(
+            "## Content\n\n1. The garden plan keeps water levels steady with a weekly review.\n"
+            "   It also records the next check."
+        )
+        self.assertTrue(claims)
+        self.assertEqual(
+            claims[0]["text"],
+            "The garden plan keeps water levels steady with a weekly review.",
         )
 
     def test_oversized_related_component_splits_and_apply_rejects_hand_edited_task(self) -> None:

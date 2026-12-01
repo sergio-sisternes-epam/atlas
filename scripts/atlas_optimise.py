@@ -55,7 +55,7 @@ from atlas_cli.core.schema import (  # noqa: E402
 )
 
 MD_LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)((?:\s+[^)]*)?)\)")
-LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 ATLAS_URI = re.compile(r"atlas://\S+")
 REMOTE_PREFIXES = ("http://", "https://", "mailto:", "atlas://", "#")
 LAYER_SUFFIX = {"gist": ".gist.md", "schema": ".schema.md", "memory": ".memory.md"}
@@ -659,7 +659,7 @@ def _scan_findings(text: str) -> list[dict]:
 
 
 def _claim_prose(line: str) -> str:
-    text = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", line.strip())
+    text = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line.strip())
     text = re.sub(r"\[\[[^\]]+\]\]", "", text)
     return normalise_claim_text(text)
 
@@ -680,7 +680,8 @@ def _claim_lines(body: str) -> list[dict]:
         if not current:
             return
         if current_section not in BOILERPLATE_SECTIONS:
-            logical = normalise_claim_text(" ".join(current))
+            logical_line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", " ".join(current).strip())
+            logical = normalise_claim_text(logical_line)
             sentence = re.search(r"[.!?](?=\s|$)", logical)
             extract = logical[: sentence.end()] if sentence else logical
             if len(_claim_prose(extract)) >= MIN_CLAIM_CHARS:
@@ -761,6 +762,8 @@ def _yaml_scalar(value: str, schema_version: str = "1.0") -> str | None:
         scalar = value
     elif str(schema_version).strip() == "2.0":
         scalar = json.dumps(value, ensure_ascii=False)
+    elif '"' in value and "'" not in value:
+        scalar = f"'{value}'"
     else:
         scalar = f'"{value}"'
     frontmatter = f"---\nk: {scalar}\n---\n"
