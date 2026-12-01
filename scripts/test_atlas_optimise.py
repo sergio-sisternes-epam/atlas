@@ -634,6 +634,35 @@ relates_to:
         self.assertEqual(normalise_claim_text("The **garden** plan uses __steady__ flow."),
                          "The garden plan uses steady flow.")
 
+    def test_blockquote_stripping_preserves_fences_and_inline_code(self) -> None:
+        fenced = (
+            "```sql\n"
+            "> SELECT count > 0;\n"
+            "```\n"
+        )
+        self.assertEqual(
+            normalise_claim_text(fenced),
+            "```sql > SELECT count > 0; ```",
+        )
+        self.assertEqual(
+            normalise_claim_text("`> 0;`"),
+            "`> 0;`",
+        )
+        self.assertEqual(
+            normalise_claim_text("> `> 0;`"),
+            "`> 0;`",
+        )
+        self.assertTrue(atlas_optimise._grounded(
+            "SELECT count > 0;",
+            {},
+            fenced,
+        ))
+        self.assertFalse(atlas_optimise._grounded(
+            "SELECT count 0;",
+            {},
+            fenced,
+        ))
+
     def test_commonmark_inline_code_spans_keep_exact_delimiters_and_literal_markup(self) -> None:
         self.assertEqual(
             normalise_claim_text("``` `` before `__init__` after `` ```"),
@@ -854,6 +883,8 @@ relates_to:
             "[![diagram](thumb.png)](full.png)",
             "[Previous](a.md) · [Next](b.md)",
             "[Home](../index.md) > [Course](index.md) > Module 2",
+            "```sql\n> SELECT count > 0;\n```",
+            "> `> 0;`",
         )
         for sample in samples:
             once = normalise_claim_text(sample)

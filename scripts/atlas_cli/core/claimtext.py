@@ -216,9 +216,99 @@ def _protect_inline_code(text: str, placeholders: dict[str, str]) -> str:
     return "".join(output)
 
 
+def _strip_blockquote_prefixes(text: str) -> str:
+    """Strip blockquote prefixes outside fenced blocks and inline code spans."""
+    fence_protected = [False] * len(text)
+    in_fence = False
+    fence_char = ""
+    fence_length = 0
+
+    offset = 0
+    for line_with_end in text.splitlines(keepends=True):
+        line = line_with_end.rstrip("\r\n")
+        candidate = line
+        prefix = _BLOCKQUOTE_LINE.match(candidate)
+        if prefix:
+            candidate = candidate[prefix.end():]
+
+        if in_fence:
+            fence_protected[offset:offset + len(line_with_end)] = [True] * len(line_with_end)
+            closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", candidate)
+            if (closing and closing.group(1)[0] == fence_char
+                    and len(closing.group(1)) >= fence_length):
+                in_fence = False
+                fence_char = ""
+                fence_length = 0
+        else:
+            opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", candidate)
+            if opening:
+                fence_char = opening.group(1)[0]
+                fence_length = len(opening.group(1))
+                in_fence = True
+                fence_protected[offset:offset + len(line_with_end)] = [True] * len(line_with_end)
+
+        offset += len(line_with_end)
+
+    inline_protected = fence_protected.copy()
+    index = 0
+    while index < len(text):
+        if inline_protected[index] or text[index] != "`":
+            index += 1
+            continue
+
+        opening_end = index
+        while opening_end < len(text) and text[opening_end] == "`":
+            opening_end += 1
+        opening_length = opening_end - index
+
+        search = opening_end
+        closing_end = None
+        while search < len(text):
+            if fence_protected[search]:
+                search += 1
+                continue
+            next_tick = text.find("`", search)
+            if next_tick == -1:
+                break
+            if fence_protected[next_tick]:
+                search = next_tick + 1
+                continue
+            run_end = next_tick
+            while run_end < len(text) and text[run_end] == "`":
+                run_end += 1
+            if run_end - next_tick == opening_length:
+                closing_end = run_end
+                break
+            search = run_end
+
+        if closing_end is None:
+            index = opening_end
+            continue
+
+        inline_protected[index:closing_end] = [True] * (closing_end - index)
+        index = closing_end
+
+    output: list[str] = []
+    offset = 0
+    for line_with_end in text.splitlines(keepends=True):
+        line = line_with_end.rstrip("\r\n")
+        newline = line_with_end[len(line):]
+        if not any(fence_protected[offset:offset + len(line)]):
+            match = _BLOCKQUOTE_LINE.match(line)
+            if match and not inline_protected[offset + match.start()]:
+                line = line[match.end():]
+        output.append(line + newline)
+        offset += len(line_with_end)
+
+    if not text or text.endswith(("\n", "\r")):
+        return "".join(output)
+    return "".join(output)
+
+
 def normalise_claim_text(text: str) -> str:
     """Return deterministic, idempotent plain text for exact gist claims."""
-    text = _BLOCKQUOTE_LINE.sub("", text)
+
+    text = _strip_blockquote_prefixes(text)
 
     placeholders: dict[str, str] = {}
     text = _protect_inline_code(text, placeholders)
