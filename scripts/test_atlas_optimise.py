@@ -572,7 +572,7 @@ relates_to:
         self.assertEqual(double_only, "'say \"go\"'")
         both_quotes = atlas_optimise._yaml_scalar('say "go" and \'stop\'', "1.0")
         self.assertEqual(both_quotes, '"say "go" and \'stop\'"')
-        self.assertEqual(normalise_claim_text("Use `2**3` in code."), "Use 2**3 in code.")
+        self.assertEqual(normalise_claim_text("Use `2**3` in code."), "Use `2**3` in code.")
         self.assertFalse(normalised_contains("23", "Use `2**3` in code"))
         self.assertTrue(normalised_contains("2**3", "Use `2**3` in code"))
 
@@ -582,12 +582,48 @@ relates_to:
                 "> **Garden** `water` and ![chart](chart.png) with "
                 "[weekly review](review.md)\n> work_id"
             ),
-            "Garden water and chart with weekly review work_id",
+            "Garden `water` and chart with weekly review work_id",
         )
-        self.assertEqual(normalise_claim_text("Use `2**3` and `__init__`."), "Use 2**3 and __init__.")
+        self.assertEqual(normalise_claim_text("Use `2**3` and `__init__`."), "Use `2**3` and `__init__`.")
         self.assertEqual(normalise_claim_text("Run 2**3 and name a__b."), "Run 2**3 and name a__b.")
         self.assertEqual(normalise_claim_text("The **garden** plan uses __steady__ flow."),
                          "The garden plan uses steady flow.")
+
+    def test_claim_text_is_idempotent_across_tricky_samples(self) -> None:
+        samples = (
+            "> The retry gate requires `count` > 0 before another request.",
+            "**water\nlevels**",
+            "`[weekly review](review.md)`",
+            "`__version__`",
+            "**see `cfg` now**",
+            "Use `2**3` and `__init__`.",
+            "Run 2**3 and name a__b.",
+            "> ![chart](chart.png)\n> [weekly review](review.md)",
+        )
+        for sample in samples:
+            once = normalise_claim_text(sample)
+            with self.subTest(sample=sample):
+                self.assertEqual(normalise_claim_text(once), once)
+
+    def test_code_spans_and_wrapped_emphasis_extract_without_grounding_drift(self) -> None:
+        body = (
+            "> The retry gate requires `count` > 0 before sending another request.\n"
+            "\n"
+            "**water\nlevels** are kept steady.\n"
+            "\n"
+            "Literal `[weekly review](review.md)` and `__version__` stay intact.\n"
+            "\n"
+            "**see `cfg` now**"
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertIn("`count` > 0", normalise_claim_text(
+            "The retry gate requires `count` > 0 before sending another request."
+        ))
+        self.assertIn("water levels", claim_text)
+        self.assertIn("`[weekly review](review.md)`", claim_text)
+        self.assertIn("`__version__`", claim_text)
+        self.assertIn("see `cfg` now", claim_text)
 
     def test_numbered_claim_extract_keeps_full_sentence(self) -> None:
         claims = atlas_optimise._claim_lines(
