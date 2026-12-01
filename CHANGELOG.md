@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.3 - 2026-12-01
+
+### Fixed
+
+- Test fixtures build the AWS documentation example access key id at runtime
+  rather than containing the literal. There is no runtime or CLI behaviour
+  change; 0.13.2 remains unchanged as tagged.
+
 ## 0.13.2 - 2026-12-01
 
 ### Fixed

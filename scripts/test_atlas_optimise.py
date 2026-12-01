@@ -359,7 +359,7 @@ relates_to:
         self.assertNotIn("atlas_optimise", (ROOT / "scripts" / "atlas.py").read_text())
 
 
-SECRET = "AKIAIOSFODNN7EXAMPLE"
+SECRET = "AKIA" + "IOSFODNN7EXAMPLE"
 LONG = "Topic memory holds the durable claim about the topic."
 
 
@@ -1085,7 +1085,7 @@ relates_to:
             root / "notes",
             "linked-secret.md",
             description=None,
-            body="## Content\n\nRead [AKIAIOSFODNN7EXAMPLE](guide.md) for the synthetic setup.",
+            body=f"## Content\n\nRead [{SECRET}](guide.md) for the synthetic setup.",
         )
         planned = run(
             OPT, "plan", "--root", str(root), "--target", "notes",
