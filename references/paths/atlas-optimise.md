@@ -110,18 +110,21 @@ not a refusal and does not fail the run.
      evidence-gated (`--fill-sensible` names this default). It does not force
      a gist onto every indexed page. Same-folder peers that already
      `relates_to` each other, or that share a `work_id`, get one shared useful
-     gist whose `derived_from` lists all of them. Cross-folder `relates_to`
+     gist whose `derived_from` lists all of them, up to five parents per
+     cluster. A larger connected component is split into deterministic
+     singleton fill tasks and recorded as oversized. Cross-folder `relates_to`
      does not join a cluster. Unrelated pages in one folder stay separate
      clusters. Confirm by default. Auto only when `--auto-verbatim` is set and
-     the description is a verbatim parent description or the first claim line.
+     the description is a verbatim parent description or the first complete
+     claim sentence.
      Insufficient evidence is handoff, including a thin peer covered only
      because a same-folder neighbour had evidence. No titled stub. Restricted
      sensitivity and secret-class text are blocked and are not copied into the
      plan. A medium `booking_manage_reference` is handoff, not an applied gist.
-   - `gist-body-enrich`: a gist description is missing or is not a substring
-     of its parent, and the parent has an evidence pack. Same confirm / auto
-     rule. The tidy `stale-gist-description` copy stays in place when it
-     already applies.
+   - `gist-body-enrich`: a gist description is missing or is not present in
+     its parent after whitespace and common Markdown markup normalisation,
+     and the parent has an evidence pack. Same confirm / auto rule. The tidy
+     `stale-gist-description` copy stays in place when it already applies.
    - `schema-fill` (confirm): a folder has at least one gist and no schema.
      The body is minimal prose cited from gist titles and descriptions, plus
      `relates_to`. It is not a title alone and not a rich essay. Too-thin
@@ -173,16 +176,19 @@ not a refusal and does not fail the run.
 
 ## Do not invent gist text
 
-A gist description must remain an exact substring of a derived parent body
-or description. For one parent, that parent must contain it. For a shared
-gist, at least one `derived_from` parent must contain it. Fill writes a
-description only when the evidence pack names that substring (the parent
-description, or the first claim line). Schema prose cites gist titles and
-descriptions already on disk, and only once a gist exists. If no such text
-exists, hand off. Do not write a new parent claim. Do not write a title-only
-stub to clear `missing_gist`. Do not promote secrets, payment or identity
-numbers, a `booking_manage_reference`, or `sensitivity: restricted` text into
-an upper page.
+A gist description must remain verbatim in a derived parent body or
+description after whitespace and common Markdown markup normalisation. This
+normalises hard-wrapped lines and strips common link, bold and code syntax; it
+does not allow paraphrases. For one parent, that parent must contain it. For
+a shared gist, at least one `derived_from` parent must contain it. Fill writes
+a description only when the evidence pack names that text (the parent
+description, or the first complete claim sentence). Unsafe one-line
+frontmatter values are quoted and verified with the store's own reader.
+Schema prose cites gist titles and descriptions already on disk, and only once
+a gist exists. If no such text exists, hand off. Do not write a new parent
+claim. Do not write a title-only stub to clear `missing_gist`. Do not promote
+secrets, payment or identity numbers, a `booking_manage_reference`, or
+`sensitivity: restricted` text into an upper page.
 
 ## Pilot before any fleet claim
 
@@ -193,8 +199,8 @@ Full stays serial.
 
 The check is:
 
-- Fidelity: every auto-written gist description is a verbatim substring of its
-  parent, and there are zero parent edits.
+- Fidelity: every auto-written gist description is verbatim after whitespace
+  and common Markdown markup normalisation, and there are zero parent edits.
 - Harm: no critical regress on untouched paths, no unexpected parent diffs, no
   contract writes.
 - Coverage: `missing_gist` drops only when an evidence-backed apply wrote the
