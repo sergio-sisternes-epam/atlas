@@ -664,6 +664,54 @@ def _claim_prose(line: str) -> str:
     return normalise_claim_text(text)
 
 
+_COMMON_ABBREVIATIONS = ("Dr.", "Mr.", "Mrs.", "Ms.", "St.", "vs.", "etc.", "e.g.", "i.e.")
+
+
+def _first_complete_sentence(text: str) -> str:
+    """Find the first sentence end outside exact-length inline code spans."""
+    index = 0
+    while index < len(text):
+        if text[index] == "`":
+            run_end = index
+            while run_end < len(text) and text[run_end] == "`":
+                run_end += 1
+            length = run_end - index
+            search = run_end
+            closing = None
+            while search < len(text):
+                next_tick = text.find("`", search)
+                if next_tick == -1:
+                    break
+                close_end = next_tick
+                while close_end < len(text) and text[close_end] == "`":
+                    close_end += 1
+                if close_end - next_tick == length:
+                    closing = close_end
+                    break
+                search = close_end
+            if closing is not None:
+                index = closing
+                continue
+
+        if text[index] in ".!?":
+            if index + 1 < len(text) and not text[index + 1].isspace():
+                index += 1
+                continue
+
+            abbreviated = False
+            for abbreviation in _COMMON_ABBREVIATIONS:
+                start = index - len(abbreviation) + 1
+                if start >= 0 and text[start:index + 1] == abbreviation:
+                    before = text[start - 1] if start else " "
+                    if not before.isalnum() and before != "_":
+                        abbreviated = True
+                        break
+            if not abbreviated:
+                return text[:index + 1]
+        index += 1
+    return text
+
+
 def _claim_lines(body: str) -> list[dict]:
     """Choose one complete sentence from each logical prose paragraph or list item."""
     content: list[dict] = []
@@ -673,6 +721,8 @@ def _claim_lines(body: str) -> list[dict]:
     current_line = 0
     current_section = ""
     in_fence = False
+    fence_char = ""
+    fence_length = 0
     in_comment = False
 
     def flush() -> None:
@@ -682,8 +732,7 @@ def _claim_lines(body: str) -> list[dict]:
         if current_section not in BOILERPLATE_SECTIONS:
             logical_line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", " ".join(current).strip())
             logical = normalise_claim_text(logical_line)
-            sentence = re.search(r"[.!?](?=\s|$)", logical)
-            extract = logical[: sentence.end()] if sentence else logical
+            extract = _first_complete_sentence(logical)
             if len(_claim_prose(extract)) >= MIN_CLAIM_CHARS:
                 item = {"line": current_line, "text": extract, "section": current_section}
                 (content if current_section == "content" else other).append(item)
@@ -692,11 +741,21 @@ def _claim_lines(body: str) -> list[dict]:
 
     for number, line in enumerate(body.splitlines(), 1):
         raw = line.strip()
-        if re.match(r"^\s*(```|~~~)", line):
-            flush()
-            in_fence = not in_fence
-            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line) if in_fence else None
         if in_fence:
+            if (closing and closing.group(1)[0] == fence_char
+                    and len(closing.group(1)) >= fence_length):
+                in_fence = False
+                fence_char = ""
+                fence_length = 0
+            continue
+        if opening:
+            flush()
+            fence = opening.group(1)
+            fence_char = fence[0]
+            fence_length = len(fence)
+            in_fence = True
             continue
         if in_comment:
             if "-->" in line:

@@ -589,6 +589,49 @@ relates_to:
         self.assertEqual(normalise_claim_text("The **garden** plan uses __steady__ flow."),
                          "The garden plan uses steady flow.")
 
+    def test_commonmark_inline_code_spans_keep_exact_delimiters_and_literal_markup(self) -> None:
+        self.assertEqual(
+            normalise_claim_text("``` `` before `__init__` after `` ```"),
+            "``` `` before `__init__` after `` ```",
+        )
+        self.assertEqual(
+            normalise_claim_text("`` double containing [x](y.md) ``"),
+            "`` double containing [x](y.md) ``",
+        )
+        once = normalise_claim_text("Use ``two`ticks`` and `__init__`.")
+        self.assertEqual(normalise_claim_text(once), once)
+
+    def test_sentence_boundaries_ignore_code_abbreviations_and_nested_fences(self) -> None:
+        claims = atlas_optimise._claim_lines(
+            "The retry is `Stop! retry` then it succeeds. Dr. Rivera reviews the plan."
+        )
+        self.assertEqual(
+            claims[0]["text"],
+            "The retry is `Stop! retry` then it succeeds.",
+        )
+        four_fence = (
+            "````markdown\n"
+            "```python\n"
+            "HiddenClaim! is not exposed\n"
+            "```\n"
+            "Still inside the four-backtick fence.\n"
+            "````\n"
+            "A visible sentence follows."
+        )
+        claims = atlas_optimise._claim_lines(four_fence)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertNotIn("HiddenClaim", claim_text)
+        self.assertNotIn("Still inside", claim_text)
+        self.assertIn("A visible sentence follows.", claim_text)
+        tilde_fence = (
+            "~~~markdown\nA hidden claim! remains hidden.\n``` \nStill hidden.\n~~~\n"
+            "A visible garden sentence follows."
+        )
+        claims = atlas_optimise._claim_lines(tilde_fence)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertNotIn("hidden claim", claim_text.lower())
+        self.assertIn("A visible garden sentence follows.", claim_text)
+
     def test_claim_text_is_idempotent_across_tricky_samples(self) -> None:
         samples = (
             "> The retry gate requires `count` > 0 before another request.",

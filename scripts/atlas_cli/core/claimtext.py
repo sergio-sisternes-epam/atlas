@@ -5,10 +5,56 @@ import re
 
 _IMAGE_LINK = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]+\)")
-_INLINE_CODE = re.compile(r"`([^`]+)`")
 _BOLD_PAIR = re.compile(r"(?<![A-Za-z0-9])\*\*(?=\S)(.+?)(?<=\S)\*\*(?![A-Za-z0-9])", re.DOTALL)
 _DOUBLE_UNDERSCORE_PAIR = re.compile(r"(?<![A-Za-z0-9])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9])", re.DOTALL)
 _BLOCKQUOTE_LINE = re.compile(r"(?m)^[ \t]*>+[ \t]?")
+
+
+def _protect_inline_code(text: str, placeholders: dict[str, str]) -> str:
+    """Protect CommonMark code spans, including runs of differing lengths."""
+    output: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "`":
+            output.append(text[index])
+            index += 1
+            continue
+
+        opening_end = index
+        while opening_end < len(text) and text[opening_end] == "`":
+            opening_end += 1
+        opening = text[index:opening_end]
+        opening_length = len(opening)
+
+        search = opening_end
+        closing_end = None
+        while search < len(text):
+            next_tick = text.find("`", search)
+            if next_tick == -1:
+                break
+            run_end = next_tick
+            while run_end < len(text) and text[run_end] == "`":
+                run_end += 1
+            if run_end - next_tick == opening_length:
+                closing_end = run_end
+                break
+            search = run_end
+
+        if closing_end is None:
+            output.append(opening)
+            index = opening_end
+            continue
+
+        placeholder_index = len(placeholders)
+        placeholder = f"\ue000{placeholder_index}\ue001"
+        while placeholder in text or placeholder in placeholders:
+            placeholder_index += 1
+            placeholder = f"\ue000{placeholder_index}\ue001"
+        content = re.sub(r"\s+", " ", text[opening_end:next_tick])
+        placeholders[placeholder] = f"{opening}{content}{text[next_tick:closing_end]}"
+        output.append(placeholder)
+        index = closing_end
+    return "".join(output)
 
 
 def normalise_claim_text(text: str) -> str:
@@ -16,18 +62,7 @@ def normalise_claim_text(text: str) -> str:
     text = _BLOCKQUOTE_LINE.sub("", text)
 
     placeholders: dict[str, str] = {}
-
-    def protect(match: re.Match[str]) -> str:
-        index = len(placeholders)
-        placeholder = f"\ue000{index}\ue001"
-        while placeholder in text:
-            index += 1
-            placeholder = f"\ue000{index}\ue001"
-        code = re.sub(r"\s+", " ", match.group(1))
-        placeholders[placeholder] = f"`{code}`"
-        return placeholder
-
-    text = _INLINE_CODE.sub(protect, text)
+    text = _protect_inline_code(text, placeholders)
     text = _IMAGE_LINK.sub(r"\1", text)
     text = _LINK.sub(r"\1", text)
     text = _BOLD_PAIR.sub(r"\1", text)
