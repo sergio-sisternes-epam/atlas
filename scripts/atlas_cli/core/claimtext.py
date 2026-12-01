@@ -5,6 +5,7 @@ import re
 
 _IMAGE_LINK = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]+\)")
+_WIKILINK = re.compile(r"!\[\[([^\]]+)\]\]|\[\[([^\]]+)\]\]")
 _BOLD_PAIR = re.compile(r"(?<![A-Za-z0-9])\*\*(?=\S)(.+?)(?<=\S)\*\*(?![A-Za-z0-9])", re.DOTALL)
 _DOUBLE_UNDERSCORE_PAIR = re.compile(r"(?<![A-Za-z0-9])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9])", re.DOTALL)
 _BLOCKQUOTE_LINE = re.compile(r"(?m)^[ \t]*>+[ \t]?")
@@ -77,3 +78,53 @@ def normalised_contains(needle: str, haystack: str) -> bool:
     """Match an exact claim after whitespace and common Markdown normalisation."""
     normalised_needle = normalise_claim_text(needle)
     return bool(normalised_needle) and normalised_needle in normalise_claim_text(haystack)
+
+
+_NAV_WORDS = {
+    "back", "next", "previous", "prev", "up", "home", "index", "top",
+    "return", "to", "see", "also", "contents", "toc",
+}
+_NAV_SEPARATORS = re.compile(r"[>\u203a\u00bb/|·•\-→←:]+")
+
+
+def is_navigation_line(line: str) -> bool:
+    """Return whether a line contains only navigation markup/short navigation language."""
+    text = _IMAGE_LINK.sub("", line)
+    text = _LINK.sub("", text)
+    text = _WIKILINK.sub("", text)
+    text = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", text)
+    text = _NAV_SEPARATORS.sub(" ", text)
+    words = re.findall(r"[^\s]+", text)
+    if not words:
+        return True
+    return all(
+        word.strip("[](){}.,;").lower() in _NAV_WORDS
+        or word.strip("[](){}.,;").isdigit()
+        for word in words
+    )
+
+
+def evidence_text(body: str) -> str:
+    """Drop navigation-only lines outside fenced code blocks."""
+    if not isinstance(body, str):
+        return ""
+    output: list[str] = []
+    fence_char = ""
+    fence_length = 0
+    for line in body.splitlines():
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line) if fence_char else None
+        if fence_char:
+            if closing and closing.group(1)[0] == fence_char and len(closing.group(1)) >= fence_length:
+                fence_char = ""
+                fence_length = 0
+            output.append(line)
+            continue
+        if opening:
+            fence_char = opening.group(1)[0]
+            fence_length = len(opening.group(1))
+            output.append(line)
+            continue
+        if not is_navigation_line(line):
+            output.append(line)
+    return "\n".join(output)

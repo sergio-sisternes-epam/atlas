@@ -19,7 +19,12 @@ OPT = ROOT / "scripts" / "atlas_optimise.py"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import atlas_optimise  # noqa: E402
-from atlas_cli.core.claimtext import normalise_claim_text, normalised_contains  # noqa: E402
+from atlas_cli.core.claimtext import (  # noqa: E402
+    evidence_text,
+    is_navigation_line,
+    normalise_claim_text,
+    normalised_contains,
+)
 from atlas_cli.core.frontmatter import split_fm, split_fm_v2  # noqa: E402
 from atlas_cli.core.schema import CURRENT_RELEASE  # noqa: E402
 
@@ -600,6 +605,43 @@ relates_to:
         )
         once = normalise_claim_text("Use ``two`ticks`` and `__init__`.")
         self.assertEqual(normalise_claim_text(once), once)
+
+    def test_navigation_lines_are_excluded_from_claim_and_evidence_text(self) -> None:
+        body = (
+            "[Previous](a.md) · [Next](b.md)\n"
+            "[Back to index](index.md)\n"
+            "[Home](../index.md) > [Course](index.md) > Module 2\n"
+            "[[Back]]\n"
+            "The garden plan keeps water levels steady."
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertIn("garden plan", claim_text)
+        self.assertNotIn("Previous", claim_text)
+        self.assertTrue(is_navigation_line("[Back to index](index.md)"))
+        self.assertTrue(is_navigation_line("[[Back]]"))
+        filtered = evidence_text(body)
+        self.assertNotIn("Previous", filtered)
+        self.assertNotIn("Back to index", filtered)
+        self.assertIn("garden plan", filtered)
+        self.assertFalse(normalised_contains("Back to index", evidence_text(body)))
+
+    def test_apply_journal_restores_files_and_removes_created_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            original = root / "existing.md"
+            original.write_text("before", encoding="utf-8")
+            journal = atlas_optimise._ApplyJournal(root)
+            journal.write(original, "after")
+            created = root / "new" / "gist.md"
+            journal.mkdir(created.parent)
+            journal.write(created, "gist")
+            rolled_back = journal.rollback()
+            self.assertEqual(rolled_back, 2)
+            self.assertEqual(original.read_text(encoding="utf-8"), "before")
+            self.assertFalse(created.exists())
+            self.assertFalse(created.parent.exists())
+        self.assertIn("Back to index", "[Back to index](index.md)")
 
     def test_sentence_boundaries_ignore_code_abbreviations_and_nested_fences(self) -> None:
         claims = atlas_optimise._claim_lines(

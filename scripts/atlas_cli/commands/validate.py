@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from ..core.frontmatter import FrontmatterError, is_just_links, read_page
-from ..core.claimtext import normalised_contains
+from ..core.claimtext import evidence_text, normalised_contains
 from ..core.paths import RESERVED, iter_concept_md, rel, staging_files, store_root
 from ..core.mesh import consolidate as mesh_consolidate
 from ..core.identity import IdentityError, parse_pointer
@@ -990,9 +990,16 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
         def _holds(found: tuple) -> bool:
             memory_meta, memory_body = found[1], found[2]
             memory_description = memory_meta.get("description")
-            return normalised_contains(description, memory_body) or (
-                isinstance(memory_description, str)
-                and normalised_contains(description, memory_description)
+            return (
+                normalised_contains(description, evidence_text(memory_body))
+                or description in memory_body
+                or (
+                    isinstance(memory_description, str)
+                    and (
+                        normalised_contains(description, memory_description)
+                        or description in memory_description
+                    )
+                )
             )
 
         if any(_holds(found) for found in memory_parents):

@@ -38,7 +38,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from atlas_cli import __version__ as PACKAGE_VERSION  # noqa: E402
 from atlas_cli.commands.validate import GIST_PARENT_TYPES, MISSING_GIST_TYPES  # noqa: E402
-from atlas_cli.core.claimtext import normalise_claim_text, normalised_contains  # noqa: E402
+from atlas_cli.core.claimtext import (  # noqa: E402
+    evidence_text,
+    is_navigation_line,
+    normalise_claim_text,
+    normalised_contains,
+)
 from atlas_cli.core.frontmatter import (  # noqa: E402
     FrontmatterError,
     read_page,
@@ -741,6 +746,9 @@ def _claim_lines(body: str) -> list[dict]:
 
     for number, line in enumerate(body.splitlines(), 1):
         raw = line.strip()
+        if is_navigation_line(raw):
+            flush()
+            continue
         opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line) if in_fence else None
         if in_fence:
@@ -841,8 +849,13 @@ def _grounded(text: str, meta: dict, body: str) -> bool:
     if not isinstance(text, str) or not text:
         return False
     desc = meta.get("description")
-    return normalised_contains(text, body) or (
-        isinstance(desc, str) and normalised_contains(text, desc)
+    return (
+        normalised_contains(text, evidence_text(body))
+        or text in body
+        or (
+            isinstance(desc, str)
+            and (normalised_contains(text, desc) or text in desc)
+        )
     )
 
 
@@ -1846,10 +1859,14 @@ def plan_store(
         if not memory_parents:
             continue
         if any(
-            normalised_contains(desc, store.pages[mk][2])
+            normalised_contains(desc, evidence_text(store.pages[mk][2]))
+            or desc in store.pages[mk][2]
             or (
                 isinstance(store.pages[mk][1].get("description"), str)
-                and normalised_contains(desc, store.pages[mk][1]["description"])
+                and (
+                    normalised_contains(desc, store.pages[mk][1]["description"])
+                    or desc in store.pages[mk][1]["description"]
+                )
             )
             for mk in memory_parents
         ):
@@ -2100,8 +2117,70 @@ def write_out(plan: dict, out_dir: Path) -> list[str]:
 # apply
 
 
+class _ApplyJournal:
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self.originals: dict[Path, bytes | None] = {}
+        self.created_dirs: list[Path] = []
+
+    def record(self, path: Path) -> None:
+        path = path.resolve(strict=False)
+        if path not in self.originals:
+            self.originals[path] = path.read_bytes() if path.is_file() else None
+
+    def mkdir(self, path: Path) -> None:
+        path = path.resolve(strict=False)
+        missing: list[Path] = []
+        current = path
+        while not current.exists() and current != self.root.parent:
+            missing.append(current)
+            if current == self.root:
+                break
+            current = current.parent
+        for directory in reversed(missing):
+            if directory not in self.created_dirs:
+                self.created_dirs.append(directory)
+        path.mkdir(parents=True, exist_ok=True)
+
+    def write(self, path: Path, text: str) -> None:
+        path = path.resolve(strict=False)
+        self.record(path)
+        path.write_text(text, encoding="utf-8")
+
+    def unlink(self, path: Path) -> None:
+        path = path.resolve(strict=False)
+        if path.exists():
+            self.record(path)
+            path.unlink()
+
+    def rollback(self) -> int:
+        for path in reversed(list(self.originals)):
+            original = self.originals[path]
+            try:
+                if original is None:
+                    if path.is_file() or path.is_symlink():
+                        path.unlink(missing_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+            except OSError:
+                pass
+        for directory in reversed(self.created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        return len(self.originals)
+
+
+_ACTIVE_APPLY_JOURNAL: _ApplyJournal | None = None
+
+
 def _write(path: Path, text: str) -> None:
-    path.write_text(text, encoding="utf-8")
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.write(path, text)
+    else:
+        path.write_text(text, encoding="utf-8")
 
 
 def _remove_line(path: Path, line: str) -> bool:
@@ -2133,8 +2212,10 @@ def _apply_stale_gist(store: Store, t: dict) -> None:
         isinstance(new, str)
         and new
         and (
-            normalised_contains(new, mbody)
+            normalised_contains(new, evidence_text(mbody))
+            or new in mbody
             or normalised_contains(new, str(mmeta.get("description") or ""))
+            or new in str(mmeta.get("description") or "")
         )
     ):
         _write(gpath, gtext)
@@ -2241,8 +2322,13 @@ def _apply_move(store: Store, t: dict) -> None:
 
     if old_path.parent != new_path.parent:
         text = MD_LINK.sub(own_link, text)
-    new_path.write_text(text, encoding="utf-8")
-    old_path.unlink()
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.record(new_path)
+        _ACTIVE_APPLY_JOURNAL.write(new_path, text)
+        _ACTIVE_APPLY_JOURNAL.unlink(old_path)
+    else:
+        new_path.write_text(text, encoding="utf-8")
+        old_path.unlink()
 
 
 def _render_gist(proposed: dict, parent_keys: list[str], schema_version: str) -> str:
@@ -2359,22 +2445,34 @@ def _apply_missing_gist(store: Store, task: dict) -> None:
         parents,
         store.version,
     )
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.mkdir(dest.parent)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
     _write(dest, text)
     try:
         gmeta, gbody = read_page(dest, store.version)
     except FrontmatterError as e:
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{new_key}: gist did not round-trip") from e
     anchor = pack.get("extract_parent") or parents[0]
     ameta, abody = store.pages[anchor][1], store.pages[anchor][2]
     if gmeta.get("description") != pack["extract"] or not _grounded(pack["extract"], ameta, abody):
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{new_key}: copied description did not round-trip; removed")
     if not normalised_contains(pack["extract"], gbody) and not normalised_contains(
         pack["extract"], str(gmeta.get("description") or "")
     ):
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{new_key}: gist body dropped the evidence extract; removed")
 
 
@@ -2454,12 +2552,18 @@ def _apply_schema_fill(store: Store, task: dict) -> None:
     if dest.exists():
         raise Refusal(f"{schema_key} appeared after plan")
     text = _render_schema(proposed, members, store.version)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.mkdir(dest.parent)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
     _write(dest, text)
     try:
         meta, body = read_page(dest, store.version)
     except FrontmatterError as e:
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{schema_key}: schema did not round-trip") from e
     related = {
         store.canonical(str(item.get("path") or ""))
@@ -2467,7 +2571,10 @@ def _apply_schema_fill(store: Store, task: dict) -> None:
         if _kind(item) == "related"
     }
     if any(member["path"] not in related for member in members) or prose not in body:
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{schema_key}: schema prose did not round-trip; removed")
     _cue_schema(store, schema_key, str(meta.get("title") or proposed["title"]))
 
@@ -2523,19 +2630,80 @@ def _preflight_apply(root: Path, store: Store, selected: list[dict]) -> None:
             continue
         if _scan_findings(_live_promotion_text(store, task)) or _live_restricted(store, task):
             raise Refusal(f"{task['id']}: security scan blocked promotion")
-        if task["kind"] != "schema-fill":
-            continue
-        for member in (task.get("evidence") or {}).get("members") or []:
-            path = member.get("path")
-            exists = bool(path) and (root / path).exists()
-            created = any(
-                other["kind"] == "missing-gist-fill" and (other.get("evidence") or {}).get("new_path") == path
-                for other in selected
+        if task["kind"] == "missing-gist-fill":
+            pack = _assert_extract_matches(store, task)
+            proposed = task["evidence"].get("proposed") or {}
+            new_key = task["evidence"].get("new_path")
+            if not new_key:
+                raise Refusal(f"{task['id']}: missing gist has no destination")
+            dest = root / new_key
+            if dest.exists():
+                raise Refusal(f"{new_key} appeared after plan")
+            text = _render_gist(
+                {**proposed, "description": pack["extract"], "body": pack["body"]},
+                _task_parents(task),
+                store.version,
             )
-            if not exists and not created:
-                raise Refusal(
-                    f"{task['id']}: schema member {path} is not on disk and is not created by this apply"
+            try:
+                meta, _body = (
+                    split_fm_v2(text)
+                    if str(store.version).strip() == "2.0"
+                    else split_fm(text)
                 )
+            except (FrontmatterError, ValueError) as e:
+                raise Refusal(f"{task['id']}: missing gist output did not validate") from e
+            if meta.get("description") != pack["extract"]:
+                raise Refusal(f"{task['id']}: missing gist description did not validate")
+        elif task["kind"] == "schema-fill":
+            evidence = task.get("evidence") or {}
+            proposed = evidence.get("proposed") or {}
+            members = list(evidence.get("members") or [])
+            schema_key = proposed.get("path")
+            if not schema_key or not members:
+                raise Refusal(f"{task['id']}: schema fill has no evidence")
+            dest = root / schema_key
+            if dest.exists():
+                raise Refusal(f"{schema_key} appeared after plan")
+            prose = _minimal_schema_prose(members)
+            if prose is None or prose != proposed.get("body"):
+                raise Refusal(f"{task['id']}: schema prose is not the minimal evidence blurb")
+            for member in members:
+                path = member.get("path")
+                exists = bool(path) and (root / path).is_file()
+                created = any(
+                    other["kind"] == "missing-gist-fill"
+                    and (other.get("evidence") or {}).get("new_path") == path
+                    for other in selected
+                )
+                if not exists and not created:
+                    raise Refusal(
+                        f"{task['id']}: schema member {path} is not on disk and is not created by this apply"
+                    )
+                if exists:
+                    try:
+                        meta, _body = read_page(root / path, store.version)
+                    except FrontmatterError as e:
+                        raise Refusal(f"{task['id']}: unreadable schema member") from e
+                    if (
+                        str(meta.get("title") or "").strip() != member.get("title")
+                        or (
+                            meta.get("description").strip()
+                            if isinstance(meta.get("description"), str)
+                            else ""
+                        ) != (member.get("description") or "")
+                    ):
+                        raise Refusal(f"{task['id']}: schema evidence does not match {path}")
+            text = _render_schema(proposed, members, store.version)
+            try:
+                meta, body = (
+                    split_fm_v2(text)
+                    if str(store.version).strip() == "2.0"
+                    else split_fm(text)
+                )
+            except (FrontmatterError, ValueError) as e:
+                raise Refusal(f"{task['id']}: schema fill output did not validate") from e
+            if str(meta.get("title") or "") != str(proposed.get("title") or "") or prose not in body:
+                raise Refusal(f"{task['id']}: schema fill output did not round-trip")
 
 
 def _invocation(plan: dict) -> dict:
@@ -2588,47 +2756,56 @@ def apply_plan(root: Path, target: str, plan: dict, include_opt_in: bool, confir
     store = Store(root)
     _preflight_apply(root, store, selected)
     parents_before = _parent_snapshot(root, store, selected)
-    for t in selected:
-        kind = t["kind"]
-        if kind == "missing-gist-fill":
-            _apply_missing_gist(store, t)
-        elif kind == "gist-body-enrich":
-            _apply_gist_enrich(store, t)
-        elif kind == "schema-fill":
-            _apply_schema_fill(store, t)
-        elif kind in ("dead-index-cue", "layer-skip-cue"):
-            _remove_line(root / t["paths"][0], t["evidence"]["line"])
-        elif kind == "dead-schema-member":
-            _apply_relates_remove(store, t["paths"][0], t["evidence"]["member"])
-        elif kind == "uncovered-gist":
-            _apply_relates_add(store, t["paths"][0], t["paths"][1])
-        elif kind == "stale-gist-description":
-            _apply_stale_gist(store, t)
-        elif kind == "schema-index-cue":
-            _apply_schema_cue(store, t)
-        elif kind in ("layer-suffix", "subject-cluster", "work-cluster"):
-            store = Store(root)
-            reasons = _move_gates(store, t["paths"][0], t["evidence"]["new_path"])
-            if reasons:
-                raise Refusal(f"{t['id']}: gate failed at apply: {'; '.join(reasons)}")
-            _apply_move(store, t)
-            store = Store(root)
-        else:
-            raise Refusal(f"{t['id']}: unknown task kind {kind}")
-        applied.append(t["id"])
+    journal = _ApplyJournal(root)
+    global _ACTIVE_APPLY_JOURNAL
+    _ACTIVE_APPLY_JOURNAL = journal
+    try:
+        for t in selected:
+            kind = t["kind"]
+            if kind == "missing-gist-fill":
+                _apply_missing_gist(store, t)
+            elif kind == "gist-body-enrich":
+                _apply_gist_enrich(store, t)
+            elif kind == "schema-fill":
+                _apply_schema_fill(store, t)
+            elif kind in ("dead-index-cue", "layer-skip-cue"):
+                _remove_line(root / t["paths"][0], t["evidence"]["line"])
+            elif kind == "dead-schema-member":
+                _apply_relates_remove(store, t["paths"][0], t["evidence"]["member"])
+            elif kind == "uncovered-gist":
+                _apply_relates_add(store, t["paths"][0], t["paths"][1])
+            elif kind == "stale-gist-description":
+                _apply_stale_gist(store, t)
+            elif kind == "schema-index-cue":
+                _apply_schema_cue(store, t)
+            elif kind in ("layer-suffix", "subject-cluster", "work-cluster"):
+                store = Store(root)
+                reasons = _move_gates(store, t["paths"][0], t["evidence"]["new_path"])
+                if reasons:
+                    raise Refusal(f"{t['id']}: gate failed at apply: {'; '.join(reasons)}")
+                _apply_move(store, t)
+                store = Store(root)
+            else:
+                raise Refusal(f"{t['id']}: unknown task kind {kind}")
+            applied.append(t["id"])
 
-    parent_edits = 0
-    for key, blob in parents_before.items():
-        if (root / key).read_bytes() != blob:
-            parent_edits += 1
-    if parent_edits:
-        raise Refusal("optimise edited parent claim text")
-    if {n: _sha(root / n) for n in CONTRACT_FILENAMES} != contract_before:
-        raise Refusal("contract file changed during apply; this helper never writes contracts")
-    options = _invocation(plan)
-    residual = plan_store(
-        root, target, [], enforce_ceiling=False, **options,
-    )
+        parent_edits = 0
+        for key, blob in parents_before.items():
+            if (root / key).read_bytes() != blob:
+                parent_edits += 1
+        if parent_edits:
+            raise Refusal("optimise edited parent claim text")
+        if {n: _sha(root / n) for n in CONTRACT_FILENAMES} != contract_before:
+            raise Refusal("contract file changed during apply; this helper never writes contracts")
+        options = _invocation(plan)
+        residual = plan_store(
+            root, target, [], enforce_ceiling=False, **options,
+        )
+    except Exception as exc:
+        rolled_back = journal.rollback()
+        raise Refusal(f"{exc}; rolled back {rolled_back} path(s)") from exc
+    finally:
+        _ACTIVE_APPLY_JOURNAL = None
     receipt = _receipt(residual, phase="apply", applied=applied, parent_edits=parent_edits)
     return {
         "schema": "atlas-optimise-apply/v1",

@@ -2,6 +2,8 @@
 
 ## Unreleased (targets 0.14.0)
 
+- Navigation lines are no longer evidence for gist descriptions, and combined
+  gist/schema apply operations roll back any partial filesystem changes.
 - Fixed wrapped gist claims: compile and optimise now match exactly after
   whitespace and common Markdown markup normalisation; optimise extracts
   whole first sentences, verifies quoted scalars with the store reader, and
