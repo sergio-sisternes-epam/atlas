@@ -241,8 +241,35 @@ _NAV_LABELS = {
     "back", "back to index", "back to top", "next", "previous", "prev",
     "up", "home", "index", "top", "contents", "table of contents", "toc",
 }
-_LINK_ONLY_SEPARATORS = re.compile(r"^[\s·•|_\-*→←«»]*$")
-_BREADCRUMB_SEPARATORS = re.compile(r"(?:\s*[>\u203a\u00bb/]+\s*)")
+_LINK_ONLY_SEPARATORS = re.compile(r"^[\s·•|_\-*→←«»><\u203a\u00bb/]*$")
+_BREADCRUMB_SEPARATOR = re.compile(r"^[ \t]*[>\u203a\u00bb/][ \t]*$")
+
+
+def _inline_link_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(text):
+        label_start = index + 1 if text[index] == "!" and index + 1 < len(text) and text[index + 1] == "[" else index
+        if text[index] != "[" and label_start != index + 1:
+            index += 1
+            continue
+        close = _find_closing_bracket(text, label_start)
+        if close is None or close + 1 >= len(text) or text[close + 1] != "(":
+            index += 1
+            continue
+        end = _find_inline_destination_close(text, close + 1)
+        if end is None:
+            index += 1
+            continue
+        spans.append((index, end + 1))
+        index = end + 1
+    return spans
+
+
+def _link_spans(text: str) -> list[tuple[int, int]]:
+    spans = _inline_link_spans(text)
+    spans.extend((match.start(), match.end()) for match in re.finditer(r"!?\[\[[^\]]+\]\]", text))
+    return sorted(spans)
 
 
 def is_navigation_line(line: str) -> bool:
@@ -259,8 +286,18 @@ def is_navigation_line(line: str) -> bool:
 
     remaining = _strip_inline_links(text)
     remaining = _WIKILINK.sub("", remaining)
-    if len(labels) >= 2 and _BREADCRUMB_SEPARATORS.search(remaining):
-        return True
+    spans = _link_spans(text)
+    if len(spans) >= 2:
+        if text[:spans[0][0]].strip():
+            return False
+        if text[spans[-1][1]:].strip():
+            return False
+        gaps = [
+            text[spans[index][1]:spans[index + 1][0]]
+            for index in range(len(spans) - 1)
+        ]
+        if all(_BREADCRUMB_SEPARATOR.fullmatch(gap) for gap in gaps):
+            return True
     if not _LINK_ONLY_SEPARATORS.fullmatch(remaining):
         return False
 
@@ -333,13 +370,8 @@ def navigation_only_lines(body: str) -> set[int]:
             end += 1
 
         block = [line.strip() for line in lines[index:end]]
-        for offset, item in enumerate(block):
-            if not is_navigation_line(item):
-                continue
-            before_is_prose = offset > 0 and not is_navigation_line(block[offset - 1])
-            after_is_prose = offset + 1 < len(block) and not is_navigation_line(block[offset + 1])
-            if not (before_is_prose and after_is_prose):
-                result.add(index + offset + 1)
+        if block and all(is_navigation_line(item) for item in block):
+            result.update(range(index + 1, end + 1))
         index = end
     return result
 

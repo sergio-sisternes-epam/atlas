@@ -680,8 +680,10 @@ relates_to:
         body = (
             "[Previous](a.md) · [Next](b.md)\n"
             "[Back to index](index.md)\n"
-            "[Home](../index.md) > [Course](index.md) > Module 2\n"
             "[[Back]]\n"
+            "\n"
+            "[Home](../index.md) > [Course](index.md) > Module 2\n"
+            "\n"
             "The garden plan keeps water levels steady."
         )
         claims = atlas_optimise._claim_lines(body)
@@ -695,6 +697,34 @@ relates_to:
         self.assertNotIn("Back to index", filtered)
         self.assertIn("garden plan", filtered)
         self.assertFalse(normalised_contains("Back to index", evidence_text(body)))
+
+    def test_navigation_requires_link_only_or_strict_breadcrumb_markup(self) -> None:
+        permission = "only after [security](security.md) / [operations](operations.md) approval."
+        comparison = "[cost](a.md) > [benefit](b.md) in most cases"
+
+        self.assertFalse(is_navigation_line(permission))
+        self.assertFalse(is_navigation_line(comparison))
+
+        evidence = (
+            "The request proceeds "
+            f"{permission}\n"
+            "The choice is "
+            f"{comparison}\n"
+        )
+        claim_text = evidence
+        self.assertIn("security", evidence_text(claim_text))
+        self.assertIn("benefit", evidence_text(claim_text))
+        self.assertTrue(normalised_contains(
+            "The request proceeds only after security / operations approval.",
+            evidence_text(claim_text),
+        ))
+        self.assertFalse(normalised_contains(
+            "The choice is cost-benefit in most cases",
+            evidence_text(claim_text),
+        ))
+
+        self.assertTrue(is_navigation_line("[cost](a.md) / [benefit](b.md)"))
+        self.assertTrue(is_navigation_line("[Previous](a.md) · [Next](b.md)"))
 
     def test_apply_journal_restores_files_and_removes_created_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
