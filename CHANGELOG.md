@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.2 - 2026-12-01
+
+### Fixed
+
+- Gist descriptions now match memory parent text through deterministic
+  whitespace and Markdown normalisation. Wrapped whole-sentence descriptions
+  compile when the complete normalised sentence is present in a parent body
+  or description; unchanged claims still fail `stale_upper_page`.
+- Optimise preserves whole-sentence gist extracts and content such as apostrophes
+  and colons in quoted one-line YAML scalars after round-trip verification.
+  Navigation lines are not evidence, and atomic apply rolls back partial writes.
+- Oversized fill clusters are split into deterministic singleton tasks capped
+  at five parents, with the split recorded in the optimisation receipt.
+
 ## 0.13.1 - 2026-10-09
 
 ### Fixed

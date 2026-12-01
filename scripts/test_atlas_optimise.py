@@ -18,6 +18,14 @@ ATLAS = ROOT / "scripts" / "atlas.py"
 OPT = ROOT / "scripts" / "atlas_optimise.py"
 
 sys.path.insert(0, str(ROOT / "scripts"))
+import atlas_optimise  # noqa: E402
+from atlas_cli.core.claimtext import (  # noqa: E402
+    evidence_text,
+    is_navigation_line,
+    normalise_claim_text,
+    normalised_contains,
+)
+from atlas_cli.core.frontmatter import split_fm, split_fm_v2  # noqa: E402
 from atlas_cli.core.schema import CURRENT_RELEASE  # noqa: E402
 
 
@@ -466,6 +474,316 @@ relates_to:
         self.assertIn(claim, gist.split("---", 2)[-1])
         self.assertNotIn("Words that the bare memory never says", gist)
         self.assertEqual((notes / "bare.md").read_bytes(), parent)
+
+    def test_wrapped_sentence_with_quoted_scalar_plans_applies_and_compiles(self) -> None:
+        root = init_store(self.base)
+        notes = root / "notes"
+        notes.mkdir()
+        (notes / "index.md").write_text("# Notes\n", encoding="utf-8")
+        page(
+            notes / "x.md",
+            "type: document\ntitle: Synthetic garden guide\ncreated: 2026-10-06",
+            "Synthetic garden guide with enough text to remain a valid fixture.",
+        )
+        claim = (
+            "The team's plan: phase 1 stores a carefully wrapped sentence "
+            "with a garden guide for later."
+        )
+        memory_page(
+            notes,
+            "topic.md",
+            description=None,
+            body=(
+                "## Content\n\n"
+                "The team's **plan: phase 1** stores a carefully\n"
+                "wrapped sentence with a [garden guide](x.md) for later. "
+                "A separate sentence follows."
+            ),
+        )
+        planned = run(
+            OPT, "plan", "--root", str(root), "--target", "notes",
+            "--auto-verbatim", "--out-dir", str(self.base / "wrapped-out"), "--json",
+        )
+        self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+        plan_data = json.loads(planned.stdout)
+        fill = next(t for t in tasks(plan_data) if t["kind"] == "missing-gist-fill")
+        self.assertEqual(fill["evidence"]["extract"], claim)
+        self.assertEqual(fill["evidence"]["excerpt_rule"], "first-claim-line")
+        self.assertEqual(fill["class"], "auto")
+        schema = next(t for t in tasks(plan_data) if t["kind"] == "schema-fill")
+        applied = run(
+            OPT, "apply", "--root", str(root), "--target", "notes",
+            "--plan", str(self.base / "wrapped-out" / "plan.json"),
+            "--confirm", schema["id"],
+        )
+        self.assertIn(applied.returncode, (0, 1), applied.stdout + applied.stderr)
+        gist_path = notes / "topic.gist.md"
+        gist = gist_path.read_text(encoding="utf-8")
+        self.assertRegex(gist, r'(?m)^description: "The team\'s plan: phase 1.*"$')
+        parsed, _ = split_fm(gist)
+        self.assertEqual(parsed.get("description"), claim)
+        code, critical = compile_findings(root)
+        self.assertEqual(code, 0)
+        self.assertNotIn("stale_upper_page", critical)
+
+    def test_yaml_scalar_quotes_and_roundtrips_with_both_readers(self) -> None:
+        values = (
+            "plain value",
+            "the team's plan",
+            'say "go"',
+            "plan: phase 1",
+            "heading # value",
+            r"path\name",
+            "- item",
+            "?item",
+        )
+        for version, reader in (("1.0", split_fm), ("2.0", split_fm_v2)):
+            for value in values:
+                with self.subTest(version=version, value=value):
+                    scalar = atlas_optimise._yaml_scalar(value, version)
+                    self.assertIsNotNone(scalar)
+                    parsed, _ = reader(f"---\nk: {scalar}\n---\n")
+                    self.assertEqual(parsed.get("k"), value)
+        double_only = atlas_optimise._yaml_scalar('say "go"', "1.0")
+        self.assertEqual(double_only, "'say \"go\"'")
+        both_quotes = atlas_optimise._yaml_scalar('say "go" and \'stop\'', "1.0")
+        self.assertEqual(both_quotes, '"say "go" and \'stop\'"')
+        self.assertEqual(normalise_claim_text("Use `2**3` in code."), "Use `2**3` in code.")
+        self.assertFalse(normalised_contains("23", "Use `2**3` in code"))
+        self.assertTrue(normalised_contains("2**3", "Use `2**3` in code"))
+
+    def test_claim_text_normalises_markup_without_removing_single_underscores(self) -> None:
+        self.assertEqual(
+            normalise_claim_text(
+                "> **Garden** `water` and ![chart](chart.png) with "
+                "[weekly review](review.md)\n> work_id"
+            ),
+            "Garden `water` and chart with weekly review work_id",
+        )
+        self.assertEqual(normalise_claim_text("Use `2**3` and `__init__`."), "Use `2**3` and `__init__`.")
+        self.assertEqual(normalise_claim_text("Run 2**3 and name a__b."), "Run 2**3 and name a__b.")
+        self.assertEqual(normalise_claim_text("The **garden** plan uses __steady__ flow."),
+                         "The garden plan uses steady flow.")
+
+    def test_commonmark_inline_code_spans_keep_exact_delimiters_and_literal_markup(self) -> None:
+        self.assertEqual(
+            normalise_claim_text("``` `` before `__init__` after `` ```"),
+            "``` `` before `__init__` after `` ```",
+        )
+        self.assertEqual(
+            normalise_claim_text("`` double containing [x](y.md) ``"),
+            "`` double containing [x](y.md) ``",
+        )
+        once = normalise_claim_text("Use ``two`ticks`` and `__init__`.")
+        self.assertEqual(normalise_claim_text(once), once)
+
+    def test_commonmark_destinations_and_verbatim_code_spans(self) -> None:
+        self.assertEqual(
+            normalise_claim_text("[the guide](docs/guide_(latest).md)"),
+            "the guide",
+        )
+        self.assertEqual(
+            normalise_claim_text("![diagram](images/a_(draft).png \"Diagram\")"),
+            "diagram",
+        )
+        self.assertEqual(
+            normalise_claim_text('The call is `print("a  b")` now.'),
+            'The call is `print("a  b")` now.',
+        )
+        self.assertFalse(normalised_contains(
+            'print("a b")',
+            'The call is `print("a  b")` now.',
+        ))
+
+    def test_yaml_scalar_preserves_content_but_rejects_newlines(self) -> None:
+        value = "Garden  plan"
+        scalar = atlas_optimise._yaml_scalar(value)
+        self.assertIsNotNone(scalar)
+        parsed, _ = split_fm(f"---\nk: {scalar}\n---\n")
+        self.assertEqual(parsed.get("k"), value)
+        self.assertIsNone(atlas_optimise._yaml_scalar("two\nlines"))
+        self.assertIsNone(atlas_optimise._yaml_scalar("two\r\nlines"))
+
+    def test_navigation_filter_is_block_aware(self) -> None:
+        body = (
+            "The worker sends each production request\n"
+            "[only after approval](approval.md)\n"
+            "through the audited gateway."
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertIn("only after approval", normalise_claim_text(claim_text))
+        self.assertFalse(normalised_contains(
+            "The worker sends each production request through the audited gateway.",
+            claim_text,
+        ))
+        self.assertIn("only after approval", normalise_claim_text(evidence_text(body)))
+
+        nav = "[Previous](a.md)\n[Next](b.md)\n"
+        self.assertEqual(normalise_claim_text(evidence_text(nav)), "")
+
+    def test_navigation_lines_are_excluded_from_claim_and_evidence_text(self) -> None:
+        body = (
+            "[Previous](a.md) · [Next](b.md)\n"
+            "[Back to index](index.md)\n"
+            "[Home](../index.md) > [Course](index.md) > Module 2\n"
+            "[[Back]]\n"
+            "The garden plan keeps water levels steady."
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertIn("garden plan", claim_text)
+        self.assertNotIn("Previous", claim_text)
+        self.assertTrue(is_navigation_line("[Back to index](index.md)"))
+        self.assertTrue(is_navigation_line("[[Back]]"))
+        filtered = evidence_text(body)
+        self.assertNotIn("Previous", filtered)
+        self.assertNotIn("Back to index", filtered)
+        self.assertIn("garden plan", filtered)
+        self.assertFalse(normalised_contains("Back to index", evidence_text(body)))
+
+    def test_apply_journal_restores_files_and_removes_created_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            original = root / "existing.md"
+            original.write_text("before", encoding="utf-8")
+            journal = atlas_optimise._ApplyJournal(root)
+            journal.write(original, "after")
+            created = root / "new" / "gist.md"
+            journal.mkdir(created.parent)
+            journal.write(created, "gist")
+            rolled_back = journal.rollback()
+            self.assertEqual(rolled_back, 2)
+            self.assertEqual(original.read_text(encoding="utf-8"), "before")
+            self.assertFalse(created.exists())
+            self.assertFalse(created.parent.exists())
+        self.assertIn("Back to index", "[Back to index](index.md)")
+
+    def test_sentence_boundaries_ignore_code_abbreviations_and_nested_fences(self) -> None:
+        claims = atlas_optimise._claim_lines(
+            "The retry is `Stop! retry` then it succeeds. Dr. Rivera reviews the plan."
+        )
+        self.assertEqual(
+            claims[0]["text"],
+            "The retry is `Stop! retry` then it succeeds.",
+        )
+        four_fence = (
+            "````markdown\n"
+            "```python\n"
+            "HiddenClaim! is not exposed\n"
+            "```\n"
+            "Still inside the four-backtick fence.\n"
+            "````\n"
+            "A visible sentence follows."
+        )
+        claims = atlas_optimise._claim_lines(four_fence)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertNotIn("HiddenClaim", claim_text)
+        self.assertNotIn("Still inside", claim_text)
+        self.assertIn("A visible sentence follows.", claim_text)
+        tilde_fence = (
+            "~~~markdown\nA hidden claim! remains hidden.\n``` \nStill hidden.\n~~~\n"
+            "A visible garden sentence follows."
+        )
+        claims = atlas_optimise._claim_lines(tilde_fence)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertNotIn("hidden claim", claim_text.lower())
+        self.assertIn("A visible garden sentence follows.", claim_text)
+
+    def test_claim_text_is_idempotent_across_tricky_samples(self) -> None:
+        samples = (
+            "> The retry gate requires `count` > 0 before another request.",
+            "**water\nlevels**",
+            "`[weekly review](review.md)`",
+            "`__version__`",
+            "**see `cfg` now**",
+            "Use `2**3` and `__init__`.",
+            "Run 2**3 and name a__b.",
+            "> ![chart](chart.png)\n> [weekly review](review.md)",
+        )
+        for sample in samples:
+            once = normalise_claim_text(sample)
+            with self.subTest(sample=sample):
+                self.assertEqual(normalise_claim_text(once), once)
+
+    def test_code_spans_and_wrapped_emphasis_extract_without_grounding_drift(self) -> None:
+        body = (
+            "> The retry gate requires `count` > 0 before sending another request.\n"
+            "\n"
+            "**water\nlevels** are kept steady.\n"
+            "\n"
+            "Literal `[weekly review](review.md)` and `__version__` stay intact.\n"
+            "\n"
+            "**see `cfg` now**"
+        )
+        claims = atlas_optimise._claim_lines(body)
+        claim_text = "\n".join(claim["text"] for claim in claims)
+        self.assertIn("`count` > 0", normalise_claim_text(
+            "The retry gate requires `count` > 0 before sending another request."
+        ))
+        self.assertIn("water levels", claim_text)
+        self.assertIn("`[weekly review](review.md)`", claim_text)
+        self.assertIn("`__version__`", claim_text)
+        self.assertIn("see `cfg` now", claim_text)
+
+    def test_numbered_claim_extract_keeps_full_sentence(self) -> None:
+        claims = atlas_optimise._claim_lines(
+            "## Content\n\n1. The garden plan keeps water levels steady with a weekly review.\n"
+            "   It also records the next check."
+        )
+        self.assertTrue(claims)
+        self.assertEqual(
+            claims[0]["text"],
+            "The garden plan keeps water levels steady with a weekly review.",
+        )
+
+    def test_oversized_related_component_splits_and_apply_rejects_hand_edited_task(self) -> None:
+        root = init_store(self.base)
+        notes = root / "notes"
+        for index in range(8):
+            relates = ""
+            if index < 7:
+                relates = (
+                    f"relates_to:\n"
+                    f"  - path: notes/page-{index + 1}.md\n"
+                    "    kind: related\n"
+                )
+            memory_page(
+                notes,
+                f"page-{index}.md",
+                description=LONG,
+                body="## Content\n\nThe page records a clear claim with enough useful text.",
+            )
+            path = notes / f"page-{index}.md"
+            text = path.read_text(encoding="utf-8")
+            text = text.replace("created: 2026-10-06\n", "created: 2026-10-06\n" + relates)
+            path.write_text(text, encoding="utf-8")
+        planned = run(
+            OPT, "plan", "--root", str(root), "--target", "notes",
+            "--out-dir", str(self.base / "cluster-out"), "--json",
+        )
+        self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+        plan_data = json.loads(planned.stdout)
+        fills = [t for t in tasks(plan_data) if t["kind"] == "missing-gist-fill"]
+        self.assertEqual(len(fills), 8)
+        self.assertTrue(all(len(t["evidence"]["parents"]) == 1 for t in fills))
+        self.assertTrue(all(t["evidence"]["cluster_split"] == "oversized" for t in fills))
+
+        forged = fills[0]
+        forged["evidence"]["parents"] = [f"notes/page-{index}.md" for index in range(6)]
+        forged["hashes"].update({
+            key: hashlib.sha256((root / key).read_bytes()).hexdigest()
+            for key in forged["evidence"]["parents"]
+        })
+        forged["paths"] = [forged["evidence"]["new_path"], *forged["evidence"]["parents"]]
+        plan_path = self.base / "cluster-out" / "plan.json"
+        plan_path.write_text(json.dumps(plan_data), encoding="utf-8")
+        refused = run(
+            OPT, "apply", "--root", str(root), "--target", "notes",
+            "--plan", str(plan_path), "--confirm", forged["id"],
+        )
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("cluster limit", refused.stdout + refused.stderr)
 
     def test_empty_parent_is_handoff_and_residual_does_not_fail(self) -> None:
         root = init_store(self.base)
