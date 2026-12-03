@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from atlas_cli.commands import refcmd as ref_mod  # noqa: E402
 from atlas_cli.commands.refcmd import (  # noqa: E402
     RefError,
+    RewriteInstalled,
     _open_store_parent,
     _parse_relation_value,
     _rewrite_regular,
@@ -175,6 +177,118 @@ def nofollow_missing_refused(tmp: Path, failures: list[str]) -> None:
         failures.append(f"missing O_NOFOLLOW should refuse exclude: {result}")
     else:
         print("[PASS] prune ignore refuses info/exclude without O_NOFOLLOW")
+
+
+def tracked_lock_refused(tmp: Path, failures: list[str]) -> None:
+    store = tmp / "tracked-lock"
+    init = run(["init", "--root", str(store), "--json"])
+    if init.returncode != 0:
+        failures.append(f"tracked lock init failed: {init.stderr}")
+        return
+    git(store, ["init", "-b", "main"])
+    lock = store / ".atlas-ref-prune.lock"
+    lock.write_text("lock\n", encoding="utf-8")
+    git(store, ["add", "--", ".atlas-ref-prune.lock"])
+    from atlas_cli.core.ignore_guard import ensure_prune_lock_ignored
+
+    result = ensure_prune_lock_ignored(store)
+    if result.status != "failed" or "tracked" not in (result.reason or ""):
+        failures.append(f"tracked prune lock should be refused: {result}")
+    else:
+        print("[PASS] prune refuses a tracked lock")
+
+
+def missing_directory_flag_refused(tmp: Path, failures: list[str]) -> None:
+    saved = getattr(os, "O_DIRECTORY", None)
+    try:
+        if saved is not None:
+            delattr(os, "O_DIRECTORY")
+        try:
+            _open_store_parent(tmp, "living.md")
+        except RefError as exc:
+            if "O_DIRECTORY" not in str(exc):
+                failures.append(f"missing O_DIRECTORY refusal was unclear: {exc}")
+            else:
+                print("[PASS] missing O_DIRECTORY is a refusal")
+        else:
+            failures.append("missing O_DIRECTORY did not refuse")
+    finally:
+        if saved is not None:
+            os.O_DIRECTORY = saved
+
+
+def hyphen_path_is_store_relative(tmp: Path, failures: list[str]) -> None:
+    root = tmp / "hyphen-path"
+    root.mkdir()
+    escaped = _relation_path_escapes(root, "-note.md")
+    absolute = _relation_path_escapes(root, "/note.md")
+    try:
+        rel = ref_mod._store_rel(root, "-note.md")
+    except RefError as exc:
+        failures.append(f"leading hyphen path was rejected: {exc}")
+        return
+    if escaped or not absolute or rel != "-note.md":
+        failures.append(f"leading hyphen should be a store path: escapes={escaped} absolute={absolute} rel={rel}")
+    else:
+        print("[PASS] a leading hyphen is a store path")
+
+
+def bare_marker_is_retargeted(failures: list[str]) -> None:
+    text = "---\nrelates_to:\n  -\n    path: dead.md\n    kind: related\n---\n\nbody\n"
+    updated, count = rewrite_relates_to(text, {"dead.md"}, "summary.md", False)
+    from atlas_optimise import _history_path_lines
+
+    history = _history_path_lines(text)
+    path_line = next(i for i, line in enumerate(text.splitlines(True)) if "path: dead.md" in line)
+    if count != 1 or "dead.md" in updated or "path: summary.md" not in updated or path_line in history:
+        failures.append(
+            f"bare list marker was not a live edge: count={count} history={history} text={updated}"
+        )
+    else:
+        print("[PASS] a bare list marker is a live relation")
+
+
+def linked_worktree_exclude(tmp: Path, failures: list[str]) -> None:
+    store = tmp / "worktree-main"
+    init = run(["init", "--root", str(store), "--json"])
+    if init.returncode != 0:
+        failures.append(f"linked worktree init failed: {init.stderr}")
+        return
+    git(store, ["init", "-b", "main"])
+    git(store, ["add", "-A"])
+    git(store, ["commit", "-m", "init"])
+    linked = tmp / "worktree-link"
+    git(store, ["worktree", "add", "--detach", str(linked), "HEAD"])
+    from atlas_cli.core.ignore_guard import ensure_prune_lock_ignored
+
+    result = ensure_prune_lock_ignored(linked)
+    if result.status == "failed":
+        failures.append(f"linked worktree exclude was refused: {result}")
+    else:
+        print("[PASS] prune exclude works in a linked worktree")
+
+
+def directory_fsync_failure_is_not_success(tmp: Path, failures: list[str]) -> None:
+    store = tmp / "fsync-dir"
+    store.mkdir()
+    (store / "living.md").write_bytes(b"old\n")
+    real = os.fsync
+
+    def boom(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "dir fsync failed")
+        real(fd)
+
+    os.fsync = boom
+    try:
+        try:
+            ref_mod._rewrite_store(store, "living.md", b"new\n", expected=b"old\n")
+        except (RefError, RewriteInstalled):
+            print("[PASS] directory fsync failure is not a successful rewrite")
+        else:
+            failures.append("directory fsync failure reported a successful rewrite")
+    finally:
+        os.fsync = real
 
 
 def empty_ref_not_rewritten(tmp: Path, failures: list[str]) -> None:
@@ -504,6 +618,12 @@ def main() -> int:
         symlink_exclude_refused(tmp, failures)
         symlinked_info_refused(tmp, failures)
         nofollow_missing_refused(tmp, failures)
+        tracked_lock_refused(tmp, failures)
+        missing_directory_flag_refused(tmp, failures)
+        hyphen_path_is_store_relative(tmp, failures)
+        bare_marker_is_retargeted(failures)
+        linked_worktree_exclude(tmp, failures)
+        directory_fsync_failure_is_not_success(tmp, failures)
         empty_ref_not_rewritten(tmp, failures)
         present_ref_is_history(failures)
         rename_symbol_and_short_write(tmp, failures)

@@ -307,7 +307,7 @@ def _bad_relation_ref(value: object) -> str | None:
 
 def _relation_path_escapes(root: Path, target: str) -> bool:
     text = target.replace("\\", "/").strip()
-    if not text or text.startswith(("/", "-")) or "\0" in text:
+    if not text or text.startswith("/") or "\0" in text:
         return True
     try:
         cand = (root / text).resolve(strict=False)

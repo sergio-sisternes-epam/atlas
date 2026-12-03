@@ -50,6 +50,12 @@
 - `atlas ref prune` keeps the parent directory locked through a drop deletion and refuses the drop if that name reappears before the old page is deleted.
 - `atlas ref prune` includes the summary in `rewritten` when appending history edges changes that page.
 - `atlas ref show` and `atlas ref prune` require an Atlas store root and refuse a managed directory used as `--root`, including a custom `staging_dir`.
+- `atlas ref prune` refuses a `.atlas-ref-prune.lock` that is already tracked. An exclude line does not make a tracked lock untracked.
+- Prune refuses a platform without `O_DIRECTORY` or `O_NOFOLLOW` before opening a page, instead of raising `AttributeError`.
+- A successful prune fsyncs each parent directory after an exchange, drop, or rollback, and does not report success when that fsync fails.
+- A store-relative path may begin with `-`. Compile and prune still reject an absolute path, a `NUL`, and a path that leaves the store.
+- `atlas ref prune` installs its exclude line in a linked worktree, where `info/exclude` lives in the common git dir.
+- Optimise and prune retarget a live `relates_to` item whose list marker is on its own line.
 
 ## 0.14.1 - 2026-12-03
 

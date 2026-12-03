@@ -30,7 +30,7 @@ MD_LINK = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 TOP_KEY = re.compile(
     r"""^(?:[A-Za-z_][\w-]*|(['"])[A-Za-z_][\w-]*\1)\s*:"""
 )
-ITEM_START = re.compile(r"^(\s*)-\s+")
+ITEM_START = re.compile(r"^(\s*)-(?:\s+|$)")
 _RELATES_LINE = re.compile(
     r"""^(?:relates_to|(?P<q>['"])relates_to(?P=q))\s*:(?P<value>.*)$"""
 )
@@ -67,7 +67,12 @@ def _reject_rev(rev: str) -> None:
 
 def _store_rel(root: Path, raw: str) -> str:
     text = raw.strip().replace("\\", "/")
-    if not text or text.startswith(("/", "-")) or text.startswith(("http://", "https://", "atlas://")):
+    if (
+        not text
+        or "\0" in text
+        or text.startswith("/")
+        or text.startswith(("http://", "https://", "atlas://"))
+    ):
         raise RefError(f"path escapes store root: {raw}")
     parts: list[str] = []
     for part in text.split("/"):
@@ -242,16 +247,34 @@ def _field_parts(line: str) -> tuple[str, str, str] | None:
 _BLOCK_SCALAR = re.compile(r"^[|>][+-]?\d*\s*(?:#.*)?$")
 
 
+def _marker_only(line: str) -> bool:
+    """True when the line is a YAML list marker with no mapping field."""
+    return re.match(r"^\s*-\s*$", line.rstrip("\r\n")) is not None
+
+
+def _field_origin(lines: list[str]) -> int:
+    """First line that can hold a mapping field. A bare ``-`` is not that line."""
+    if lines and _marker_only(lines[0]):
+        origin = 1
+        while origin < len(lines) and not lines[origin].strip():
+            origin += 1
+        return origin
+    return 0
+
+
 def _top_level_field_indexes(lines: list[str]) -> list[int]:
     """Mapping keys of one relation item. Block-scalar prose is not a key."""
     if not lines:
         return []
-    first = _field_parts(lines[0])
+    origin = _field_origin(lines)
+    if origin >= len(lines):
+        return []
+    first = _field_parts(lines[origin])
     if first is None:
         return []
     base = len(first[0])
     indexes: list[int] = []
-    index = 0
+    index = origin
     while index < len(lines):
         line = lines[index]
         if not line.strip():
@@ -259,7 +282,7 @@ def _top_level_field_indexes(lines: list[str]) -> list[int]:
             continue
         field = _field_parts(line)
         indent = len(line) - len(line.lstrip(" \t"))
-        if field and (index == 0 or (len(field[0]) == base and indent == base)):
+        if field and (index == origin or (len(field[0]) == base and indent == base)):
             indexes.append(index)
             if _BLOCK_SCALAR.match(field[2].strip()):
                 index += 1
@@ -830,19 +853,43 @@ def rewrite_markdown_links(text: str, root: Path, page: Path, drop: set[str], su
     return MD_LINK.sub(repl, text), changed
 
 
+def _nofollow_flag() -> int:
+    flag = getattr(os, "O_NOFOLLOW", 0)
+    if not flag:
+        raise RefError("refusing to rewrite without O_NOFOLLOW")
+    return flag
+
+
+def _directory_flags() -> int:
+    """Read a directory without following it. Missing flags are a refusal, not a traceback."""
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not directory:
+        raise RefError("refusing to rewrite without O_DIRECTORY")
+    return os.O_RDONLY | directory | _nofollow_flag()
+
+
+def _fsync_dir(dirfd: int) -> None:
+    """Persist a directory entry before prune reports success or releases its lock."""
+    try:
+        os.fsync(dirfd)
+    except OSError as e:
+        raise RefError("parent directory was not durable") from e
+
+
 def _open_store_parent(root: Path, rel: str) -> tuple[int, str]:
     """Open the parent of a store-relative path without following any component."""
     parts = [part for part in rel.split("/") if part]
     if not parts or any(part in (".", "..") for part in parts):
         raise RefError(f"path escapes store root: {rel}")
+    flags = _directory_flags()
     try:
-        dirfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        dirfd = os.open(root, flags)
     except OSError as e:
         raise RefError(f"refusing to follow symlink {root}") from e
     try:
         for part in parts[:-1]:
             try:
-                nextfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirfd)
+                nextfd = os.open(part, flags, dir_fd=dirfd)
             except OSError as e:
                 raise RefError(f"refusing to follow symlink {rel}") from e
             os.close(dirfd)
@@ -860,7 +907,7 @@ def _read_dir_file(dirfd: int, name: str, label: str) -> bytes:
         raise RefError(f"refusing to read missing page {label}") from e
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise RefError(f"refusing to read non-regular page {label}")
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+    fd = os.open(name, os.O_RDONLY | _nofollow_flag() | os.O_NONBLOCK, dir_fd=dirfd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -970,14 +1017,16 @@ def _fcntl():
 
 def _open_prune_lock(store: Path) -> int:
     """Open the stable prune lock without following a symlink at that name."""
+    flags = _directory_flags()
+    nofollow = _nofollow_flag()
     try:
-        dirfd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        dirfd = os.open(store, flags)
     except OSError as e:
         raise RefError(f"refusing to follow symlink {store}") from e
     try:
         return os.open(
             ".atlas-ref-prune.lock",
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            os.O_CREAT | os.O_RDWR | nofollow,
             0o600,
             dir_fd=dirfd,
         )
@@ -1144,6 +1193,7 @@ def _rollback_exchange(
         or restored.st_ino != displaced_ino
     ):
         raise RefError(f"refusing to rewrite changed page {label}; displaced file left at {tmp}")
+    _fsync_dir(dirfd)
 
 
 def _abort_replaced_destination(
@@ -1220,6 +1270,7 @@ def _rewrite_dir_file(
     expected: bytes | None = None,
     expected_dev: int | None = None,
     expected_ino: int | None = None,
+    sync: bool = True,
 ) -> tuple[int, int]:
     if must_exist:
         try:
@@ -1233,7 +1284,7 @@ def _rewrite_dir_file(
         mode = stat.S_IMODE(info.st_mode)
     _lock_dir(dirfd, label)
     tmp = f".atlas-prune-{os.getpid()}-{abs(hash(label)) & 0xFFFFFFF:x}-{os.urandom(4).hex()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dirfd)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _nofollow_flag(), 0o600, dir_fd=dirfd)
     try:
         if mode is not None:
             os.fchmod(fd, mode)
@@ -1254,7 +1305,7 @@ def _rewrite_dir_file(
             if expected_dev is not None and (info.st_dev != expected_dev or info.st_ino != expected_ino):
                 raise RefError(f"refusing to rewrite changed page {label}")
             written = os.lstat(tmp, dir_fd=dirfd)
-            lockfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+            lockfd = os.open(name, os.O_RDONLY | _nofollow_flag() | os.O_NONBLOCK, dir_fd=dirfd)
             try:
                 os.set_blocking(lockfd, True)
                 _lock_fd(lockfd, label)
@@ -1417,9 +1468,20 @@ def _rewrite_dir_file(
                 raise RefError(
                     f"refusing to restore replaced page {label}; checked page left at {held}"
                 )
+            if sync:
+                _fsync_dir(dirfd)
             return replaced_info.st_dev, replaced_info.st_ino
         tmp = ""
         replaced = os.lstat(name, dir_fd=dirfd)
+        if sync:
+            try:
+                _fsync_dir(dirfd)
+            except RefError as e:
+                raise RewriteInstalled(
+                    f"refusing to rewrite {label}",
+                    dev=replaced.st_dev,
+                    ino=replaced.st_ino,
+                ) from e
         return replaced.st_dev, replaced.st_ino
     finally:
         if tmp:
@@ -1486,7 +1548,7 @@ def _preserve_checked_page(dirfd: int, data: bytes, mode: int) -> str:
     recovery = f".atlas-prune-recover-{os.getpid()}-{os.urandom(4).hex()}.tmp"
     fd = os.open(
         recovery,
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | _nofollow_flag(),
         0o600,
         dir_fd=dirfd,
     )
@@ -1553,7 +1615,7 @@ def _unlink_store(root: Path, rel: str, repo: Path, expected: str) -> tuple[byte
     try:
         _lock_dir(dirfd, rel)
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+            fd = os.open(name, os.O_RDONLY | _nofollow_flag() | os.O_NONBLOCK, dir_fd=dirfd)
         except FileNotFoundError as e:
             raise RefError(f"refusing to drop absent tip page {rel}") from e
         except OSError as e:
@@ -1586,6 +1648,11 @@ def _unlink_store(root: Path, rel: str, repo: Path, expected: str) -> tuple[byte
                 _rename_noreplace(dirfd, name, tmp)
             except OSError as exc:
                 raise RefError(f"refusing to drop replaced page {rel}") from exc
+            try:
+                _fsync_dir(dirfd)
+            except RefError as exc:
+                _restore_displaced(dirfd, name, tmp, rel)
+                raise RefError(f"refusing to drop {rel}; parent directory was not durable") from exc
             moved = os.lstat(tmp, dir_fd=dirfd)
             if moved.st_dev != info.st_dev or moved.st_ino != info.st_ino:
                 _restore_wrong_rename(dirfd, name, tmp, data, mode, rel)
@@ -1616,6 +1683,24 @@ def _unlink_store(root: Path, rel: str, repo: Path, expected: str) -> tuple[byte
                 os.unlink(tmp, dir_fd=dirfd)
             except OSError as exc:
                 _restore_failed_unlink(dirfd, name, tmp, rel, exc)
+            try:
+                _fsync_dir(dirfd)
+            except RefError as exc:
+                try:
+                    _rewrite_dir_file(
+                        dirfd,
+                        name,
+                        claimed,
+                        rel,
+                        must_exist=False,
+                        mode=stat.S_IMODE(claimed_info.st_mode),
+                        sync=False,
+                    )
+                except Exception:
+                    raise RefError(
+                        f"refusing to drop {rel}; deletion was not durable and the page remains unrestored"
+                    ) from exc
+                raise RefError(f"refusing to drop {rel}; parent directory was not durable") from exc
             return claimed, stat.S_IMODE(claimed_info.st_mode)
         finally:
             os.close(fd)

@@ -338,7 +338,7 @@ def _item_spans(lines: list[str], start: int, end: int) -> list[tuple[int, int]]
     spans: list[tuple[int, int]] = []
     item_indent: int | None = None
     for i in range(start + 1, end):
-        m = re.match(r"^(\s*)-\s", lines[i])
+        m = re.match(r"^(\s*)-(?:\s|$)", lines[i])
         if m and (item_indent is None or len(m.group(1)) == item_indent):
             item_indent = len(m.group(1))
             if spans:
@@ -369,17 +369,28 @@ def _parsed_span(lines: list[str], span: tuple[int, int]) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _marker_only(line: str) -> bool:
+    return re.match(r"^\s*-\s*$", line.rstrip("\r\n")) is not None
+
+
 def _top_level_indexes(lines: list[str], span: tuple[int, int]) -> list[int]:
     """Mapping keys of one relation item. Block-scalar prose is not a key."""
     start, end = span
     if start >= end:
         return []
-    first = _FIELD_LINE.match(lines[start].rstrip("\r\n"))
+    origin = start
+    if _marker_only(lines[start]):
+        origin = start + 1
+        while origin < end and not lines[origin].strip():
+            origin += 1
+    if origin >= end:
+        return []
+    first = _FIELD_LINE.match(lines[origin].rstrip("\r\n"))
     if not first:
         return []
     base = len(first.group(1))
     indexes: list[int] = []
-    index = start
+    index = origin
     while index < end:
         raw = lines[index].rstrip("\r\n")
         if not raw.strip():
@@ -387,7 +398,7 @@ def _top_level_indexes(lines: list[str], span: tuple[int, int]) -> list[int]:
             continue
         field = _FIELD_LINE.match(raw)
         indent = len(raw) - len(raw.lstrip(" \t"))
-        if field and (index == start or (len(field.group(1)) == base and indent == base)):
+        if field and (index == origin or (len(field.group(1)) == base and indent == base)):
             indexes.append(index)
             if _BLOCK_SCALAR.match(field.group(5).strip()):
                 index += 1
