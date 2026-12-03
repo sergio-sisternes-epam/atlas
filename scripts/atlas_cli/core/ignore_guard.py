@@ -9,8 +9,11 @@ edited; committed ``.gitignore`` files are never touched.
 
 from __future__ import annotations
 
+import errno
+import os
 import re
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -258,6 +261,153 @@ def guard_indexes(store: Path) -> GuardResult:
 
 
 MESH_PATTERNS = ("atlas-mesh.json.lock*", ".atlas-mesh.json.*.tmp")
+PRUNE_LOCK_NAME = ".atlas-ref-prune.lock"
+PRUNE_LOCK_CODE = "atlas_ref_prune_lock_ignore_failed"
+
+
+def _require_nofollow() -> int:
+    flag = getattr(os, "O_NOFOLLOW", 0)
+    if not flag:
+        raise OSError(errno.ENOTSUP, "refusing to update info/exclude without O_NOFOLLOW")
+    return flag
+
+
+def _directory_flag() -> int:
+    flag = getattr(os, "O_DIRECTORY", 0)
+    if not flag:
+        raise OSError(errno.ENOTSUP, "refusing to update info/exclude without O_DIRECTORY")
+    return flag
+
+
+def _git_leaf(store: Path, raw: str | None) -> str | None:
+    """Path git printed, without resolving symlinks. Relative paths stay under the store."""
+    if not raw:
+        return None
+    if os.path.isabs(raw):
+        return raw
+    return os.path.join(str(store), raw)
+
+
+def _open_exclude_dir(store: Path) -> tuple[int, str]:
+    """Open the ``info`` directory that holds ``info/exclude``.
+
+    A linked worktree keeps that file in the common git dir, not under
+    ``--absolute-git-dir``. Accept only a git-reported path that is
+    ``info/exclude`` in the absolute git dir or the absolute common dir.
+    """
+    nofollow = _require_nofollow()
+    directory = _directory_flag()
+    git_dir_rel = _git(store, "rev-parse", "--git-dir")
+    git_dir = _git(store, "rev-parse", "--absolute-git-dir")
+    if not git_dir_rel or not git_dir or not os.path.isabs(git_dir):
+        raise OSError(errno.EINVAL, "git rev-parse failed")
+    git_dir_leaf = _git_leaf(store, git_dir_rel)
+    if git_dir_leaf and os.path.islink(git_dir_leaf):
+        raise OSError(errno.ELOOP, "refusing to follow symlink git dir")
+    common_rel = _git(store, "--git-dir", git_dir, "rev-parse", "--git-common-dir")
+    common_leaf = _git_leaf(store, common_rel)
+    if common_leaf and os.path.islink(common_leaf):
+        raise OSError(errno.ELOOP, "refusing to follow symlink git dir")
+    common_dir = _git(
+        store,
+        "--git-dir",
+        git_dir,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    )
+    exclude_raw = _git(store, "--git-dir", git_dir, "rev-parse", "--git-path", "info/exclude")
+    allowed = [os.path.normpath(os.path.join(git_dir, "info", "exclude"))]
+    if common_dir and os.path.isabs(common_dir):
+        allowed.append(os.path.normpath(os.path.join(common_dir, "info", "exclude")))
+    exclude_norm = os.path.normpath(exclude_raw) if exclude_raw else ""
+    if exclude_norm not in allowed:
+        raise OSError(errno.EINVAL, "refusing info/exclude outside the git directory")
+    opened = os.path.dirname(os.path.dirname(exclude_norm))
+    if os.path.basename(exclude_norm) != "exclude" or os.path.basename(os.path.dirname(exclude_norm)) != "info":
+        raise OSError(errno.EINVAL, "refusing info/exclude outside the git directory")
+    if os.path.islink(opened):
+        raise OSError(errno.ELOOP, "refusing to follow symlink git dir")
+    try:
+        gitfd = os.open(opened, os.O_RDONLY | directory | nofollow)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, "refusing to follow symlink git dir") from e
+        raise
+    try:
+        try:
+            infofd = os.open("info", os.O_RDONLY | directory | nofollow, dir_fd=gitfd)
+        except FileNotFoundError:
+            os.mkdir("info", dir_fd=gitfd)
+            infofd = os.open("info", os.O_RDONLY | directory | nofollow, dir_fd=gitfd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise OSError(errno.ELOOP, "refusing to follow symlink info") from e
+            raise
+    finally:
+        os.close(gitfd)
+    return infofd, "exclude"
+
+
+def _read_regular_exclude(dirfd: int, name: str) -> str:
+    """Read ``info/exclude`` through a directory fd. A symlink is not followed."""
+    nofollow = _require_nofollow()
+    try:
+        fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=dirfd)
+    except FileNotFoundError:
+        try:
+            info = os.lstat(name, dir_fd=dirfd)
+        except FileNotFoundError:
+            return ""
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(errno.ELOOP, "refusing to follow symlink info/exclude")
+        raise
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, "refusing to follow symlink info/exclude") from e
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "refusing non-regular info/exclude")
+        chunks: list[bytes] = []
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """Write every byte. A zero-length result is a failure, not success."""
+    view = memoryview(payload)
+    while len(view):
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write to info/exclude")
+        view = view[written:]
+
+
+def _append_regular_exclude(dirfd: int, name: str, text: str) -> None:
+    """Append through a directory fd. A symlink is not followed or created through."""
+    nofollow = _require_nofollow()
+    flags = os.O_WRONLY | os.O_APPEND | nofollow
+    try:
+        fd = os.open(name, flags, dir_fd=dirfd)
+    except FileNotFoundError:
+        fd = os.open(name, flags | os.O_CREAT, 0o644, dir_fd=dirfd)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, "refusing to follow symlink info/exclude") from e
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "refusing non-regular info/exclude")
+        _write_all(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 def ensure_mesh_lock_ignored(project: Path) -> GuardResult:
@@ -299,6 +449,58 @@ def ensure_mesh_lock_ignored(project: Path) -> GuardResult:
         with exclude.open("a", encoding="utf-8") as fh:
             fh.write(lead + "".join(f"{line}\n" for line in missing))
         return GuardResult(IGNORED_ADDED, code, pattern, str(exclude), missing[0])
+    except OSError as e:
+        return GuardResult(FAILED, code, pattern, str(exclude) if exclude else None, reason=_os_reason(e))
+    except Exception as e:  # noqa: BLE001 - a guard never fails the command
+        return GuardResult(FAILED, code, pattern, str(exclude) if exclude else None, reason=str(e) or type(e).__name__)
+
+
+def ensure_prune_lock_ignored(store: Path) -> GuardResult:
+    """Append the exact prune lock path to ``info/exclude``. Never raises.
+
+    The lock stays in the store so cooperating prunes share one inode. A
+    store that is itself a worktree must not be able to commit that file.
+    """
+    code = PRUNE_LOCK_CODE
+    pattern = "/" + PRUNE_LOCK_NAME
+    exclude: Path | None = None
+    try:
+        if shutil.which("git") is None or not store.is_dir():
+            return GuardResult(NOT_GIT, code, pattern)
+        if _git(store, "rev-parse", "--is-inside-work-tree") != "true":
+            return GuardResult(NOT_GIT, code, pattern)
+        top = _git(store, "rev-parse", "--show-toplevel")
+        exclude_raw = _git(store, "rev-parse", "--git-path", "info/exclude")
+        if not top or not exclude_raw:
+            return GuardResult(FAILED, code, pattern, reason="git rev-parse failed")
+        rel_posix = store.resolve().relative_to(Path(top).resolve()).as_posix()
+        rel_posix = "" if rel_posix == "." else rel_posix
+        exclude = Path(exclude_raw)
+        if not exclude.is_absolute():
+            exclude = store / exclude
+        escaped = _GLOB_SPECIAL.sub(r"\\\1", rel_posix)
+        prefix = f"/{escaped}/" if escaped else "/"
+        line = prefix + PRUNE_LOCK_NAME
+        # Ignore rules do not apply to a path already in the index.
+        if _git(store, "ls-files", "--error-unmatch", "--", PRUNE_LOCK_NAME) is not None:
+            return GuardResult(
+                FAILED,
+                code,
+                pattern,
+                str(exclude),
+                reason="prune lock is already tracked",
+            )
+        dirfd, name = _open_exclude_dir(store)
+        try:
+            existing = _read_regular_exclude(dirfd, name)
+            have = {item.strip() for item in existing.splitlines()}
+            if line in have:
+                return GuardResult(ALREADY_IGNORED, code, pattern, str(exclude), line)
+            lead = "" if not existing or existing.endswith("\n") else "\n"
+            _append_regular_exclude(dirfd, name, f"{lead}{line}\n")
+        finally:
+            os.close(dirfd)
+        return GuardResult(IGNORED_ADDED, code, pattern, str(exclude), line, note="the prune lock stays")
     except OSError as e:
         return GuardResult(FAILED, code, pattern, str(exclude) if exclude else None, reason=_os_reason(e))
     except Exception as e:  # noqa: BLE001 - a guard never fails the command
