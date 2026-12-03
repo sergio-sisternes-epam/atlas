@@ -38,7 +38,7 @@ from test_graph import PAGES, SCHEMA_V1  # noqa: E402
 CLEAN_ENV = ("ATLAS_RECALL_ENGINE", "ATLAS_TEST_PLATFORM", "ATLAS_NANOGRAPH_BIN", "ATLAS_PLATFORM_OVERRIDE", "TMPDIR")
 SCAFFOLD = (".env.nano", ".env", "nanograph.toml")
 USER_ENV_NANO = "USER_NANO_SETTING=from-user-env-nano\n"
-USER_DOTENV = "OPENAI_API_KEY=sk-fake-not-real-secret\nUSER_DOTENV_SETTING=1\n"
+USER_DOTENV = "OPENAI_API_KEY=placeholder-not-a-key\nUSER_DOTENV_SETTING=1\n"
 PATH_OPTIONS = ("--db", "--schema", "--data", "--query")
 
 

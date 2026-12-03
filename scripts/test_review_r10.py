@@ -41,8 +41,8 @@ from atlas_cli.core.projection import ProjectedPage  # noqa: E402
 from test_recall_bm25 import make_store  # noqa: E402
 
 SECRETS = {
-    "GITHUB_TOKEN": "ghp_r10_fake_github_token",
-    "GH_TOKEN": "gho_r10_fake_gh_token",
+    "GITHUB_TOKEN": "placeholder-not-a-key",
+    "GH_TOKEN": "placeholder-not-a-key",
     "COPILOT_GITHUB_TOKEN": "r10_fake_copilot_token",
     "AWS_SECRET_ACCESS_KEY": "r10_fake_aws_secret",
 }

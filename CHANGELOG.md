@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1 - 2026-12-03
+
+- Fixed: test fixture uses a non-key-shaped placeholder
+
 ## 0.14.0 - 2026-12-02
 
 - Navigation lines are no longer evidence for gist descriptions, and combined
