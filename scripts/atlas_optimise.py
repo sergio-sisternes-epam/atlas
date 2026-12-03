@@ -38,7 +38,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from atlas_cli import __version__ as PACKAGE_VERSION  # noqa: E402
 from atlas_cli.commands.validate import GIST_PARENT_TYPES, MISSING_GIST_TYPES  # noqa: E402
-from atlas_cli.core.frontmatter import FrontmatterError, read_page  # noqa: E402
+from atlas_cli.core.claimtext import (  # noqa: E402
+    evidence_text,
+    is_navigation_line,
+    navigation_only_lines,
+    normalise_claim_text,
+    normalised_contains,
+)
+from atlas_cli.core.frontmatter import (  # noqa: E402
+    FrontmatterError,
+    read_page,
+    split_fm,
+    split_fm_v2,
+)
 from atlas_cli.core.paths import CONTRACT_FILENAMES, CONTRACT_NAME, RESERVED  # noqa: E402
 from atlas_cli.core.recall_config import schema_version  # noqa: E402
 from atlas_cli.core.schema import (  # noqa: E402
@@ -49,7 +61,7 @@ from atlas_cli.core.schema import (  # noqa: E402
 )
 
 MD_LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)((?:\s+[^)]*)?)\)")
-LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 ATLAS_URI = re.compile(r"atlas://\S+")
 REMOTE_PREFIXES = ("http://", "https://", "mailto:", "atlas://", "#")
 LAYER_SUFFIX = {"gist": ".gist.md", "schema": ".schema.md", "memory": ".memory.md"}
@@ -77,6 +89,7 @@ DEFAULT_SINCE_HOURS = 24
 DEFAULT_COST_CEILING = 200
 MIN_CLAIM_CHARS = 12
 MIN_PROSE_CHARS = 40
+MAX_FILL_CLUSTER = 5
 WORK_ID = "2026-10-06-atlas-optimise-vnext"
 FOLLOW_ON_WORK_ID = "2026-10-06-atlas-force-gist-compile-green"
 BOILERPLATE_SECTIONS = frozenset({"provenance", "related", "see also"})
@@ -634,51 +647,176 @@ def _parents_with_gist(store: Store) -> dict[str, list[str]]:
 
 def _scan_findings(text: str) -> list[dict]:
     findings = []
-    for rule, pattern in SECRET_RULES:
-        if text and pattern.search(text):
-            findings.append({"class": "secret", "severity": "high", "rule": rule, "type": "secret"})
-    for rule, pattern in PII_RULES:
-        if text and pattern.search(text):
-            findings.append({"class": "pii", "severity": "high", "rule": rule, "type": "pii"})
-    for rule, pattern in MEDIUM_RULES:
-        if text and pattern.search(text):
-            findings.append({
-                "class": "booking",
-                "severity": "medium",
-                "rule": rule,
-                "type": "booking_manage_reference",
-            })
+    scan_texts = (
+        text,
+        normalise_claim_text(text),
+        re.sub(r"[\r\n]+", "", text),
+    ) if text else ()
+    seen = set()
+    for scan_text in scan_texts:
+        for rule, pattern in SECRET_RULES:
+            if scan_text and pattern.search(scan_text):
+                key = ("secret", rule)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({"class": "secret", "severity": "high", "rule": rule, "type": "secret"})
+        for rule, pattern in PII_RULES:
+            if scan_text and pattern.search(scan_text):
+                key = ("pii", rule)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({"class": "pii", "severity": "high", "rule": rule, "type": "pii"})
+        for rule, pattern in MEDIUM_RULES:
+            if scan_text and pattern.search(scan_text):
+                key = ("booking", rule)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({
+                        "class": "booking",
+                        "severity": "medium",
+                        "rule": rule,
+                        "type": "booking_manage_reference",
+                    })
     return findings
 
 
 def _claim_prose(line: str) -> str:
-    text = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", line.strip())
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
-    text = re.sub(r"\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line.strip())
     text = re.sub(r"\[\[[^\]]+\]\]", "", text)
-    text = re.sub(r"`[^`]+`", "", text)
-    return re.sub(r"\s+", " ", text).strip()
+    return normalise_claim_text(text)
+
+
+_COMMON_ABBREVIATIONS = ("Dr.", "Mr.", "Mrs.", "Ms.", "St.", "vs.", "etc.", "e.g.", "i.e.")
+
+
+def _first_complete_sentence(text: str) -> str:
+    """Find the first sentence end outside exact-length inline code spans."""
+    index = 0
+    while index < len(text):
+        if text[index] == "`":
+            run_end = index
+            while run_end < len(text) and text[run_end] == "`":
+                run_end += 1
+            length = run_end - index
+            search = run_end
+            closing = None
+            while search < len(text):
+                next_tick = text.find("`", search)
+                if next_tick == -1:
+                    break
+                close_end = next_tick
+                while close_end < len(text) and text[close_end] == "`":
+                    close_end += 1
+                if close_end - next_tick == length:
+                    closing = close_end
+                    break
+                search = close_end
+            if closing is not None:
+                index = closing
+                continue
+
+        if text[index] in ".!?":
+            if index + 1 < len(text) and not text[index + 1].isspace():
+                index += 1
+                continue
+
+            abbreviated = False
+            for abbreviation in _COMMON_ABBREVIATIONS:
+                start = index - len(abbreviation) + 1
+                if start >= 0 and text[start:index + 1] == abbreviation:
+                    before = text[start - 1] if start else " "
+                    if not before.isalnum() and before != "_":
+                        abbreviated = True
+                        break
+            if not abbreviated:
+                return text[:index + 1]
+        index += 1
+    return text
 
 
 def _claim_lines(body: str) -> list[dict]:
-    """Deterministic claim lines. Link-only, heading, and boilerplate lines are skipped."""
+    """Choose one complete sentence from each logical prose paragraph or list item."""
     content: list[dict] = []
     other: list[dict] = []
     section = ""
+    current: list[str] = []
+    current_line = 0
+    current_section = ""
+    in_fence = False
+    fence_char = ""
+    fence_length = 0
+    in_comment = False
+    nav_lines = navigation_only_lines(body)
+
+    def flush() -> None:
+        nonlocal current, current_line, current_section
+        if not current:
+            return
+        if current_section not in BOILERPLATE_SECTIONS:
+            logical_line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", " ".join(current).strip())
+            logical = normalise_claim_text(logical_line)
+            extract = _first_complete_sentence(logical)
+            if len(_claim_prose(extract)) >= MIN_CLAIM_CHARS:
+                item = {"line": current_line, "text": extract, "section": current_section}
+                (content if current_section == "content" else other).append(item)
+        current = []
+        current_line = 0
+
     for number, line in enumerate(body.splitlines(), 1):
+        raw = line.strip()
+        if number in nav_lines:
+            flush()
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line) if in_fence else None
+        if in_fence:
+            if (closing and closing.group(1)[0] == fence_char
+                    and len(closing.group(1)) >= fence_length):
+                in_fence = False
+                fence_char = ""
+                fence_length = 0
+            continue
+        if opening:
+            flush()
+            fence = opening.group(1)
+            fence_char = fence[0]
+            fence_length = len(fence)
+            in_fence = True
+            continue
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if "<!--" in line:
+            flush()
+            in_comment = "-->" not in line
+            continue
         if line.lstrip().startswith("#"):
+            flush()
             section = re.sub(r"^#+\s*", "", line.strip()).strip().lower()
             continue
-        raw = line.strip()
-        if not raw or raw.startswith("<!--"):
+        if not raw or raw.startswith("-->"):
+            flush()
             continue
-        if section in BOILERPLATE_SECTIONS:
+        if raw.startswith(">"):
+            flush()
             continue
-        prose = _claim_prose(raw)
-        if len(prose) < MIN_CLAIM_CHARS:
+        if raw.count("|") >= 2 or re.match(r"^\|?[\s:|-]+\|", raw):
+            flush()
             continue
-        item = {"line": number, "text": raw, "section": section}
-        (content if section == "content" else other).append(item)
+        if LIST_ITEM.match(line):
+            flush()
+            current = [raw]
+            current_line = number
+            current_section = section
+            continue
+        if not current:
+            current = [raw]
+            current_line = number
+            current_section = section
+        else:
+            current.append(raw)
+    flush()
     return content or other
 
 
@@ -690,28 +828,54 @@ def _plain_description(store: Store, key: str) -> str | None:
     parsed = _fm_lines(path.read_text(encoding="utf-8", errors="replace"))
     if parsed is None or _single_line_value(parsed[0], "description") is None:
         return None
-    return desc.strip()
+    return desc
 
 
-def _yaml_scalar(value: str) -> str | None:
-    """One-line YAML scalar that the package reader round-trips without escapes."""
-    if not value or value != value.strip() or "\n" in value or "\r" in value:
+def _yaml_scalar(value: str, schema_version: str = "1.0") -> str | None:
+    """One-line scalar verified with the frontmatter reader without changing value."""
+    if "\n" in value or "\r" in value:
         return None
-    if any(ch in value for ch in "\"'\\"):
+    if not value:
         return None
-    if re.match(r"^[A-Za-z0-9]", value) and not re.search(r"[:#\[\]\{\},&*!|>%@`]", value):
-        if value.lower() not in {"true", "false", "null", "yes", "no"}:
-            return value
-    if any(ch in value for ch in ":#[]{},&*!|>%@"):
+    plain = False
+    if (
+        re.match(r"^[A-Za-z0-9]", value)
+        and not any(ch in value for ch in "\"'\\")
+        and not re.search(r"[:#\[\]\{\},&*!|>%@`]", value)
+    ):
+        plain = value.lower() not in {"true", "false", "null", "yes", "no"}
+    if plain:
+        scalar = value
+    elif str(schema_version).strip() == "2.0":
+        scalar = json.dumps(value, ensure_ascii=False)
+    elif '"' in value and "'" not in value:
+        scalar = f"'{value}'"
+    else:
+        scalar = f'"{value}"'
+    frontmatter = f"---\nk: {scalar}\n---\n"
+    try:
+        parsed, _ = (
+            split_fm_v2(frontmatter)
+            if str(schema_version).strip() == "2.0"
+            else split_fm(frontmatter)
+        )
+    except (FrontmatterError, ValueError):
         return None
-    return f'"{value}"'
+    return scalar if parsed.get("k") == value else None
 
 
 def _grounded(text: str, meta: dict, body: str) -> bool:
     if not isinstance(text, str) or not text:
         return False
     desc = meta.get("description")
-    return text in body or (isinstance(desc, str) and text in desc)
+    return (
+        normalised_contains(text, evidence_text(body))
+        or text in body
+        or (
+            isinstance(desc, str)
+            and (normalised_contains(text, desc) or text in desc)
+        )
+    )
 
 
 def _evidence_pack(store: Store, parent_key: str) -> dict:
@@ -735,7 +899,7 @@ def _evidence_pack(store: Store, parent_key: str) -> dict:
     sufficient = False
     reason = "insufficient evidence: no plain description and no claim sentences"
     if description:
-        extract = description
+        extract = normalise_claim_text(description)
         extract_kind = "description"
         excerpt_rule = "parent-description"
         sufficient = True
@@ -746,8 +910,19 @@ def _evidence_pack(store: Store, parent_key: str) -> dict:
         excerpt_rule = "first-claim-line"
         sufficient = True
         reason = "first claim line"
+    if extract:
+        existing = {(item.get("class"), item.get("rule")) for item in findings}
+        for item in _scan_findings(extract):
+            key = (item.get("class"), item.get("rule"))
+            if key not in existing:
+                item.setdefault("path", parent_key)
+                item.setdefault("page_type", store.ptype(parent_key))
+                findings.append(item)
+                existing.add(key)
+    blocked = any(item["severity"] in ("critical", "high") for item in findings)
+    medium = any(item.get("rule") == "booking_manage_reference" for item in findings)
     prose = _gist_body_prose(extract, [item["text"] for item in claims]) if extract else None
-    if sufficient and (prose is None or _yaml_scalar(extract or "") is None):
+    if sufficient and (prose is None or _yaml_scalar(extract or "", store.version) is None):
         sufficient = False
         reason = "evidence cannot be written as minimal prose without invention"
         extract_out = None
@@ -1098,18 +1273,20 @@ def _receipt(plan: dict, *, phase: str, applied: list[str] | None = None, parent
     }
 
 
-def _fill_clusters(store: Store, parents: list[str]) -> list[list[str]]:
+def _fill_cluster_components(store: Store, parents: list[str]) -> list[tuple[list[str], bool]]:
     """Same-folder clusters among parents chosen for fill.
 
     Join only when co-located peers already have a relates_to edge or share
     a work_id. Cross-folder relates_to does not join. Unrelated neighbours
-    stay separate clusters, including singletons.
+    stay separate clusters, including singletons. Oversized components split
+    into deterministic singleton tasks rather than producing a broad gist.
     """
     by_folder: dict[str, list[str]] = {}
     for parent in parents:
         by_folder.setdefault(store.folder(parent), []).append(parent)
-    clusters: list[list[str]] = []
-    for folder, members in by_folder.items():
+    clusters: list[tuple[list[str], bool]] = []
+    for folder, members in sorted(by_folder.items()):
+        members = sorted(members)
         member_set = set(members)
         link = {member: member for member in members}
 
@@ -1144,9 +1321,17 @@ def _fill_clusters(store: Store, parents: list[str]) -> list[list[str]]:
         for member in members:
             grouped.setdefault(find(member), []).append(member)
         for group in grouped.values():
-            clusters.append(sorted(group))
-    clusters.sort(key=lambda group: group[0])
+            group = sorted(group)
+            if len(group) > MAX_FILL_CLUSTER:
+                clusters.extend(([member], True) for member in group)
+            else:
+                clusters.append((group, False))
+    clusters.sort(key=lambda item: item[0][0])
     return clusters
+
+
+def _fill_clusters(store: Store, parents: list[str]) -> list[list[str]]:
+    return [members for members, _ in _fill_cluster_components(store, parents)]
 
 
 def _cluster_pack(store: Store, parents: list[str]) -> dict:
@@ -1220,7 +1405,7 @@ def _cluster_pack(store: Store, parents: list[str]) -> dict:
                 if text and text not in claim_texts:
                     claim_texts.append(text)
     prose = _gist_body_prose(chosen["extract"], claim_texts)
-    if prose is None or _yaml_scalar(chosen["extract"] or "") is None:
+    if prose is None or _yaml_scalar(chosen["extract"] or "", store.version) is None:
         return empty("evidence cannot be written as minimal prose without invention")
     sources = []
     for pack in packs:
@@ -1239,6 +1424,7 @@ def _cluster_pack(store: Store, parents: list[str]) -> dict:
         "auto_eligible": bool(chosen["auto_eligible"]),
         "sources": sources,
         "extract_parent": chosen["parent"],
+        "cluster_split": "oversized" if any(pack.get("cluster_split") for pack in packs) else None,
         "enrich_optional": len(parents) > 1 and any(not pack["sufficient"] for pack in packs),
     }
 
@@ -1262,6 +1448,7 @@ def _fill_evidence(pack: dict, cls: str, *, proposed: dict | None, new_path: str
         "sources": pack.get("sources") or [],
         "proposed": proposed,
         "cluster_size": pack.get("cluster_size") or 1,
+        "cluster_split": pack.get("cluster_split"),
         "enrich_optional": bool(pack.get("enrich_optional")),
         "extract_parent": pack.get("extract_parent"),
     }
@@ -1275,8 +1462,10 @@ def _plan_fills(store: Store, scope: Scope, tasks: list[dict], auto_verbatim: bo
         parent for parent in sorted(scope.fill_parents)
         if store.ptype(parent) in MISSING_GIST_TYPES and not covered.get(parent)
     ]
-    for parents in _fill_clusters(store, uncovered):
+    for parents, oversized in _fill_cluster_components(store, uncovered):
         pack = _cluster_pack(store, parents)
+        if oversized:
+            pack["cluster_split"] = "oversized"
         anchor = pack.get("extract_parent") or parents[0]
         new_key = _new_gist_key(store, anchor)
         cls = _fill_class(pack, auto_verbatim)
@@ -1444,7 +1633,9 @@ def _plan_schema_fill(store: Store, folder: str, members: list[dict], tasks: lis
     findings = _scan_findings(f"{prose or ''}\n{description}")
     if schema_key and prose and members and not findings:
         title = f"{label} schema" if label else "Schema"
-        if _yaml_scalar(title) is None or (description and _yaml_scalar(description) is None):
+        if _yaml_scalar(title, store.version) is None or (
+            description and _yaml_scalar(description, store.version) is None
+        ):
             cls = "handoff"
             reason = "schema title or description cannot be written without invention"
             proposed = None
@@ -1698,8 +1889,15 @@ def plan_store(
         if not memory_parents:
             continue
         if any(
-            desc in store.pages[mk][2]
-            or (isinstance(store.pages[mk][1].get("description"), str) and desc in store.pages[mk][1]["description"])
+            normalised_contains(desc, evidence_text(store.pages[mk][2]))
+            or desc in store.pages[mk][2]
+            or (
+                isinstance(store.pages[mk][1].get("description"), str)
+                and (
+                    normalised_contains(desc, store.pages[mk][1]["description"])
+                    or desc in store.pages[mk][1]["description"]
+                )
+            )
             for mk in memory_parents
         ):
             continue
@@ -1707,8 +1905,9 @@ def plan_store(
         if len(memory_parents) > 1:
             tasks.append(_task(
                 "stale-gist-description", "handoff", [k, *memory_parents],
-                "shared gist description is not a substring of any derived_from memory parent; "
-                "path remember chooses an exact sentence. Optimise writes nothing here.",
+                "shared gist description is not present in any derived_from memory parent after "
+                "whitespace and markup normalisation; path remember chooses an exact sentence. "
+                "Optimise writes nothing here.",
                 {"gist_description": desc, "parents": memory_parents}, store,
                 tid=f"stale-gist-description:{k}"))
             continue
@@ -1948,8 +2147,85 @@ def write_out(plan: dict, out_dir: Path) -> list[str]:
 # apply
 
 
+class _ApplyJournal:
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self.originals: dict[Path, bytes | None] = {}
+        self.created_dirs: list[Path] = []
+        self.failed_paths: list[str] = []
+
+    def record(self, path: Path) -> None:
+        path = path.resolve(strict=False)
+        if path not in self.originals:
+            self.originals[path] = path.read_bytes() if path.is_file() else None
+
+    def mkdir(self, path: Path) -> None:
+        path = path.resolve(strict=False)
+        missing: list[Path] = []
+        current = path
+        while not current.exists() and current != self.root.parent:
+            missing.append(current)
+            if current == self.root:
+                break
+            current = current.parent
+        for directory in reversed(missing):
+            if directory not in self.created_dirs:
+                self.created_dirs.append(directory)
+        path.mkdir(parents=True, exist_ok=True)
+
+    def write(self, path: Path, text: str) -> None:
+        path = path.resolve(strict=False)
+        self.record(path)
+        path.write_text(text, encoding="utf-8")
+
+    def unlink(self, path: Path) -> None:
+        path = path.resolve(strict=False)
+        if path.exists():
+            self.record(path)
+            path.unlink()
+
+    def rollback(self) -> int:
+        successful = 0
+        for path in reversed(list(self.originals)):
+            original = self.originals[path]
+            try:
+                if original is None:
+                    if path.is_file() or path.is_symlink():
+                        path.unlink(missing_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+                successful += 1
+            except (OSError, PermissionError):
+                self.failed_paths.append(str(path))
+        for directory in reversed(self.created_dirs):
+            try:
+                directory.rmdir()
+            except (OSError, PermissionError):
+                pass
+        if self.failed_paths:
+            failed = ", ".join(sorted(self.failed_paths))
+            raise Refusal(
+                f"rollback incomplete; failed paths: {failed}; "
+                f"rolled back {successful} path(s)"
+            )
+        return successful
+        for directory in reversed(self.created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        return len(self.originals)
+
+
+_ACTIVE_APPLY_JOURNAL: _ApplyJournal | None = None
+
+
 def _write(path: Path, text: str) -> None:
-    path.write_text(text, encoding="utf-8")
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.write(path, text)
+    else:
+        path.write_text(text, encoding="utf-8")
 
 
 def _remove_line(path: Path, line: str) -> bool:
@@ -1977,7 +2253,16 @@ def _apply_stale_gist(store: Store, t: dict) -> None:
     gmeta, _ = read_page(gpath, store.version)
     mmeta, mbody = read_page(mpath, store.version)
     new = gmeta.get("description")
-    if not (isinstance(new, str) and new and (new in mbody or new in str(mmeta.get("description") or ""))):
+    if not (
+        isinstance(new, str)
+        and new
+        and (
+            normalised_contains(new, evidence_text(mbody))
+            or new in mbody
+            or normalised_contains(new, str(mmeta.get("description") or ""))
+            or new in str(mmeta.get("description") or "")
+        )
+    ):
         _write(gpath, gtext)
         raise Refusal(f"{gkey}: copied description did not round-trip; reverted")
 
@@ -2082,13 +2367,18 @@ def _apply_move(store: Store, t: dict) -> None:
 
     if old_path.parent != new_path.parent:
         text = MD_LINK.sub(own_link, text)
-    new_path.write_text(text, encoding="utf-8")
-    old_path.unlink()
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.record(new_path)
+        _ACTIVE_APPLY_JOURNAL.write(new_path, text)
+        _ACTIVE_APPLY_JOURNAL.unlink(old_path)
+    else:
+        new_path.write_text(text, encoding="utf-8")
+        old_path.unlink()
 
 
-def _render_gist(proposed: dict, parent_keys: list[str]) -> str:
-    description = _yaml_scalar(proposed["description"])
-    title = _yaml_scalar(proposed["title"])
+def _render_gist(proposed: dict, parent_keys: list[str], schema_version: str) -> str:
+    description = _yaml_scalar(proposed["description"], schema_version)
+    title = _yaml_scalar(proposed["title"], schema_version)
     if description is None or title is None:
         raise Refusal("gist text cannot be written as a one-line scalar")
     if not parent_keys:
@@ -2118,14 +2408,14 @@ def _render_gist(proposed: dict, parent_keys: list[str]) -> str:
     )
 
 
-def _render_schema(proposed: dict, members: list[dict]) -> str:
-    title = _yaml_scalar(proposed["title"])
+def _render_schema(proposed: dict, members: list[dict], schema_version: str) -> str:
+    title = _yaml_scalar(proposed["title"], schema_version)
     if title is None:
         raise Refusal("schema title cannot be written as a one-line scalar")
     description = proposed.get("description") or ""
     desc_line = ""
     if description:
-        scalar = _yaml_scalar(description)
+        scalar = _yaml_scalar(description, schema_version)
         if scalar is None:
             raise Refusal("schema description cannot be written as a one-line scalar")
         desc_line = f"description: {scalar}\n"
@@ -2161,6 +2451,8 @@ def _task_parents(task: dict) -> list[str]:
 
 def _assert_extract_matches(store: Store, task: dict) -> dict:
     parents = _task_parents(task)
+    if task.get("kind") == "missing-gist-fill" and len(parents) > MAX_FILL_CLUSTER:
+        raise Refusal(f"{task['id']}: fill parents exceed the {MAX_FILL_CLUSTER}-parent cluster limit")
     if not parents or any(parent not in store.pages for parent in parents):
         raise Refusal(f"{task['id']}: evidence parent missing")
     if len({store.folder(parent) for parent in parents}) != 1:
@@ -2175,7 +2467,7 @@ def _assert_extract_matches(store: Store, task: dict) -> dict:
     anchor = pack.get("extract_parent") or parents[0]
     meta, body = store.pages[anchor][1], store.pages[anchor][2]
     if not _grounded(pack["extract"], meta, body):
-        raise Refusal(f"{task['id']}: extract is not a verbatim substring of the parent")
+        raise Refusal(f"{task['id']}: extract is not present in the parent after normalisation")
     if len(_claim_prose(str(pack.get("body") or ""))) < MIN_PROSE_CHARS:
         raise Refusal(f"{task['id']}: gist body is not evidence-grade")
     return pack
@@ -2193,26 +2485,44 @@ def _apply_missing_gist(store: Store, task: dict) -> None:
         raise Refusal(f"{new_key} appeared after plan")
     if pack.get("body") != proposed.get("body"):
         raise Refusal(f"{task['id']}: proposed gist body is not the evidence pack")
-    text = _render_gist({**proposed, "description": pack["extract"], "body": pack["body"]}, parents)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = _render_gist(
+        {**proposed, "description": pack["extract"], "body": pack["body"]},
+        parents,
+        store.version,
+    )
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.mkdir(dest.parent)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
     _write(dest, text)
     try:
         gmeta, gbody = read_page(dest, store.version)
     except FrontmatterError as e:
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{new_key}: gist did not round-trip") from e
     anchor = pack.get("extract_parent") or parents[0]
     ameta, abody = store.pages[anchor][1], store.pages[anchor][2]
     if gmeta.get("description") != pack["extract"] or not _grounded(pack["extract"], ameta, abody):
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{new_key}: copied description did not round-trip; removed")
-    if pack["extract"] not in gbody and pack["extract"] not in str(gmeta.get("description") or ""):
-        dest.unlink(missing_ok=True)
+    if not normalised_contains(pack["extract"], gbody) and not normalised_contains(
+        pack["extract"], str(gmeta.get("description") or "")
+    ):
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{new_key}: gist body dropped the evidence extract; removed")
 
 
-def _set_description_line(lines: list[str], value: str) -> None:
-    scalar = _yaml_scalar(value)
+def _set_description_line(lines: list[str], value: str, schema_version: str) -> None:
+    scalar = _yaml_scalar(value, schema_version)
     if scalar is None:
         raise Refusal("description cannot be written as a one-line scalar")
     rendered = f"description: {scalar}\n"
@@ -2244,14 +2554,14 @@ def _apply_gist_enrich(store: Store, task: dict) -> None:
     lines, _rest = parsed
     if pack.get("body") != proposed.get("body"):
         raise Refusal(f"{task['id']}: proposed gist body is not the evidence pack")
-    _set_description_line(lines, pack["extract"])
+    _set_description_line(lines, pack["extract"], store.version)
     _write(gpath, "".join(lines) + "---\n\n## Content\n\n" + str(pack["body"]).rstrip() + "\n")
     try:
         gmeta, gbody = read_page(gpath, store.version)
     except FrontmatterError as e:
         _write(gpath, original)
         raise Refusal(f"{gist_key}: enrich did not round-trip; reverted") from e
-    if gmeta.get("description") != pack["extract"] or pack["extract"] not in gbody:
+    if gmeta.get("description") != pack["extract"] or not normalised_contains(pack["extract"], gbody):
         _write(gpath, original)
         raise Refusal(f"{gist_key}: enrich did not round-trip; reverted")
 
@@ -2286,13 +2596,19 @@ def _apply_schema_fill(store: Store, task: dict) -> None:
     dest = store.root / schema_key
     if dest.exists():
         raise Refusal(f"{schema_key} appeared after plan")
-    text = _render_schema(proposed, members)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = _render_schema(proposed, members, store.version)
+    if _ACTIVE_APPLY_JOURNAL is not None:
+        _ACTIVE_APPLY_JOURNAL.mkdir(dest.parent)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
     _write(dest, text)
     try:
         meta, body = read_page(dest, store.version)
     except FrontmatterError as e:
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{schema_key}: schema did not round-trip") from e
     related = {
         store.canonical(str(item.get("path") or ""))
@@ -2300,7 +2616,10 @@ def _apply_schema_fill(store: Store, task: dict) -> None:
         if _kind(item) == "related"
     }
     if any(member["path"] not in related for member in members) or prose not in body:
-        dest.unlink(missing_ok=True)
+        if _ACTIVE_APPLY_JOURNAL is not None:
+            _ACTIVE_APPLY_JOURNAL.unlink(dest)
+        else:
+            dest.unlink(missing_ok=True)
         raise Refusal(f"{schema_key}: schema prose did not round-trip; removed")
     _cue_schema(store, schema_key, str(meta.get("title") or proposed["title"]))
 
@@ -2356,19 +2675,80 @@ def _preflight_apply(root: Path, store: Store, selected: list[dict]) -> None:
             continue
         if _scan_findings(_live_promotion_text(store, task)) or _live_restricted(store, task):
             raise Refusal(f"{task['id']}: security scan blocked promotion")
-        if task["kind"] != "schema-fill":
-            continue
-        for member in (task.get("evidence") or {}).get("members") or []:
-            path = member.get("path")
-            exists = bool(path) and (root / path).exists()
-            created = any(
-                other["kind"] == "missing-gist-fill" and (other.get("evidence") or {}).get("new_path") == path
-                for other in selected
+        if task["kind"] == "missing-gist-fill":
+            pack = _assert_extract_matches(store, task)
+            proposed = task["evidence"].get("proposed") or {}
+            new_key = task["evidence"].get("new_path")
+            if not new_key:
+                raise Refusal(f"{task['id']}: missing gist has no destination")
+            dest = root / new_key
+            if dest.exists():
+                raise Refusal(f"{new_key} appeared after plan")
+            text = _render_gist(
+                {**proposed, "description": pack["extract"], "body": pack["body"]},
+                _task_parents(task),
+                store.version,
             )
-            if not exists and not created:
-                raise Refusal(
-                    f"{task['id']}: schema member {path} is not on disk and is not created by this apply"
+            try:
+                meta, _body = (
+                    split_fm_v2(text)
+                    if str(store.version).strip() == "2.0"
+                    else split_fm(text)
                 )
+            except (FrontmatterError, ValueError) as e:
+                raise Refusal(f"{task['id']}: missing gist output did not validate") from e
+            if meta.get("description") != pack["extract"]:
+                raise Refusal(f"{task['id']}: missing gist description did not validate")
+        elif task["kind"] == "schema-fill":
+            evidence = task.get("evidence") or {}
+            proposed = evidence.get("proposed") or {}
+            members = list(evidence.get("members") or [])
+            schema_key = proposed.get("path")
+            if not schema_key or not members:
+                raise Refusal(f"{task['id']}: schema fill has no evidence")
+            dest = root / schema_key
+            if dest.exists():
+                raise Refusal(f"{schema_key} appeared after plan")
+            prose = _minimal_schema_prose(members)
+            if prose is None or prose != proposed.get("body"):
+                raise Refusal(f"{task['id']}: schema prose is not the minimal evidence blurb")
+            for member in members:
+                path = member.get("path")
+                exists = bool(path) and (root / path).is_file()
+                created = any(
+                    other["kind"] == "missing-gist-fill"
+                    and (other.get("evidence") or {}).get("new_path") == path
+                    for other in selected
+                )
+                if not exists and not created:
+                    raise Refusal(
+                        f"{task['id']}: schema member {path} is not on disk and is not created by this apply"
+                    )
+                if exists:
+                    try:
+                        meta, _body = read_page(root / path, store.version)
+                    except FrontmatterError as e:
+                        raise Refusal(f"{task['id']}: unreadable schema member") from e
+                    if (
+                        str(meta.get("title") or "").strip() != member.get("title")
+                        or (
+                            meta.get("description").strip()
+                            if isinstance(meta.get("description"), str)
+                            else ""
+                        ) != (member.get("description") or "")
+                    ):
+                        raise Refusal(f"{task['id']}: schema evidence does not match {path}")
+            text = _render_schema(proposed, members, store.version)
+            try:
+                meta, body = (
+                    split_fm_v2(text)
+                    if str(store.version).strip() == "2.0"
+                    else split_fm(text)
+                )
+            except (FrontmatterError, ValueError) as e:
+                raise Refusal(f"{task['id']}: schema fill output did not validate") from e
+            if str(meta.get("title") or "") != str(proposed.get("title") or "") or prose not in body:
+                raise Refusal(f"{task['id']}: schema fill output did not round-trip")
 
 
 def _invocation(plan: dict) -> dict:
@@ -2421,47 +2801,59 @@ def apply_plan(root: Path, target: str, plan: dict, include_opt_in: bool, confir
     store = Store(root)
     _preflight_apply(root, store, selected)
     parents_before = _parent_snapshot(root, store, selected)
-    for t in selected:
-        kind = t["kind"]
-        if kind == "missing-gist-fill":
-            _apply_missing_gist(store, t)
-        elif kind == "gist-body-enrich":
-            _apply_gist_enrich(store, t)
-        elif kind == "schema-fill":
-            _apply_schema_fill(store, t)
-        elif kind in ("dead-index-cue", "layer-skip-cue"):
-            _remove_line(root / t["paths"][0], t["evidence"]["line"])
-        elif kind == "dead-schema-member":
-            _apply_relates_remove(store, t["paths"][0], t["evidence"]["member"])
-        elif kind == "uncovered-gist":
-            _apply_relates_add(store, t["paths"][0], t["paths"][1])
-        elif kind == "stale-gist-description":
-            _apply_stale_gist(store, t)
-        elif kind == "schema-index-cue":
-            _apply_schema_cue(store, t)
-        elif kind in ("layer-suffix", "subject-cluster", "work-cluster"):
-            store = Store(root)
-            reasons = _move_gates(store, t["paths"][0], t["evidence"]["new_path"])
-            if reasons:
-                raise Refusal(f"{t['id']}: gate failed at apply: {'; '.join(reasons)}")
-            _apply_move(store, t)
-            store = Store(root)
-        else:
-            raise Refusal(f"{t['id']}: unknown task kind {kind}")
-        applied.append(t["id"])
+    journal = _ApplyJournal(root)
+    global _ACTIVE_APPLY_JOURNAL
+    _ACTIVE_APPLY_JOURNAL = journal
+    try:
+        for t in selected:
+            kind = t["kind"]
+            if kind == "missing-gist-fill":
+                _apply_missing_gist(store, t)
+            elif kind == "gist-body-enrich":
+                _apply_gist_enrich(store, t)
+            elif kind == "schema-fill":
+                _apply_schema_fill(store, t)
+            elif kind in ("dead-index-cue", "layer-skip-cue"):
+                _remove_line(root / t["paths"][0], t["evidence"]["line"])
+            elif kind == "dead-schema-member":
+                _apply_relates_remove(store, t["paths"][0], t["evidence"]["member"])
+            elif kind == "uncovered-gist":
+                _apply_relates_add(store, t["paths"][0], t["paths"][1])
+            elif kind == "stale-gist-description":
+                _apply_stale_gist(store, t)
+            elif kind == "schema-index-cue":
+                _apply_schema_cue(store, t)
+            elif kind in ("layer-suffix", "subject-cluster", "work-cluster"):
+                store = Store(root)
+                reasons = _move_gates(store, t["paths"][0], t["evidence"]["new_path"])
+                if reasons:
+                    raise Refusal(f"{t['id']}: gate failed at apply: {'; '.join(reasons)}")
+                _apply_move(store, t)
+                store = Store(root)
+            else:
+                raise Refusal(f"{t['id']}: unknown task kind {kind}")
+            applied.append(t["id"])
 
-    parent_edits = 0
-    for key, blob in parents_before.items():
-        if (root / key).read_bytes() != blob:
-            parent_edits += 1
-    if parent_edits:
-        raise Refusal("optimise edited parent claim text")
-    if {n: _sha(root / n) for n in CONTRACT_FILENAMES} != contract_before:
-        raise Refusal("contract file changed during apply; this helper never writes contracts")
-    options = _invocation(plan)
-    residual = plan_store(
-        root, target, [], enforce_ceiling=False, **options,
-    )
+        parent_edits = 0
+        for key, blob in parents_before.items():
+            if (root / key).read_bytes() != blob:
+                parent_edits += 1
+        if parent_edits:
+            raise Refusal("optimise edited parent claim text")
+        if {n: _sha(root / n) for n in CONTRACT_FILENAMES} != contract_before:
+            raise Refusal("contract file changed during apply; this helper never writes contracts")
+        options = _invocation(plan)
+        residual = plan_store(
+            root, target, [], enforce_ceiling=False, **options,
+        )
+    except Exception as exc:
+        try:
+            rolled_back = journal.rollback()
+        except Refusal as rollback_error:
+            raise Refusal(f"{exc}; {rollback_error}") from exc
+        raise Refusal(f"{exc}; rolled back {rolled_back} path(s)") from exc
+    finally:
+        _ACTIVE_APPLY_JOURNAL = None
     receipt = _receipt(residual, phase="apply", applied=applied, parent_edits=parent_edits)
     return {
         "schema": "atlas-optimise-apply/v1",

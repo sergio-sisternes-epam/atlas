@@ -1,5 +1,5 @@
 name: atlas
-version: 0.13.1
+version: 0.14.0
 description: "Atlas is a distributed Semantic Knowledge Network built with technologies LLMs already know: git and markdown, with a SCHEMA and a CLI that keep agents inside pre-defined, extensible domains."
 author: Sergio Sisternes
 license: Apache-2.0
@@ -16,8 +16,7 @@ includes:
   - .apm/skills/panel-review/
 dependencies:
   apm:
-    - name: okf
-      marketplace: atlas
+    - sergio-sisternes-epam/okf#5246f7b193b58a32ac8a15fc76aedf37c42b042c
   python:
     - jsonschema>=4.0
     - click>=8.0

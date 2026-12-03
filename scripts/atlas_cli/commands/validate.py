@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from ..core.frontmatter import FrontmatterError, is_just_links, read_page
+from ..core.claimtext import evidence_text, normalised_contains
 from ..core.paths import RESERVED, iter_concept_md, rel, staging_files, store_root
 from ..core.mesh import consolidate as mesh_consolidate
 from ..core.identity import IdentityError, parse_pointer
@@ -984,13 +985,21 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
             memory_parents.append(found)
         if not memory_parents:
             continue
-        # N=1: the description must be a substring of that parent.
-        # N>1: union pack — a substring of at least one derived_from parent.
+        # N=1: the description must occur in that parent.
+        # N>1: union pack — it must occur in at least one derived_from parent.
         def _holds(found: tuple) -> bool:
             memory_meta, memory_body = found[1], found[2]
             memory_description = memory_meta.get("description")
-            return description in memory_body or (
-                isinstance(memory_description, str) and description in memory_description
+            return (
+                normalised_contains(description, evidence_text(memory_body))
+                or description in memory_body
+                or (
+                    isinstance(memory_description, str)
+                    and (
+                        normalised_contains(description, memory_description)
+                        or description in memory_description
+                    )
+                )
             )
 
         if any(_holds(found) for found in memory_parents):
