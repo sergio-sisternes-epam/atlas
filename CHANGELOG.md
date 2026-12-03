@@ -1,13 +1,12 @@
 # Changelog
 
-## Unreleased (targets 0.14.0)
+## Unreleased (targets 0.15.0)
 
 ### Added
 
 - Optional `relates_to[].ref` is a per-edge git rev. Absent `ref` is still tip. Present `ref` is not compiled and does not fail when the path is gone from HEAD. Relation `ref` is not mount `ref`.
 - `atlas ref show` prints a store path at a git rev. `atlas ref prune` drops named failed-path pages from tip, retargets inbound tip links to one summary, and keeps history on that summary's `ref` edges.
 - Runtime modules **history**, **version-hint**, and **prune**. Recall, remember, and terminate hand off to those cards. Claim A grain stays deferred.
-- Added SGM (Schema, Gist, Memory) index-cue guidance and memory-page recall receipt rules. Optimise writes schema cues at the top of folder indexes. New stores default `compile.structure.mode` to `off`; opt-in `warn` or `error` checks copied memory prose in existing schema cues without changing the memory rung or existing findings.
 
 ### Fixed
 
@@ -49,8 +48,25 @@
 - `atlas ref prune` keeps the parent directory locked through a drop deletion and refuses the drop if that name reappears before the old page is deleted.
 - `atlas ref prune` includes the summary in `rewritten` when appending history edges changes that page.
 - `atlas ref show` and `atlas ref prune` require an Atlas store root and refuse a managed directory used as `--root`, including a custom `staging_dir`.
+
+
+## 0.14.0 - 2026-12-02
+
+- Navigation lines are no longer evidence for gist descriptions, and combined
+  gist/schema apply operations roll back any partial filesystem changes.
+- Fixed wrapped gist claims: compile and optimise now match exactly after
+  whitespace and common Markdown markup normalisation; optimise extracts
+  whole first sentences, verifies quoted scalars with the store reader, and
+  splits fill clusters larger than five into recorded singletons.
 - Fixed structure cue checks for wrapped list items, fenced examples, and HTML comments.
-- Clarified SGM recall receipts: schema/gist stops remain valid when the opened page states the fact; the memory-page receipt applies when the fact is not on that page. An opened memory page counts as a hit regardless of stop label.
+- Added SGM (Schema, Gist, Memory) index-cue guidance and memory-page recall
+  receipt rules. Optimise writes schema cues at the top of folder indexes.
+  New stores default `compile.structure.mode` to `off`; opt-in `warn` or
+  `error` checks copied memory prose in existing schema cues without changing
+  the memory rung or existing findings.
+- Clarified SGM recall receipts: schema/gist stops remain valid when the opened
+  page states the fact; the memory-page receipt applies when the fact is not on
+  that page. An opened memory page counts as a hit regardless of stop label.
 - Fixed: `atlas index show/status` in mesh mode without `--store` no longer
   invent a store. Run from a consuming project's root (or a subdirectory)
   that has an `atlas-mesh.json` but is not itself a store, `show` reported a
@@ -478,6 +494,33 @@
   warning; the next build writes the new location only. Support is
   removed after 0.14.x. Atlas never deletes it: remove `.atlas-index/`
   yourself after rebuilding.
+- The `okf` dependency is pinned by commit
+  (`sergio-sisternes-epam/okf#5246f7b193b58a32ac8a15fc76aedf37c42b042c`)
+  instead of a marketplace reference.
+- Test fixtures build the AWS documentation example access key id at runtime
+  (as in 0.13.3).
+
+## 0.13.3 - 2026-12-01
+
+### Fixed
+
+- Test fixtures build the AWS documentation example access key id at runtime
+  rather than containing the literal. There is no runtime or CLI behaviour
+  change; 0.13.2 remains unchanged as tagged.
+
+## 0.13.2 - 2026-12-01
+
+### Fixed
+
+- Gist descriptions now match memory parent text through deterministic
+  whitespace and Markdown normalisation. Wrapped whole-sentence descriptions
+  compile when the complete normalised sentence is present in a parent body
+  or description; unchanged claims still fail `stale_upper_page`.
+- Optimise preserves whole-sentence gist extracts and content such as apostrophes
+  and colons in quoted one-line YAML scalars after round-trip verification.
+  Navigation lines are not evidence, and atomic apply rolls back partial writes.
+- Oversized fill clusters are split into deterministic singleton tasks capped
+  at five parents, with the split recorded in the optimisation receipt.
 
 ## 0.13.1 - 2026-10-09
 

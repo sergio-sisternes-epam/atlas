@@ -238,8 +238,12 @@ class BundleGuardTest(unittest.TestCase):
 
     def test_manifest_includes_only_skill_folders(self):
         manifest = (ROOT / "apm.yml").read_text(encoding="utf-8")
-        includes = [line.strip()[2:].strip() for line in manifest.split("includes:", 1)[1].splitlines() if line.strip().startswith("- ")]
-        includes = includes[: next((i for i, v in enumerate(includes) if ":" in v), len(includes))]
+        includes = []
+        for line in manifest.split("includes:", 1)[1].splitlines():
+            if line.strip() and not line[0].isspace():
+                break
+            if line.strip().startswith("- "):
+                includes.append(line.strip()[2:].strip())
         self.assertTrue(includes)
         for entry in includes:
             self.assertTrue(entry.startswith(".apm/skills/"), entry)
