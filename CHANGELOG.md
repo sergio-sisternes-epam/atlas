@@ -51,6 +51,9 @@
 - `atlas ref prune` includes the summary in `rewritten` when appending history edges changes that page.
 - `atlas ref show` and `atlas ref prune` require an Atlas store root and refuse a managed directory used as `--root`, including a custom `staging_dir`.
 
+## 0.14.1 - 2026-12-03
+
+- Fixed: test fixture uses a non-key-shaped placeholder
 
 ## 0.14.0 - 2026-12-02
 
