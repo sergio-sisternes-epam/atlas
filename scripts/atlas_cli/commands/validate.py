@@ -415,7 +415,7 @@ def _has_kind(meta: dict, kind: str) -> bool:
         if not isinstance(item, dict):
             continue
         k = str(item.get("kind") or item.get("role") or "").strip().lower()
-        if str(item.get("ref") or "").strip():
+        if "ref" in item:
             continue
         if k == want and str(item.get("path") or "").strip():
             return True
@@ -910,7 +910,7 @@ def _memory_findings(
         for item in rels:
             if not isinstance(item, dict):
                 continue
-            if str(item.get("ref") or "").strip():
+            if "ref" in item:
                 continue
             if str(item.get("kind") or item.get("role") or "").strip().lower() == kind:
                 out.append(item)
@@ -1044,7 +1044,7 @@ def _memory_findings(
             if invalid:
                 related = []
             for item in related:
-                if isinstance(item, dict) and str(item.get("ref") or "").strip():
+                if isinstance(item, dict) and "ref" in item:
                     continue
                 resolved = _resolve_related_gist(item, root, by_rel_path)
                 if resolved is None:
@@ -1104,7 +1104,7 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
         related = schema_meta.get("relates_to")
         if isinstance(related, list):
             for item in related:
-                if isinstance(item, dict) and str(item.get("ref") or "").strip():
+                if isinstance(item, dict) and "ref" in item:
                     continue
                 resolved = _resolve_related_gist(item, root, by_rel_path)
                 if resolved is None:
@@ -1169,7 +1169,7 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
         for item in relates:
             if not isinstance(item, dict):
                 continue
-            if str(item.get("ref") or "").strip():
+            if "ref" in item:
                 continue
             if str(item.get("kind") or item.get("role") or "").strip().lower() != "derived_from":
                 continue

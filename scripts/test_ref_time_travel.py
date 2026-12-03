@@ -39,6 +39,7 @@ from atlas_cli.commands.search import _relates_preview  # noqa: E402
 from atlas_cli.commands.validate import (  # noqa: E402
     _bad_relation_ref,
     _check_internal_links,
+    _has_kind,
     _relation_path_escapes,
 )
 from atlas_cli.commands.memory_migrate import _converted_frame_text  # noqa: E402
@@ -234,6 +235,115 @@ def empty_ref_not_rewritten(tmp: Path, failures: list[str]) -> None:
         print("[PASS] prune does not rewrite an empty or non-string ref")
 
 
+def present_ref_is_history(failures: list[str]) -> None:
+    for value, version in (("", "1.0"), (0, "2.0")):
+        meta = {"relates_to": [{"path": "hub.md", "kind": "implements", "ref": value}]}
+        if _has_kind(meta, "implements"):
+            failures.append(f"present ref {value!r} satisfied a live kind")
+            return
+        converted = _converted_frame_text(
+            {
+                "type": "frame",
+                "title": "Empty history",
+                "relates_to": [{"path": "notes/old.gist.md", "kind": "related", "ref": value}],
+            },
+            "\n\n## Content\n\nBody.\n",
+            ["notes/old.gist.md"],
+            version,
+        )
+        if converted.count("path: notes/old.gist.md") < 2:
+            failures.append(f"present ref {value!r} suppressed the live gist link:\n{converted}")
+            return
+    updated, _changes = rewrite_relates_to(
+        "---\nrelates_to: [{path: dead.md, kind: related, confidence: 1}]\n---\n\nBody.\n",
+        {"dead.md"},
+        "summary.md",
+        False,
+    )
+    if "path: summary.md" not in updated or "confidence: 1" not in updated:
+        failures.append(f"numeric relation field was not preserved: {updated}")
+        return
+    print("[PASS] present ref stays history and extra scalars are kept")
+
+
+def rename_symbol_and_short_write(tmp: Path, failures: list[str]) -> None:
+    class _NoRename:
+        pass
+
+    real_cdll = ref_mod.ctypes.CDLL
+    real_system = ref_mod.platform.system
+    try:
+        ref_mod.ctypes.CDLL = lambda *args, **kwargs: _NoRename()
+        ref_mod.platform.system = lambda: "Linux"
+        try:
+            ref_mod._renameat_flag(0, "a", "b", 1)
+        except RefError as exc:
+            refused = "atomic rename" in str(exc)
+        except AttributeError:
+            refused = False
+        else:
+            refused = False
+    finally:
+        ref_mod.ctypes.CDLL = real_cdll
+        ref_mod.platform.system = real_system
+    if not refused:
+        failures.append("missing renameat2 should be a refusal")
+        return
+    store = tmp / "short-write"
+    init = run(["init", "--root", str(store), "--json"])
+    if init.returncode != 0:
+        failures.append(f"short write init failed: {init.stderr}")
+        return
+    git(store, ["init", "-b", "main"])
+    from atlas_cli.core import ignore_guard
+
+    real_write = os.write
+
+    def short_write(fd, data):
+        if not data:
+            return 0
+        return real_write(fd, data[:1])
+
+    ignore_guard.os.write = short_write
+    try:
+        added = ignore_guard.ensure_prune_lock_ignored(store)
+    finally:
+        ignore_guard.os.write = real_write
+    raw = subprocess.run(
+        ["git", "rev-parse", "--git-path", "info/exclude"],
+        cwd=store,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    exclude = Path(raw)
+    if not exclude.is_absolute():
+        exclude = store / exclude
+    body = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+    if added.status != "ignored_added" or ".atlas-ref-prune.lock\n" not in body:
+        failures.append(f"short exclude write was not completed: {added} {body!r}")
+        return
+    other = tmp / "zero-write"
+    other_init = run(["init", "--root", str(other), "--json"])
+    if other_init.returncode != 0:
+        failures.append(f"zero write init failed: {other_init.stderr}")
+        return
+    git(other, ["init", "-b", "main"])
+
+    def zero_write(fd, data):
+        return 0
+
+    ignore_guard.os.write = zero_write
+    try:
+        failed = ignore_guard.ensure_prune_lock_ignored(other)
+    finally:
+        ignore_guard.os.write = real_write
+    if failed.status != "failed":
+        failures.append(f"zero-byte exclude write should fail: {failed}")
+        return
+    print("[PASS] missing rename symbol and short exclude writes fail closed")
+
+
 def contract_file(root: Path) -> Path:
     for name in ("CONTRACT.json", "SCHEMA.json"):
         path = root / name
@@ -395,6 +505,8 @@ def main() -> int:
         symlinked_info_refused(tmp, failures)
         nofollow_missing_refused(tmp, failures)
         empty_ref_not_rewritten(tmp, failures)
+        present_ref_is_history(failures)
+        rename_symbol_and_short_write(tmp, failures)
         historical_summary_refused(tmp, failures)
         unwritable_exclude_aborts(tmp, failures)
         store = tmp / "store"

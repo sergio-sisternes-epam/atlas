@@ -275,17 +275,19 @@ def _require_nofollow() -> int:
 def _open_exclude_dir(store: Path) -> tuple[int, str]:
     """Open ``.git/info`` without following a symlink at ``info`` or the git dir."""
     nofollow = _require_nofollow()
+    git_dir_rel = _git(store, "rev-parse", "--git-dir")
     git_dir = _git(store, "rev-parse", "--absolute-git-dir")
-    exclude_raw = _git(store, "rev-parse", "--git-path", "info/exclude")
-    if not git_dir or not exclude_raw:
+    if not git_dir_rel or not git_dir or not os.path.isabs(git_dir):
         raise OSError(errno.EINVAL, "git rev-parse failed")
-    git_dir_abs = git_dir if os.path.isabs(git_dir) else os.path.abspath(os.path.join(str(store), git_dir))
-    exclude_abs = exclude_raw if os.path.isabs(exclude_raw) else os.path.abspath(os.path.join(str(store), exclude_raw))
-    expected = os.path.abspath(os.path.join(git_dir_abs, "info", "exclude"))
-    if exclude_abs != expected:
+    git_dir_leaf = git_dir_rel if os.path.isabs(git_dir_rel) else os.path.join(str(store), git_dir_rel)
+    if os.path.islink(git_dir_leaf):
+        raise OSError(errno.ELOOP, "refusing to follow symlink git dir")
+    exclude_raw = _git(store, "--git-dir", git_dir, "rev-parse", "--git-path", "info/exclude")
+    expected = os.path.join(git_dir, "info", "exclude")
+    if not exclude_raw or os.path.normpath(exclude_raw) != os.path.normpath(expected):
         raise OSError(errno.EINVAL, "refusing info/exclude outside the git directory")
     try:
-        gitfd = os.open(git_dir_abs, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+        gitfd = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY | nofollow)
     except OSError as e:
         if e.errno == errno.ELOOP:
             raise OSError(errno.ELOOP, "refusing to follow symlink git dir") from e
@@ -336,6 +338,16 @@ def _read_regular_exclude(dirfd: int, name: str) -> str:
         os.close(fd)
 
 
+def _write_all(fd: int, payload: bytes) -> None:
+    """Write every byte. A zero-length result is a failure, not success."""
+    view = memoryview(payload)
+    while len(view):
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write to info/exclude")
+        view = view[written:]
+
+
 def _append_regular_exclude(dirfd: int, name: str, text: str) -> None:
     """Append through a directory fd. A symlink is not followed or created through."""
     nofollow = _require_nofollow()
@@ -351,7 +363,7 @@ def _append_regular_exclude(dirfd: int, name: str, text: str) -> None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "refusing non-regular info/exclude")
-        os.write(fd, text.encode("utf-8"))
+        _write_all(fd, text.encode("utf-8"))
     finally:
         os.close(fd)
 

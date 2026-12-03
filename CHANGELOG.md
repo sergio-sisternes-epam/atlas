@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- Compile, migration, and prune treat a present `ref` key as history, including an empty or non-string value. That edge does not satisfy a live kind, gist, frame, or schema contract, and it does not suppress a required live gist link.
+- `atlas ref prune` keeps extra scalar fields on a flow-style `relates_to` item, such as `confidence: 1`, and still retargets the path. A missing atomic-rename symbol is a refusal, not a traceback. The prune exclude write finishes the whole line or fails.
 - Compile resolves a markdown link that starts with `/` against the store, not the host filesystem. A relative link that leaves the store is broken even when that file exists outside it. A protocol-relative `//` link is not an internal store link.
 - SCHEMA 2.0 YAML load treats a nesting recursion failure as a frontmatter error. A value deeper than the nesting limit does not escape as `RecursionError`.
 - `atlas ref show` and `atlas ref prune` treat `.atlas` as an Atlas-managed path. They do not walk, read, rewrite, or delete project index and mount pages.

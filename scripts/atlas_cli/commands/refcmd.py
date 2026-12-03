@@ -328,9 +328,9 @@ def _coerce_block_item(lines: list[str], drop: set[str]) -> list[str]:
         return lines
     clean: dict[str, str] = {}
     for key, field in value.items():
-        if not isinstance(key, str) or not isinstance(field, str):
-            raise RefError("relates_to fields must be strings")
-        clean[key] = field.strip()
+        if not isinstance(key, str):
+            raise RefError("relates_to fields must be scalars")
+        clean[key] = _relation_scalar(field).strip() if isinstance(field, str) else _relation_scalar(field)
     indent = re.match(r"^(\s*)", lines[0]).group(1) if lines else "  "
     return _emit_relation_item(clean, indent or "  ")
 
@@ -440,6 +440,23 @@ def _balanced_flow(text: str) -> bool:
     return square == 0 and curly == 0 and quote is None
 
 
+def _relation_scalar(value: object) -> str:
+    """Keep an extra relation field. Nested values are not rewritten."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise RefError("relates_to fields must be scalars")
+        return format(value, ".16g")
+    if value is None:
+        return "null"
+    raise RefError("relates_to fields must be scalars")
+
+
 def _yaml_scalar(value: str) -> str:
     if not value or value.strip() != value or any(ch in value for ch in ":#{}[]&*!|>%@`,\"'"):
         return json.dumps(value)
@@ -461,9 +478,9 @@ def _parse_relation_value(blob: str) -> list[dict[str, str]]:
             raise RefError("relates_to item must be a mapping")
         clean: dict[str, str] = {}
         for key, field in item.items():
-            if not isinstance(key, str) or not isinstance(field, str):
-                raise RefError("relates_to fields must be strings")
-            clean[key] = field
+            if not isinstance(key, str):
+                raise RefError("relates_to fields must be scalars")
+            clean[key] = _relation_scalar(field)
         parsed.append(clean)
     return parsed
 
@@ -1049,10 +1066,12 @@ def _renameat_flag(dirfd: int, src: str, dst: str, flag: int) -> None:
     system = platform.system()
     libc = ctypes.CDLL(None, use_errno=True)
     if system == "Linux":
-        rename_fn = libc.renameat2
+        rename_fn = getattr(libc, "renameat2", None)
     elif system == "Darwin":
-        rename_fn = libc.renameatx_np
+        rename_fn = getattr(libc, "renameatx_np", None)
     else:
+        rename_fn = None
+    if rename_fn is None:
         raise RefError("refusing to rewrite without an atomic rename")
     rename_fn.argtypes = [
         ctypes.c_int,
