@@ -57,6 +57,12 @@
 - `atlas ref prune` installs its exclude line in a linked worktree, where `info/exclude` lives in the common git dir.
 - Optimise and prune retarget a live `relates_to` item whose list marker is on its own line.
 
+## 0.14.2 - 2026-12-14
+
+- Restored okf as a marketplace dependency (`okf@atlas`), matching 0.13.1.
+  Version 0.14.0 pinned okf by commit; 0.14.2 restores the marketplace form.
+  No other behaviour change.
+
 ## 0.14.1 - 2026-12-03
 
 - Fixed: test fixture uses a non-key-shaped placeholder
