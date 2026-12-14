@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.2 - 2026-12-14
+
+- Restored okf as a marketplace dependency (`okf@atlas`), matching 0.13.1.
+  Version 0.14.0 pinned okf by commit; 0.14.2 restores the marketplace form.
+  No other behaviour change.
+
 ## 0.14.1 - 2026-12-03
 
 - Fixed: test fixture uses a non-key-shaped placeholder
