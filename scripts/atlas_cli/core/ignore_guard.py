@@ -272,6 +272,13 @@ def _require_nofollow() -> int:
     return flag
 
 
+def _require_nonblock() -> int:
+    flag = getattr(os, "O_NONBLOCK", 0)
+    if not flag:
+        raise OSError(errno.ENOTSUP, "refusing to update info/exclude without O_NONBLOCK")
+    return flag
+
+
 def _directory_flag() -> int:
     flag = getattr(os, "O_DIRECTORY", 0)
     if not flag:
@@ -353,7 +360,7 @@ def _read_regular_exclude(dirfd: int, name: str) -> str:
     """Read ``info/exclude`` through a directory fd. A symlink is not followed."""
     nofollow = _require_nofollow()
     try:
-        fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=dirfd)
+        fd = os.open(name, os.O_RDONLY | nofollow | _require_nonblock(), dir_fd=dirfd)
     except FileNotFoundError:
         try:
             info = os.lstat(name, dir_fd=dirfd)
@@ -393,7 +400,7 @@ def _write_all(fd: int, payload: bytes) -> None:
 def _append_regular_exclude(dirfd: int, name: str, text: str) -> None:
     """Append through a directory fd. A symlink is not followed or created through."""
     nofollow = _require_nofollow()
-    flags = os.O_WRONLY | os.O_APPEND | nofollow
+    flags = os.O_WRONLY | os.O_APPEND | nofollow | _require_nonblock()
     try:
         fd = os.open(name, flags, dir_fd=dirfd)
     except FileNotFoundError:

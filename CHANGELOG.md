@@ -56,6 +56,7 @@
 - A store-relative path may begin with `-`. Compile and prune still reject an absolute path, a `NUL`, and a path that leaves the store.
 - `atlas ref prune` installs its exclude line in a linked worktree, where `info/exclude` lives in the common git dir.
 - Optimise and prune retarget a live `relates_to` item whose list marker is on its own line.
+- `atlas ref prune` opens its lock and `info/exclude` without blocking. A FIFO at either name is refused instead of hanging the command.
 
 ## 0.14.2 - 2026-12-14
 

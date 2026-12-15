@@ -1015,26 +1015,53 @@ def _fcntl():
     return fcntl
 
 
+def _nonblock_flag() -> int:
+    """Open without waiting for the other end of a FIFO."""
+    flag = getattr(os, "O_NONBLOCK", 0)
+    if not flag:
+        raise RefError("refusing to open prune lock without O_NONBLOCK")
+    return flag
+
+
 def _open_prune_lock(store: Path) -> int:
-    """Open the stable prune lock without following a symlink at that name."""
+    """Open the stable prune lock without following a symlink or blocking on a FIFO."""
     flags = _directory_flags()
     nofollow = _nofollow_flag()
+    nonblock = _nonblock_flag()
     try:
         dirfd = os.open(store, flags)
     except OSError as e:
         raise RefError(f"refusing to follow symlink {store}") from e
+    fd = -1
     try:
-        return os.open(
+        try:
+            info = os.lstat(".atlas-ref-prune.lock", dir_fd=dirfd)
+        except FileNotFoundError:
+            info = None
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            if stat.S_ISLNK(info.st_mode):
+                raise RefError("refusing to follow symlink .atlas-ref-prune.lock")
+            raise RefError("refusing non-regular prune lock")
+        fd = os.open(
             ".atlas-ref-prune.lock",
-            os.O_CREAT | os.O_RDWR | nofollow,
+            os.O_CREAT | os.O_RDWR | nofollow | nonblock,
             0o600,
             dir_fd=dirfd,
         )
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RefError("refusing non-regular prune lock")
+        held = fd
+        fd = -1
+        return held
+    except RefError:
+        raise
     except OSError as e:
         if e.errno == errno.ELOOP:
             raise RefError("refusing to follow symlink .atlas-ref-prune.lock") from e
         raise RefError(f"refusing to open prune lock: {e.strerror or e}") from e
     finally:
+        if fd >= 0:
+            os.close(fd)
         os.close(dirfd)
 
 

@@ -268,6 +268,93 @@ def linked_worktree_exclude(tmp: Path, failures: list[str]) -> None:
         print("[PASS] prune exclude works in a linked worktree")
 
 
+def fifo_lock_refused(tmp: Path, failures: list[str]) -> None:
+    store = tmp / "fifo-lock"
+    store.mkdir()
+    os.mkfifo(store / ".atlas-ref-prune.lock")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "scripts")
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from atlas_cli.commands.refcmd import RefError, _open_prune_lock\n"
+        "try:\n"
+        "    fd = _open_prune_lock(Path(sys.argv[1]))\n"
+        "except RefError as exc:\n"
+        "    if 'non-regular' not in str(exc):\n"
+        "        raise SystemExit('unclear refusal: ' + str(exc))\n"
+        "    raise SystemExit(0)\n"
+        "else:\n"
+        "    raise SystemExit('opened fifo lock fd=' + str(fd))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(store)],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        failures.append("fifo prune lock hung")
+        return
+    if proc.returncode != 0 or not stat.S_ISFIFO(os.stat(store / ".atlas-ref-prune.lock").st_mode):
+        failures.append(f"fifo prune lock was not refused: {proc.stdout} {proc.stderr}")
+    else:
+        print("[PASS] prune refuses a fifo lock")
+
+
+def fifo_exclude_refused(tmp: Path, failures: list[str]) -> None:
+    store = tmp / "fifo-exclude"
+    init = run(["init", "--root", str(store), "--json"])
+    if init.returncode != 0:
+        failures.append(f"fifo exclude init failed: {init.stderr}")
+        return
+    git(store, ["init", "-b", "main"])
+    raw = subprocess.run(
+        ["git", "rev-parse", "--git-path", "info/exclude"],
+        cwd=store,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    exclude = Path(raw)
+    if not exclude.is_absolute():
+        exclude = store / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    if exclude.exists() or exclude.is_symlink():
+        exclude.unlink()
+    os.mkfifo(exclude)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "scripts")
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from atlas_cli.core.ignore_guard import ensure_prune_lock_ignored\n"
+        "result = ensure_prune_lock_ignored(Path(sys.argv[1]))\n"
+        "if result.status != 'failed':\n"
+        "    raise SystemExit('status=' + result.status)\n"
+        "raise SystemExit(0)\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(store)],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        failures.append("fifo info/exclude hung")
+        return
+    if proc.returncode != 0 or not stat.S_ISFIFO(os.stat(exclude).st_mode):
+        failures.append(f"fifo info/exclude was not refused: {proc.stdout} {proc.stderr}")
+    else:
+        print("[PASS] prune ignore refuses a fifo info/exclude")
+
+
 def directory_fsync_failure_is_not_success(tmp: Path, failures: list[str]) -> None:
     store = tmp / "fsync-dir"
     store.mkdir()
@@ -623,6 +710,8 @@ def main() -> int:
         hyphen_path_is_store_relative(tmp, failures)
         bare_marker_is_retargeted(failures)
         linked_worktree_exclude(tmp, failures)
+        fifo_lock_refused(tmp, failures)
+        fifo_exclude_refused(tmp, failures)
         directory_fsync_failure_is_not_success(tmp, failures)
         empty_ref_not_rewritten(tmp, failures)
         present_ref_is_history(failures)
