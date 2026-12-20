@@ -58,15 +58,17 @@ python3 scripts/run_tests.py
 python3 scripts/release_readiness.py
 ```
 
-Atlas skill evals are [Vally](https://aka.ms/vally) specs. Lint them through
-the `evals/` path, which is a symlink to `.apm/evals/`; APM never copies `.apm/`
-or symlinks into consumer installs, so the specs stay out of installed skills.
+Atlas skill evals are [Vally](https://aka.ms/vally) specs in `.apm/evals/`.
+APM installs a root-`SKILL.md` package's whole tree into consumers except
+`.apm/`, and has no ignore file, so keep eval specs there rather than in a root
+`evals/` directory (a symlink is materialised by local-path installs). The
+consumer CI jobs fail if any eval spec is installed.
 `scripts/test_vally_evals.py` checks their structure without the `vally`
 binary. Do not run live `vally eval` trials in CI.
 
 ```bash
-vally lint --strict -e evals/triggers.eval.yaml
-vally lint --strict -e evals/behavior.eval.yaml
+vally lint --strict -e .apm/evals/triggers.eval.yaml
+vally lint --strict -e .apm/evals/behavior.eval.yaml
 ```
 
 Then register the catalog. APM 0.30.0 records marketplace plugins under

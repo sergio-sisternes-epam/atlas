@@ -107,7 +107,7 @@ jobs:
           leaked_evals="$(find . -path ./apm_modules -prune -o \( -name '*.eval.yaml' -o -name evals \) -print)"
           if [ -n "$leaked_evals" ]; then
             echo "$leaked_evals"
-            echo "::error title=Vally evals installed into consumer::Eval specs live under .apm/evals (linked from evals/) and must not ship to consumers."
+            echo "::error title=Vally evals installed into consumer::Eval specs live under .apm/evals and must not ship to consumers."
             exit 1
           fi
           apm audit --ci --no-policy --no-fail-fast

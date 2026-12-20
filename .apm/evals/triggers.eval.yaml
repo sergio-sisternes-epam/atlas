@@ -4,7 +4,7 @@ type: capability
 
 agent_environment:
   skills:
-    - ..
+    - ../..
 
 stimuli:
   - name: mount-store

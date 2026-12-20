@@ -16,8 +16,8 @@
 - Added transactional `atlas mv` with `.atlas/redirects.yaml`.
 - Added `atlas jdex migrate|compliance|check|verify|archive`.
 - Added Vally eval specs for Atlas skill routing and behaviour, including raw
-  and JDex contracts, under `.apm/evals/` (linked as `evals/`) so they are not
-  installed into consumers; CI fails if a consumer install contains them.
+  and JDex contracts, under `.apm/evals/` so they are not installed into
+  consumers; CI fails if a consumer install contains them.
 - Store outputs are unchanged for stores that do not opt into
   `capabilities.raw` or `capabilities.jdex`.
 

@@ -15,14 +15,13 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EVALS_LINK = ROOT / "evals"
-EVALS_SOURCE = ROOT / ".apm" / "evals"
+EVALS = ROOT / ".apm" / "evals"
 SPECS = ("triggers", "behavior")
 ALLOWED_TYPES = {"capability", "regression"}
 
 
 def load(name: str) -> dict:
-    with (EVALS_LINK / f"{name}.eval.yaml").open(encoding="utf-8") as handle:
+    with (EVALS / f"{name}.eval.yaml").open(encoding="utf-8") as handle:
         return yaml.safe_load(handle)
 
 
@@ -36,12 +35,12 @@ def invocation_config(stimulus: dict) -> dict:
 
 
 class VallyEvalPackagingTests(unittest.TestCase):
-    def test_evals_entry_is_a_symlink_into_apm_subtree(self) -> None:
-        # APM copies a root-SKILL.md package's whole tree into consumers but
-        # skips .apm/ and symlinks, so the specs must live under .apm/evals.
-        self.assertTrue(EVALS_LINK.is_symlink(), "evals must be a symlink")
-        self.assertEqual(os.readlink(EVALS_LINK), ".apm/evals")
-        self.assertEqual(EVALS_LINK.resolve(), EVALS_SOURCE.resolve())
+    def test_specs_live_only_in_the_apm_subtree(self) -> None:
+        # APM copies a root-SKILL.md package's whole tree into consumers,
+        # skipping only .apm/; a local-path install materialises symlinks.
+        self.assertFalse(os.path.lexists(ROOT / "evals"))
+        for name in SPECS:
+            self.assertTrue((EVALS / f"{name}.eval.yaml").is_file(), name)
 
     def test_no_eval_spec_is_reachable_by_the_root_skill_copy(self) -> None:
         reachable = []
@@ -50,7 +49,6 @@ class VallyEvalPackagingTests(unittest.TestCase):
                 name
                 for name in directories
                 if name not in {".git", ".apm"}
-                and not (Path(parent) / name).is_symlink()
             ]
             reachable.extend(
                 Path(parent, name).relative_to(ROOT).as_posix()
@@ -68,9 +66,8 @@ class VallyEvalSpecTests(unittest.TestCase):
                 self.assertEqual(spec["name"], f"atlas-{name}")
                 self.assertTrue(spec["description"].strip())
                 self.assertIn(spec["type"], ALLOWED_TYPES)
-                # Vally resolves skills lexically from the evals/ path.
-                self.assertEqual(spec["agent_environment"]["skills"], [".."])
-                self.assertTrue((EVALS_LINK.parent / "SKILL.md").is_file())
+                self.assertEqual(spec["agent_environment"]["skills"], ["../.."])
+                self.assertTrue((EVALS / ".." / ".." / "SKILL.md").is_file())
 
     def test_stimulus_names_are_unique_and_prompts_present(self) -> None:
         for name in SPECS:
