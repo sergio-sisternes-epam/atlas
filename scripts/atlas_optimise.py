@@ -165,6 +165,8 @@ def _all_md(root: Path) -> list[Path]:
         parts = path.relative_to(root).parts
         if parts and parts[0] == ".git":
             continue
+        if path.name.endswith(".raw.md"):
+            continue
         if path.is_file() and not path.is_symlink():
             out.append(path)
     return out

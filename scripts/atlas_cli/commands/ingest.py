@@ -1,0 +1,508 @@
+"""``atlas ingest``: admit one source as an SGM(R) raw capture and publish it locally.
+
+Flow (receipt-and-storage contract section 3): private workspace outside the
+store -> King's Guard admission (``atlas-raw-admission admit``) or a pre-admitted
+bundle -> Atlas verification of envelope, payload pointers, LFS objects and the
+signed receipt -> dedup on (store_key, security_domain, sha256(admitted bytes))
+-> one local commit carrying the envelope, payload pointers and receipt together.
+Fail-closed: any failure leaves the store unchanged. Nothing is pushed.
+
+Exit codes: 0 published (or deduplicated); 2 usage; 3 refused (capability,
+attributes, store state); 4 admission denied or verification failed;
+5 admission unavailable.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ..core import gitcmd, raw, receipts
+from ..core.capabilities import effective
+from ..core.paths import store_root
+from ..core.schema import load_schema
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+ADMISSION_ENV = "ATLAS_RAW_ADMISSION_CMD"
+SIGNERS_ENV = "ATLAS_ADMISSION_ALLOWED_SIGNERS"
+
+
+class IngestError(Exception):
+    def __init__(self, code: int, finding: str, msg: str) -> None:
+        super().__init__(msg)
+        self.exit_code = code
+        self.finding = finding
+
+
+def _emit(as_json: bool, payload: dict[str, Any]) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return
+    if payload.get("ok"):
+        if payload.get("deduplicated"):
+            print(f"atlas ingest — deduplicated: {payload['envelope']}")
+        else:
+            print(f"atlas ingest — published {payload['envelope']} (receipt {payload['receipt']})")
+            for p in payload.get("payloads") or []:
+                print(f"  payload: {p}")
+        if payload.get("commit"):
+            print(f"commit: {payload['commit']}")
+    else:
+        print(f"atlas ingest — FAIL [{payload.get('code')}]: {payload.get('error')}")
+
+
+def admission_command(flag: str | None) -> list[str] | None:
+    raw_cmd = flag or os.environ.get(ADMISSION_ENV, "").strip()
+    if raw_cmd:
+        return shlex.split(raw_cmd)
+    found = shutil.which("atlas-raw-admission")
+    return [found] if found else None
+
+
+def _preflight(root: Path) -> dict[str, Any]:
+    schema, err = load_schema(root)
+    if schema is None:
+        raise IngestError(3, "schema_present", err or "missing contract")
+    caps = effective(schema)["raw"]
+    if not caps["enabled"]:
+        raise IngestError(3, "RAW-CAPABILITY-DISABLED", "capabilities.raw.enabled is false; raw ingestion is refused")
+    if not gitcmd.is_repo(root):
+        raise IngestError(3, "RAW-ATTRIBUTES", "raw ingestion needs the store to be a Git repository root")
+    problems = raw.attribute_problems(root, [], require_lines=True)
+    if problems:
+        raise IngestError(3, "RAW-ATTRIBUTES", "; ".join(f"{p}: {m}" for p, m in problems))
+    return schema
+
+
+def _find_duplicate(root: Path, content_hash: str, domain: str | None) -> str | None:
+    envelopes, _ = raw.iter_raw_files(root)
+    for rel in envelopes:
+        try:
+            env = raw.read_envelope(root, rel)
+        except OSError:
+            continue
+        adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
+        if env.content_hash == content_hash and (domain is None or adm.get("security_domain") == domain):
+            return rel
+    return None
+
+
+def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
+    """Append a ``derived_from`` edge to a memory page's frontmatter (idempotent)."""
+    text = page.read_text(encoding="utf-8")
+    if not text.startswith("---\n"):
+        raise IngestError(2, "frontmatter", f"{page.name} has no frontmatter")
+    end = text.find("\n---", 3)
+    fm, rest = text[4 : end + 1], text[end + 1 :]
+    if target_rel in fm and target_hash in fm:
+        return False
+    item = f"  - path: {target_rel}\n    kind: derived_from\n    target_hash: {target_hash}\n"
+    lines = fm.splitlines(keepends=True)
+    out: list[str] = []
+    inserted = False
+    i = 0
+    while i < len(lines):
+        out.append(lines[i])
+        if re.match(r"^relates_to:\s*$", lines[i]):
+            j = i + 1
+            while j < len(lines) and (lines[j].startswith(" ") or lines[j].startswith("-")):
+                out.append(lines[j])
+                j += 1
+            out.append(item)
+            inserted = True
+            i = j
+            continue
+        i += 1
+    if not inserted:
+        out.append("relates_to:\n" + item)
+    page.write_text("---\n" + "".join(out) + rest, encoding="utf-8")
+    return True
+
+
+def _rewrite_frontmatter(envelope: bytes, overrides: dict[str, Any]) -> bytes:
+    """Apply Atlas-side descriptive fields; the body bytes are never touched."""
+    fm, yml, body = raw.split_envelope(envelope)
+    meta = raw.load_yaml(yml.decode("utf-8")) or {}
+    for key, value in overrides.items():
+        if value is None:
+            continue
+        meta[key] = value
+    order = [
+        "type", "title", "description", "origin", "sensitivity", "captured_at", "representation",
+        "content_hash", "content_bytes", "redaction", "redaction_policy", "admission", "source",
+        "payload", "extraction", "supersedes", "tags",
+    ]
+    ordered = {k: meta[k] for k in order if k in meta}
+    ordered.update({k: v for k, v in meta.items() if k not in ordered})
+    text = yaml.safe_dump(ordered, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    return b"---\n" + text.encode("utf-8") + b"---\n" + body
+
+
+def _run_admission(
+    cmd: list[str], source: Path, artifact: str, workspace: Path, opts: dict[str, Any]
+) -> dict[str, Any]:
+    args = [
+        *cmd,
+        "admit",
+        str(source),
+        "--artifact-path",
+        artifact,
+        "--policy",
+        str(opts["policy"]),
+        "--signing-key",
+        str(opts["signing_key"]),
+        "--public-key",
+        str(opts["public_key"]),
+        "--audit-log",
+        str(opts["audit_log"]),
+        "--output-dir",
+        str(workspace),
+        "--sensitivity",
+        opts["sensitivity"],
+        "--media-type",
+        opts["media_type"],
+    ]
+    for flag, key in (
+        ("--source-uri", "source_uri"),
+        ("--quota-approvals", "quota_approvals"),
+        ("--policy-version", "policy_version"),
+        ("--large-object-approval-ref-id", "approval_ref"),
+    ):
+        if opts.get(key):
+            args += [flag, str(opts[key])]
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise IngestError(5, "ADM-INTERNAL", f"admission command failed to run: {e}") from e
+    line = (proc.stdout.strip().splitlines() or [""])[-1]
+    try:
+        payload = json.loads(line) if line else {}
+    except json.JSONDecodeError:
+        payload = {}
+    if proc.returncode != 0 or payload.get("verdict") in (None, "DENY"):
+        code = payload.get("code") or "ADM-INTERNAL"
+        msg = payload.get("message") or (proc.stderr.strip()[:300] if proc.stderr else f"admission exited {proc.returncode}")
+        raise IngestError(4, str(code), f"admission denied: {msg}")
+    return payload
+
+
+def _bundle_files(bundle: Path) -> tuple[str, str, list[str]]:
+    """(envelope rel, receipt rel, pointer rels) found in an admitted bundle directory."""
+    envs, ptrs = raw.iter_raw_files(bundle)
+    recs = sorted(p.relative_to(bundle).as_posix() for p in (bundle / raw.RECEIPTS_DIR).rglob("*.receipt.json")) if (bundle / raw.RECEIPTS_DIR).is_dir() else []
+    if len(envs) != 1 or len(recs) != 1:
+        raise IngestError(4, "ADM-RECEIPT-MISSING", f"bundle must hold exactly one envelope and one receipt (found {len(envs)} and {len(recs)})")
+    return envs[0], recs[0], ptrs
+
+
+def _lfs_source(bundle: Path, oid: str, extra_objects: Path | None) -> Path | None:
+    cands = []
+    gd = gitcmd.git_dir(bundle) if (bundle / ".git").exists() else None
+    if gd is not None:
+        cands.append(gd / "lfs" / "objects" / oid[:2] / oid[2:4] / oid)
+    if extra_objects is not None:
+        cands += [extra_objects / oid[:2] / oid[2:4] / oid, extra_objects / oid]
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def run(
+    source: str | None,
+    root: str | None,
+    *,
+    folder: str | None,
+    slug: str | None,
+    date: str | None,
+    title: str | None,
+    origin: str | None,
+    description: str | None,
+    sensitivity: str,
+    media_type: str | None,
+    source_uri: str | None,
+    bundle: str | None,
+    lfs_objects: str | None,
+    admission_cmd: str | None,
+    policy: str | None,
+    signing_key: str | None,
+    public_key: str | None,
+    audit_log: str | None,
+    quota_approvals: str | None,
+    policy_version: str | None,
+    approval_ref: str | None,
+    allowed_signers: str | None,
+    link: str | None,
+    no_commit: bool,
+    as_json: bool,
+) -> int:
+    r = store_root(root)
+    try:
+        return _run(
+            r,
+            source,
+            folder=folder,
+            slug=slug,
+            date=date,
+            title=title,
+            origin=origin,
+            description=description,
+            sensitivity=sensitivity,
+            media_type=media_type,
+            source_uri=source_uri,
+            bundle=bundle,
+            lfs_objects=lfs_objects,
+            admission_cmd=admission_cmd,
+            policy=policy,
+            signing_key=signing_key,
+            public_key=public_key,
+            audit_log=audit_log,
+            quota_approvals=quota_approvals,
+            policy_version=policy_version,
+            approval_ref=approval_ref,
+            allowed_signers=allowed_signers,
+            link=link,
+            no_commit=no_commit,
+            as_json=as_json,
+        )
+    except IngestError as e:
+        _emit(as_json, {"ok": False, "code": e.finding, "error": str(e), "root": str(r)})
+        return e.exit_code
+
+
+def _run(r: Path, source: str | None, **o: Any) -> int:
+    as_json = o["as_json"]
+    schema = _preflight(r)
+    caps = effective(schema)["raw"]
+    domain = caps.get("security_domain")
+    store_key = str(schema.get("atlas_id") or "")
+    if o["link"]:
+        link_path = (r / o["link"]).resolve()
+        try:
+            link_path.relative_to(r.resolve())
+        except ValueError as e:
+            raise IngestError(2, "usage", "--link must be a page inside the store") from e
+        if not link_path.is_file() or link_path.name.endswith(".raw.md"):
+            raise IngestError(2, "usage", f"--link page {o['link']} does not exist")
+    if gitcmd.is_repo(r) and gitcmd.head_commit(r) is not None:
+        dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(".atlas/indexes") and not p.startswith(".atlas/policy")]
+        if dirty and not o["no_commit"]:
+            raise IngestError(3, "dirty", f"working tree is not clean ({len(dirty)} paths); commit or use --no-commit")
+
+    workspace = Path(tempfile.mkdtemp(prefix="atlas-ingest-"))
+    try:
+        if o["bundle"]:
+            bundle = Path(o["bundle"]).expanduser().resolve()
+            if not bundle.is_dir():
+                raise IngestError(2, "usage", f"--bundle {bundle} is not a directory")
+            env_rel, rec_rel, ptr_rels = _bundle_files(bundle)
+            src_root = bundle
+            extra_objects = Path(o["lfs_objects"]).expanduser().resolve() if o["lfs_objects"] else None
+        else:
+            if not source:
+                raise IngestError(2, "usage", "a source file (or --bundle) is required")
+            src = Path(source).expanduser().resolve()
+            if not src.is_file():
+                raise IngestError(2, "usage", f"source {source} is not a file")
+            for key in ("folder", "slug"):
+                if not o[key]:
+                    raise IngestError(2, "usage", f"--{key} is required when admitting a source")
+            if not SLUG_RE.match(o["slug"]):
+                raise IngestError(2, "usage", "--slug must match [a-z0-9][a-z0-9-]{0,79}")
+            folder = o["folder"].strip("/")
+            if ".." in folder.split("/") or folder.startswith((".", "staging")):
+                raise IngestError(2, "usage", "--folder must be a store-relative content folder")
+            cmd = admission_command(o["admission_cmd"])
+            if cmd is None:
+                raise IngestError(5, "ADM-INTERNAL", f"no admission available: pass --admission-cmd, set {ADMISSION_ENV}, or install atlas-raw-admission (or use --bundle)")
+            for key in ("policy", "signing_key", "public_key", "audit_log"):
+                if not o[key]:
+                    raise IngestError(2, "usage", f"--{key.replace('_', '-')} is required for admission")
+            data = src.read_bytes()
+            source_hash = raw.sha256_tag(data)
+            dup = _find_duplicate(r, source_hash, domain)
+            if dup:
+                return _dedup(r, dup, source_hash, o, as_json)
+            day = o["date"] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+                raise IngestError(2, "usage", "--date must be YYYY-MM-DD")
+            gitcmd.git(workspace, "init", "-q")
+            opts = {
+                "policy": Path(o["policy"]).expanduser(),
+                "signing_key": Path(o["signing_key"]).expanduser(),
+                "public_key": Path(o["public_key"]).expanduser(),
+                "audit_log": Path(o["audit_log"]).expanduser(),
+                "sensitivity": o["sensitivity"],
+                "media_type": o["media_type"] or "text/plain",
+                "source_uri": o["source_uri"],
+                "quota_approvals": o["quota_approvals"],
+                "policy_version": o["policy_version"],
+                "approval_ref": o["approval_ref"],
+            }
+            hash8 = source_hash[7:15]
+            artifact = f"{folder}/{day}-{o['slug']}-{hash8}.raw.md"
+            _run_admission(cmd, src, artifact, workspace, opts)
+            env_rel, rec_rel, ptr_rels = _bundle_files(workspace)
+            admitted = raw.read_envelope(workspace, env_rel)
+            if admitted.content_hash[7:15] != hash8:
+                # Transformed admission changed the bytes: re-admit at the bound name.
+                shutil.rmtree(workspace)
+                workspace.mkdir()
+                gitcmd.git(workspace, "init", "-q")
+                artifact = f"{folder}/{day}-{o['slug']}-{admitted.content_hash[7:15]}.raw.md"
+                _run_admission(cmd, src, artifact, workspace, opts)
+                env_rel, rec_rel, ptr_rels = _bundle_files(workspace)
+            src_root = workspace
+            extra_objects = None
+
+        env = raw.read_envelope(src_root, env_rel)
+        if env.error:
+            raise IngestError(4, "frontmatter", f"admitted envelope invalid: {env.error}")
+        dup = _find_duplicate(r, env.content_hash, domain)
+        if dup:
+            return _dedup(r, dup, env.content_hash, o, as_json)
+        overrides = {"title": o["title"], "origin": o["origin"], "description": o["description"]}
+        rewritten = (src_root / env_rel).read_bytes()
+        if any(v is not None for v in overrides.values()):
+            rewritten = _rewrite_frontmatter(rewritten, overrides)
+        env = raw.parse_envelope(env_rel, rewritten)
+        receipt_data = json.loads((src_root / rec_rel).read_text(encoding="utf-8"))
+
+        # Verification in the private workspace (fail closed).
+        problems: list[str] = []
+        for code, sev, msg in raw.check_envelope_fields(env, caps):
+            if sev == "critical":
+                problems.append(f"{code}: {msg}")
+        if (r / env_rel).exists():
+            problems.append(f"{env_rel} already exists in the store")
+        schema_errs = receipts.schema_errors(receipt_data)
+        if schema_errs:
+            problems.append("ADM-RECEIPT-INVALID: " + "; ".join(schema_errs[:3]))
+        if rec_rel != raw.receipt_path_for(receipt_data):
+            problems.append(f"ADM-RECEIPT-INVALID: receipt path {rec_rel} != {raw.receipt_path_for(receipt_data)}")
+        if receipt_data.get("artifact_path") != env_rel:
+            problems.append("ADM-RECEIPT-MISMATCH: receipt artifact_path does not name the envelope")
+        rmap = {str(receipt_data.get("receipt_id")): raw.Receipt(rec_rel, receipt_data, 0)}
+        for code, sev, msg in raw.check_receipt(env, rmap, schema):
+            problems.append(f"{code}: {msg}")
+        signers = o["allowed_signers"] or os.environ.get(SIGNERS_ENV)
+        signature_verified = False
+        if signers:
+            ok, code, msg = receipts.verify_signature(receipt_data, Path(signers).expanduser())
+            if not ok:
+                problems.append(f"{code}: {msg}")
+            signature_verified = ok
+        objects: list[tuple[str, Path, str, int]] = []
+        for prel in ptr_rels:
+            ptr = raw.parse_lfs_pointer((src_root / prel).read_bytes())
+            if ptr is None:
+                problems.append(f"RAW-PAYLOAD-MISSING: {prel} is not an LFS pointer")
+                continue
+            obj = _lfs_source(src_root, ptr[0], extra_objects)
+            if obj is None:
+                problems.append(f"RAW-PAYLOAD-MISSING: LFS object for {prel} is not available")
+                continue
+            got = hashlib.sha256(obj.read_bytes()).hexdigest()
+            if got != ptr[0] or obj.stat().st_size != ptr[1]:
+                problems.append(f"RAW-HASH-MISMATCH: LFS object for {prel} is corrupt")
+                continue
+            objects.append((prel, obj, ptr[0], ptr[1]))
+        declared = set()
+        if env.meta.get("payload"):
+            declared.add(raw._payload_rel(env_rel, env.meta["payload"]))
+        ext = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else {}
+        if ext.get("payload"):
+            declared.add(raw._payload_rel(env_rel, ext["payload"]))
+        if declared != set(ptr_rels):
+            problems.append(f"RAW-PAYLOAD-MISSING: declared payloads {sorted(p for p in declared if p)} != bundle pointers {ptr_rels}")
+        if problems:
+            raise IngestError(4, problems[0].split(":", 1)[0], "admitted bundle failed verification: " + " | ".join(problems))
+
+        # Publish into the store (envelope, pointers, receipt, local LFS objects).
+        written: list[Path] = []
+        try:
+            for prel, obj, oid, _size in objects:
+                dest = gitcmd.lfs_object_path(r, oid)
+                assert dest is not None
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.exists():
+                    shutil.copyfile(obj, dest)
+                p = r / prel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_root / prel, p)
+                written.append(p)
+            p = r / env_rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(rewritten)
+            written.append(p)
+            p = r / rec_rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_root / rec_rel, p)
+            written.append(p)
+            linked = False
+            if o["link"]:
+                linked = append_derived_from(r / o["link"], env_rel, env.content_hash)
+            # Post-write gate: the store-side raw checks must pass for the new capture.
+            report = raw.validate_store(r, schema, verify_payloads=True, store_key=store_key)
+            mine = [f for f in report.critical if f.get("path") in {env_rel, rec_rel, *ptr_rels, "sample.raw.md", "sample.raw.blob", ".gitattributes"}]
+            if mine:
+                raise IngestError(4, mine[0]["id"], "store-side verification failed: " + "; ".join(f"{f['id']} {f['path']}: {f['msg']}" for f in mine))
+            commit = None
+            paths = [env_rel, rec_rel, *ptr_rels] + ([o["link"]] if o["link"] else [])
+            gitcmd.git(r, "add", "--", *paths)
+            if not o["no_commit"]:
+                gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: {Path(env_rel).name}", "--", *paths)
+                commit = gitcmd.head_commit(r)
+        except BaseException:
+            for p in written:
+                p.unlink(missing_ok=True)
+            if o["link"] and gitcmd.is_repo(r):
+                gitcmd.git(r, "checkout", "--", o["link"], check=False)
+            if gitcmd.is_repo(r):
+                gitcmd.git(r, "reset", "-q", "--", *[str(x.relative_to(r)) for x in written], check=False)
+            raise
+        payload = {
+            "ok": True,
+            "root": str(r),
+            "deduplicated": False,
+            "envelope": env_rel,
+            "receipt": rec_rel,
+            "receipt_id": receipt_data.get("receipt_id"),
+            "verdict": receipt_data.get("verdict"),
+            "content_hash": env.content_hash,
+            "representation": env.representation,
+            "payloads": [p for p, *_ in objects],
+            "signature_verified": signature_verified,
+            "linked": o["link"] if linked else None,
+            "commit": commit,
+        }
+        _emit(as_json, payload)
+        return 0
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _dedup(r: Path, existing: str, content_hash: str, o: dict[str, Any], as_json: bool) -> int:
+    """Repeat acquisition: append provenance to the canonical capture; never mutate it."""
+    linked = False
+    commit = None
+    if o["link"]:
+        linked = append_derived_from(r / o["link"], existing, content_hash)
+        if linked:
+            gitcmd.git(r, "add", "--", o["link"])
+            if not o["no_commit"]:
+                gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: link {Path(existing).name}", "--", o["link"])
+                commit = gitcmd.head_commit(r)
+    _emit(as_json, {"ok": True, "root": str(r), "deduplicated": True, "envelope": existing, "content_hash": content_hash, "linked": o["link"] if linked else None, "commit": commit})
+    return 0

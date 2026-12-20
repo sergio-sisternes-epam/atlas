@@ -16,6 +16,9 @@ from ..core import index_location
 from ..core.ignore_guard import ensure_index_ignored, ensure_indexes_ignored
 from ..core.recall_index import IndexError_, publish_generation
 from ..core.engine_preference import refresh_preferred
+from ..core.capabilities import NON_BLOCKING_CODES
+from ..core import compile_v015
+from ..core.fleet_policy import PolicyError, parse_now
 from ..core.schema import (
     by_type_map,
     compute_stamp_shape,
@@ -45,7 +48,7 @@ NON_BLOCKING_WARNING_IDS = {
     # A failed ignore guard is reported, never fatal: the index is still built.
     "atlas_indexes_ignore_failed",
     "atlas_index_ignore_failed",
-}
+} | set(NON_BLOCKING_CODES)
 
 # Memory layers (frame / gist / page, original shipped 0.13.0-beta;
 # frame / gist / memory, 0.13.0-beta.2; schema / gist / memory, beta.3) are
@@ -213,8 +216,14 @@ def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
         target = m.group(2).strip()
         if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
             continue
-        # strip optional title
-        target = target.split()[0].strip("\"'")
+        if target.startswith("<") and ">" in target:
+            # CommonMark angle-bracket destination (JDex folder names contain spaces).
+            target = target[1 : target.index(">")].split("#", 1)[0]
+            if not target:
+                continue
+        else:
+            # strip optional title
+            target = target.split()[0].strip("\"'")
         cand = (parent / target).resolve()
         if not cand.exists():
             # try as root-relative
@@ -248,7 +257,7 @@ def _folders_needing_index(root: Path, staging_dir: str) -> list[Path]:
         leaves = [
             f
             for f in d.iterdir()
-            if f.is_file() and f.suffix == ".md" and f.name not in RESERVED
+            if f.is_file() and f.suffix == ".md" and f.name not in RESERVED and not f.name.endswith(".raw.md")
         ]
         if leaves and not (d / "index.md").is_file():
             need.append(d)
@@ -523,6 +532,8 @@ def _unknown_atlas_uri_warnings(root: Path) -> list[dict]:
         ids = set()
     seen: set[str] = set()
     for path in root.rglob("*.md"):
+        if path.name.endswith(".raw.md"):
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
@@ -1087,8 +1098,22 @@ def run(
     type_name: str | None = None,
     path_prefix: str | None = None,
     dry_run: bool = False,
+    *,
+    verify_payloads: bool = False,
+    fleet_policy: str | None = None,
+    fleet_compliance: bool = False,
+    migration_check: bool = False,
+    now: str | None = None,
 ) -> int:
     r = store_root(root)
+    try:
+        now_dt = parse_now(now)
+    except PolicyError as e:
+        if as_json:
+            print(json.dumps({"root": str(r), "ok": False, "error": str(e)}, indent=2))
+        else:
+            print(f"atlas validate — FAIL: {e}")
+        return 2
     critical: list[dict] = []
     warnings: list[dict] = []
     info: list[dict] = []
@@ -1101,11 +1126,13 @@ def run(
     schema, schema_err = load_schema(r)
     contract_name = contract_filename(r) or "SCHEMA.json"
     stamp_shape: str | None = None
+    raw_contract: dict | None = None
     if schema_err:
         critical.append({"id": "schema_present", "path": contract_name, "msg": schema_err})
         schema = None
     else:
         assert schema is not None
+        raw_contract = schema
         stamp_shape, stamp_err = compute_stamp_shape(contract_name, schema)
         if stamp_err:
             critical.append({"id": "stamp_shape", "path": contract_name, "msg": stamp_err})
@@ -1342,6 +1369,23 @@ def run(
             {"id": "index_md_present", "path": "index.md", "msg": "root index.md missing"}
         )
 
+    # Contract 0.14.0 checks: capabilities, raw, selectors, redirects, JDex, fleet policy.
+    v015 = compile_v015.run(
+        r,
+        schema,
+        raw_contract,
+        contract_name,
+        verify_payloads=verify_payloads,
+        fleet_policy_src=fleet_policy,
+        fleet_compliance=fleet_compliance,
+        migration_check=migration_check,
+        now=now_dt,
+        schema_v2_validated=bool(raw_contract is not None and schema_version(raw_contract) == "2.0"),
+    )
+    critical.extend(v015.critical)
+    warnings.extend(v015.warnings)
+    info.extend(v015.info)
+
     index_info = None
     if not focused and not critical and recall_enabled(schema):
         if dry_run:
@@ -1361,6 +1405,21 @@ def run(
                         "msg": f"failed to publish recall generation: {e}",
                     }
                 )
+
+    eligibility_info = None
+    v015_active = False
+    if schema is not None:
+        try:
+            from ..core.eligibility import is_active as _v015_is_active
+
+            v015_active = bool(fleet_policy) or _v015_is_active(r, schema)
+        except Exception:  # noqa: BLE001 - activity probe never blocks compile
+            v015_active = True
+    if v015_active and not dry_run and not focused and not critical:
+        try:
+            eligibility_info = compile_v015.write_eligibility(r, schema, v015.extras.get("_policy_digest"))
+        except Exception as e:  # noqa: BLE001 - recall recomputes eligibility; never fatal here
+            info.append({"id": "eligibility_manifest", "path": ".atlas/indexes/eligibility", "msg": f"eligibility manifest not written: {e}", "severity": "info"})
 
     if not dry_run and not focused and not critical:
         for item in refresh_preferred(r, schema):
@@ -1393,6 +1452,16 @@ def run(
         "dry_run": dry_run,
         "memory_rung": memory_rung,
     }
+    if v015_active:
+        result.update(
+            {
+                "capabilities": v015.extras.get("capabilities"),
+                "policy": v015.extras.get("policy"),
+                "jdex": v015.extras.get("jdex"),
+                "raw": v015.extras.get("raw"),
+                "eligibility": eligibility_info,
+            }
+        )
 
     if as_json:
         print(json.dumps(result, indent=2))

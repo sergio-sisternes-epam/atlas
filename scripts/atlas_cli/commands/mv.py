@@ -1,0 +1,479 @@
+"""``atlas mv``: transactional, redirect-preserving moves (cli-contracts section 4).
+
+One local commit carries the moves (raw files as identical blobs), every local
+reference rewrite and the ``.atlas/redirects.yaml`` append. Any failure after
+staging restores the working tree and index to the base revision.
+
+Exit codes: 0 moved / clean plan; 2 usage; 3 refused; 4 aborted after staging
+(compile failed); 5 lock busy or dirty working tree.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import io
+import json
+import posixpath
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..core import gitcmd, raw, redirects, xref
+from ..core.capabilities import effective
+from ..core.paths import store_root
+from ..core.schema import load_schema
+
+RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json", ".gitattributes", ".gitignore"})
+RESERVED_DIRS = frozenset({".git", ".atlas", "staging", "schema.d", "tasks", "templates", ".atlas-index", "mesh"})
+IGNORED_DIRTY = (".atlas/indexes/", ".atlas/policy/", ".atlas-upgrade.lock", ".atlas-index/")
+LINK_RE = re.compile(r"(\]\()(<[^>\n]+>|[^)\s<]+)((?:\s+\"[^\"]*\")?\))")
+REL_PATH_RE = re.compile(r"^(\s*-?\s*path:\s*)(['\"]?)([^'\"\n#]+?)(#[^'\"\n]*)?(['\"]?)\s*$")
+
+
+class MvError(Exception):
+    def __init__(self, code: int, msg: str, finding: str | None = None) -> None:
+        super().__init__(msg)
+        self.exit_code = code
+        self.finding = finding
+
+
+@dataclass
+class Plan:
+    base_revision: str | None
+    moves: list[dict[str, Any]] = field(default_factory=list)
+    rewrites: dict[str, str] = field(default_factory=dict)  # new page path -> new text
+    rewrite_counts: dict[str, int] = field(default_factory=dict)
+    redirects_flattened: int = 0
+    unresolved: list[dict[str, Any]] = field(default_factory=list)
+    mapping: dict[str, str] = field(default_factory=dict)
+    redirect_appended: bool = True
+
+
+def _norm(p: str) -> str:
+    v = p.strip().replace("\\", "/")
+    while v.startswith("./"):
+        v = v[2:]
+    return v.rstrip("/")
+
+
+def _today(now: str | None) -> str:
+    if now:
+        from ..core.fleet_policy import parse_now
+
+        return parse_now(now).date().isoformat()
+    return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+
+def _check_path(root: Path, p: str, label: str) -> None:
+    prob = redirects.path_problem(p)
+    if prob:
+        raise MvError(3, f"{label} {p!r} {prob}", "REDIRECT-ESCAPE")
+    top = p.split("/", 1)[0]
+    if p in RESERVED or top in RESERVED_DIRS:
+        raise MvError(3, f"{label} {p} is a reserved Atlas path")
+    cur = root
+    for seg in p.split("/"):
+        cur = cur / seg
+        if cur.is_symlink():
+            raise MvError(3, f"{label} {p} crosses a symlink", "REDIRECT-ESCAPE")
+    try:
+        (root / p).resolve().relative_to(root.resolve())
+    except ValueError as e:
+        raise MvError(3, f"{label} {p} escapes the store", "REDIRECT-ESCAPE") from e
+
+
+def _store_files(root: Path) -> list[str]:
+    files = gitcmd.tracked_files(root)
+    return sorted(f for f in files if (root / f).is_file() or (root / f).is_symlink())
+
+
+def _payload_owners(root: Path, files: list[str]) -> dict[str, list[str]]:
+    owners: dict[str, list[str]] = {}
+    for f in files:
+        if not f.endswith(".raw.md"):
+            continue
+        try:
+            env = raw.read_envelope(root, f)
+        except OSError:
+            continue
+        for value in (env.meta.get("payload"), (env.meta.get("extraction") or {}).get("payload") if isinstance(env.meta.get("extraction"), dict) else None):
+            rel = raw._payload_rel(f, value)
+            if rel:
+                owners.setdefault(rel, []).append(f)
+    return owners
+
+
+def _mapper(mapping: dict[str, str], src: str, dst: str):
+    def mapf(path: str) -> str:
+        if path in mapping:
+            return mapping[path]
+        if path == src or path.startswith(src + "/"):
+            return dst + path[len(src) :]
+        return path
+
+    return mapf
+
+
+def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]) -> tuple[str, int]:
+    """Rewrite Markdown links and ``relates_to`` paths in one non-raw page."""
+    count = 0
+    old_dir = posixpath.dirname(old_page)
+    new_dir = posixpath.dirname(new_page)
+
+    def resolve_rel(target: str, base_dir: str) -> str:
+        return posixpath.normpath(posixpath.join(base_dir, target)) if base_dir else posixpath.normpath(target)
+
+    def relink(target: str) -> str | None:
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) or target.startswith(("#", "/")):
+            return None
+        path, _, frag = target.partition("#")
+        if not path:
+            return None
+        trailing = "/" if path.endswith("/") else ""
+        old_target = resolve_rel(path, old_dir)
+        if old_target.startswith(".."):
+            return None
+        new_target = mapf(old_target)
+        if new_target == old_target and old_dir == new_dir:
+            return None
+        out = posixpath.relpath(new_target, new_dir or ".") + trailing + (f"#{frag}" if frag else "")
+        return out if out != target else None
+
+    if text.startswith("---\n"):
+        end = text.find("\n---", 3)
+        if end > 0:
+            new_lines = []
+            for line in text[4 : end + 1].splitlines(keepends=True):
+                m = REL_PATH_RE.match(line.rstrip("\n"))
+                if m:
+                    value = m.group(3).strip()
+                    norm = _norm(value)
+                    replacement = None
+                    if norm in files or mapf(norm) != norm:
+                        # Store-relative (the 0.14.x relates_to convention).
+                        replacement = mapf(norm)
+                    else:
+                        pr = resolve_rel(norm, old_dir)
+                        if mapf(pr) != pr or (old_dir != new_dir and pr in files):
+                            replacement = posixpath.relpath(mapf(pr), new_dir or ".")
+                    if replacement and replacement != value:
+                        line = f"{m.group(1)}{m.group(2)}{replacement}{m.group(4) or ''}{m.group(5)}" + ("\n" if line.endswith("\n") else "")
+                        count += 1
+                new_lines.append(line)
+            text = "---\n" + "".join(new_lines) + text[end + 1 :]
+
+    def sub(m: re.Match[str]) -> str:
+        nonlocal count
+        dest = m.group(2)
+        angled = dest.startswith("<")
+        new = relink(dest[1:-1] if angled else dest)
+        if new is None:
+            return m.group(0)
+        count += 1
+        if angled or " " in new:
+            new = f"<{new}>"
+        return f"{m.group(1)}{new}{m.group(3)}"
+
+    return LINK_RE.sub(sub, text), count
+
+
+def plan_move(
+    root: Path,
+    schema: dict[str, Any],
+    src: str,
+    dst: str,
+    *,
+    restore: bool,
+    reason: str,
+    moved_at: str,
+    restore_reason: str = "restored",
+    extra: dict[str, Any] | None = None,
+    check_placement: bool = True,
+) -> tuple[Plan, redirects.Redirects]:
+    base = gitcmd.head_commit(root)
+    plan = Plan(base_revision=base)
+    _check_path(root, src, "<src>")
+    _check_path(root, dst, "<dst>")
+    if src == dst or dst.startswith(src + "/"):
+        raise MvError(3, "<dst> must differ from <src> and must not be inside it")
+    if not (root / src).exists():
+        raise MvError(3, f"<src> {src} does not exist")
+    if (root / dst).exists():
+        raise MvError(3, f"<dst> {dst} already exists")
+    red, err = redirects.load(root)
+    if err:
+        raise MvError(3, err, "REDIRECT-MALFORMED")
+    red = red or redirects.Redirects(1, [])
+    lineage = [e for e in red.active() if str(e.get("from")) == dst]
+    covering = [e for e in red.active() if dst.startswith(str(e.get("from")) + "/")]
+    if lineage or covering:
+        entry = (lineage or covering)[0]
+        if not (restore and lineage and str(entry.get("to")) == src):
+            raise MvError(3, f"<dst> {dst} is an unrestored redirect address (address reuse); use --restore to return it", "REDIRECT-ADDRESS-REUSE")
+    elif restore:
+        raise MvError(3, f"--restore needs an active redirect {dst} -> {src}")
+    is_dir = (root / src).is_dir()
+    caps = effective(schema)
+    if caps["jdex"]["enabled"] and check_placement:
+        from ..core import jdex
+
+        reg, rerr = jdex.load_registry(root, schema)
+        if reg is None:
+            raise MvError(3, f"JDex registry unreadable: {rerr}", "JDEX-RULE")
+        prob = jdex.placement_problem(root, reg, dst, is_dir=is_dir)
+        if prob:
+            raise MvError(3, f"JDex placement: {prob}", "JDEX-RULE")
+    files = _store_files(root)
+    if is_dir:
+        moved = [f for f in files if f.startswith(src + "/")]
+        if not moved:
+            raise MvError(3, f"<src> folder {src} has no tracked files")
+    else:
+        if src not in files:
+            raise MvError(3, f"<src> {src} is not tracked; commit it first")
+        moved = [src]
+    mapping = {f: dst + f[len(src) :] for f in moved}
+    # Exclusive raw payloads travel with their envelope (same-folder rule).
+    owners = _payload_owners(root, files)
+    for f in list(moved):
+        if not f.endswith(".raw.md"):
+            continue
+        env = raw.read_envelope(root, f)
+        for value in (env.meta.get("payload"), (env.meta.get("extraction") or {}).get("payload") if isinstance(env.meta.get("extraction"), dict) else None):
+            prel = raw._payload_rel(f, value)
+            if not prel or prel in mapping:
+                continue
+            others = [o for o in owners.get(prel, []) if o not in mapping]
+            if others:
+                raise MvError(3, f"payload {prel} is shared with {others[0]}; shared raw stays at its canonical home")
+            new_folder = posixpath.dirname(mapping[f])
+            mapping[prel] = posixpath.join(new_folder, posixpath.basename(prel)) if new_folder else posixpath.basename(prel)
+    if not is_dir and src.endswith(".raw.blob"):
+        own = owners.get(src, [])
+        if own:
+            raise MvError(3, f"payload {src} moves only with its envelope {own[0]}")
+    for old, new in mapping.items():
+        if (root / new).exists():
+            raise MvError(3, f"destination {new} already exists")
+        plan.moves.append(
+            {"from": old, "to": new, "raw": raw.is_raw_path(old), "blob_oid": gitcmd.blob_oid_head(root, old)}
+        )
+    plan.mapping = mapping
+    # Inbox publication guard.
+    atlas_id = str(schema.get("atlas_id") or "")
+    inbound = [r for r in xref.inbound(root, atlas_id) if r.target_path == src or r.target_path.startswith(src + "/")] if atlas_id else []
+    if inbound and redirects.is_inbox_path(dst):
+        raise MvError(3, f"{src} has {len(inbound)} inbound cross-store reference(s); it may not move into a .01 inbox", "LINK-INTO-INBOX")
+    # Rewrites over every mutable, non-raw Markdown page.
+    file_set = set(files)
+    mapf = _mapper(mapping, src, dst)
+    for f in files:
+        if not f.endswith(".md") or f.endswith(".raw.md"):
+            continue
+        new_page = mapping.get(f, f)
+        try:
+            text = (root / f).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_text, n = _rewrite_text(text, f, new_page, mapf, file_set)
+        if n and new_text != text:
+            plan.rewrites[new_page] = new_text
+            plan.rewrite_counts[new_page] = n
+    # Destination folders that gain concept pages get an index.md (index_md_present).
+    new_indexes: dict[str, list[str]] = {}
+    for old_path, new_path in mapping.items():
+        if not new_path.endswith(".md") or new_path.endswith(".raw.md") or posixpath.basename(new_path) == "index.md":
+            continue
+        folder = posixpath.dirname(new_path)
+        idx = f"{folder}/index.md" if folder else "index.md"
+        if (root / idx).exists() or idx in mapping.values() or idx in plan.rewrites:
+            continue
+        new_indexes.setdefault(idx, []).append(posixpath.basename(new_path))
+    for idx, names in sorted(new_indexes.items()):
+        title = posixpath.basename(posixpath.dirname(idx)) or "Index"
+        lines = "".join(f"- [{posixpath.splitext(n)[0]}]({'<' + n + '>' if ' ' in n else n})\n" for n in sorted(names))
+        plan.rewrites[idx] = f"# {title}\n\n{lines}"
+        plan.rewrite_counts[idx] = len(names)
+    # Redirect append (+ flatten). Restore marks the lineage entry restored first.
+    if restore:
+        for e in red.active():
+            if str(e.get("from")) == dst and str(e.get("to")) == src:
+                e["restored_at"] = moved_at
+    if redirects.is_inbox_path(dst):
+        # A .01 Inbox address is never published through a redirect (LINK-INTO-INBOX);
+        # only items without inbound cross-store references reach this point.
+        plan.redirect_appended = False
+    else:
+        red, plan.redirects_flattened = redirects.append(red, src, dst, moved_at, restore_reason if restore else reason, **(extra or {}))
+    # Inbound cross-store references must resolve to the new address via the redirect.
+    mapping_red = {str(e["from"]): str(e["to"]) for e in red.active()}
+    for ref in inbound:
+        target = ref.target_path.strip("/")
+        nxt = redirects._step(mapping_red, target)
+        if nxt is None or (nxt not in mapping.values() and not any(v.startswith(nxt + "/") or v == nxt for v in mapping.values())):
+            plan.unresolved.append({"consumer": ref.store, "page": ref.page, "target": target})
+    return plan, red
+
+
+def _compile_exit(root: Path) -> tuple[int, list[dict[str, Any]]]:
+    from . import validate as cmd_validate
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cmd_validate.run(str(root), True, None, None, True, migration_check=True)
+    try:
+        data = json.loads(buf.getvalue())
+    except json.JSONDecodeError:
+        data = {}
+    return int(code), list(data.get("critical") or [])
+
+
+def _restore_base(root: Path, base: str | None, created: list[str]) -> None:
+    if base:
+        gitcmd.git(root, "reset", "-q", "--hard", base, check=False)
+    for rel in created:
+        p = root / rel
+        if p.is_file() and not gitcmd.blob_oid_head(root, rel):
+            p.unlink(missing_ok=True)
+    for rel in sorted({posixpath.dirname(c) for c in created}, key=len, reverse=True):
+        d = root / rel
+        while rel and d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+            rel = posixpath.dirname(rel)
+            d = root / rel
+
+
+def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redirects, *, no_commit: bool, message: str, validate: bool = True) -> str | None:
+    """Apply a plan in the working tree; returns the commit or None (staged). Raises MvError(4)."""
+    base = plan.base_revision
+    created: list[str] = [m["to"] for m in plan.moves] + [redirects.REDIRECTS_FILE]
+    pre_code, _ = _compile_exit(root) if validate else (0, [])
+    try:
+        for m in plan.moves:
+            dest = root / m["to"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            gitcmd.git(root, "mv", "-k", "--", m["from"], m["to"])
+            if not dest.exists():
+                raise MvError(4, f"git mv failed for {m['from']}")
+        for rel in sorted({posixpath.dirname(m["from"]) for m in plan.moves}, key=len, reverse=True):
+            d = root / rel
+            while rel and d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+                rel = posixpath.dirname(rel)
+                d = root / rel
+        for page, text in plan.rewrites.items():
+            (root / page).write_text(text, encoding="utf-8")
+        staged = set(plan.rewrites)
+        if plan.redirect_appended:
+            redirects.save(root, red)
+            staged.add(redirects.REDIRECTS_FILE)
+        if staged:
+            gitcmd.git(root, "add", "--", *sorted(staged))
+        for m in plan.moves:
+            if m["raw"] and m["blob_oid"]:
+                got = gitcmd.out(root, "rev-parse", f":{m['to']}")
+                if got != m["blob_oid"]:
+                    raise MvError(4, f"raw file {m['from']} changed bytes during the move")
+        if validate:
+            code, critical = _compile_exit(root)
+            if code == 2 or code > max(pre_code, 0):
+                detail = "; ".join(f"{c.get('id')} {c.get('path')}: {c.get('msg')}" for c in critical[:3]) or f"compile exit {code}"
+                raise MvError(4, f"compile --migration-check failed on the staged result: {detail}")
+        if no_commit:
+            return None
+        gitcmd.git(root, "commit", "-q", "-m", message)
+        return gitcmd.head_commit(root)
+    except BaseException:
+        _restore_base(root, base, created)
+        raise
+
+
+def run(
+    src: str,
+    dst: str,
+    root: str | None,
+    *,
+    dry_run: bool,
+    reason: str,
+    restore: bool,
+    no_commit: bool,
+    fleet_policy: str | None,
+    now: str | None,
+    as_json: bool,
+) -> int:
+    r = store_root(root)
+    payload: dict[str, Any] = {"ok": False, "dry_run": dry_run, "base_revision": None}
+    lock = None
+    try:
+        if reason not in ("renamed", "archived"):
+            raise MvError(2, "--reason must be renamed or archived")
+        schema, err = load_schema(r)
+        if schema is None:
+            raise MvError(2, err or "missing contract")
+        if not gitcmd.is_repo(r) or gitcmd.head_commit(r) is None:
+            raise MvError(2, "atlas mv needs the store root to be a Git repository with at least one commit")
+        dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(IGNORED_DIRTY)]
+        if dirty:
+            raise MvError(5, f"working tree is not clean ({len(dirty)} path(s), e.g. {dirty[0]})")
+        if not dry_run:
+            from ..core.schema_upgrade import acquire_store_lock, release_store_lock
+
+            try:
+                lock = acquire_store_lock(r, "mv")
+            except FileExistsError as e:
+                raise MvError(5, "store writer lock is busy") from e
+        src_n, dst_n = _norm(src), _norm(dst)
+        tree_before = gitcmd.head_tree(r)
+        plan, red = plan_move(r, schema, src_n, dst_n, restore=restore, reason=reason, moved_at=_today(now))
+        payload.update(
+            {
+                "base_revision": plan.base_revision,
+                "moves": plan.moves,
+                "rewrites": [{"page": p, "count": n} for p, n in sorted(plan.rewrite_counts.items())],
+                "redirects_appended": 1 if plan.redirect_appended else 0,
+                "redirects_flattened": plan.redirects_flattened,
+                "unresolved": plan.unresolved,
+                "commit": None,
+            }
+        )
+        if plan.unresolved:
+            raise MvError(3, f"{len(plan.unresolved)} inbound reference(s) would not resolve", "JDEX-LINK-UNRESOLVED")
+        if dry_run:
+            assert gitcmd.head_tree(r) == tree_before
+            payload["ok"] = True
+        else:
+            payload["commit"] = execute(r, schema, plan, red, no_commit=no_commit, message=f"atlas mv: {src_n} -> {dst_n}")
+            payload["ok"] = True
+    except MvError as e:
+        payload.update({"ok": False, "error": str(e), "code": e.finding, "exit": e.exit_code})
+        _emit(payload, as_json)
+        return e.exit_code
+    except gitcmd.GitError as e:
+        payload.update({"ok": False, "error": str(e), "exit": 4})
+        _emit(payload, as_json)
+        return 4
+    finally:
+        if lock is not None:
+            from ..core.schema_upgrade import release_store_lock
+
+            release_store_lock(lock)
+    _emit(payload, as_json)
+    _ = fleet_policy  # accepted for interface parity; policy is evaluated by the staged compile
+    return 0
+
+
+def _emit(payload: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return
+    if not payload.get("ok"):
+        print(f"atlas mv — refused: {payload.get('error')}")
+        return
+    verb = "plan" if payload.get("dry_run") else "moved"
+    print(f"atlas mv — {verb}: {len(payload.get('moves') or [])} file(s), {sum(r['count'] for r in payload.get('rewrites') or [])} link rewrite(s)")
+    for m in payload.get("moves") or []:
+        print(f"  {m['from']} -> {m['to']}{' (raw, identical blob)' if m['raw'] else ''}")
+    if payload.get("commit"):
+        print(f"commit: {payload['commit']}")

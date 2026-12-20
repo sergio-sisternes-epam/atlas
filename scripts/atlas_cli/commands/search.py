@@ -38,11 +38,14 @@ from ..core.engine_preference import (
 )
 from ..core.recall_config import DEFAULT_WEIGHTS, fts5_available, recall_enabled, schema_version
 from ..core.schema import load_schema, staging_dir_name
+from ..core import eligibility as eligibility_core
 
 EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
 RELATES_CAP = 5
 
 Withhold = Callable[[dict], bool]
+# Path gate from the eligibility manifest (core.eligibility): store-relative path -> eligible.
+Gate = Callable[[str], bool]
 
 AGENTIC_GUIDANCE = """
 Agentic search pattern (grep mode):
@@ -220,6 +223,7 @@ def _grep_search(
     include_exits: bool,
     page_schema_version: str = "1.0",
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> tuple[list[dict], list[str]]:
     warnings: list[str] = []
     filters, rest = _split_filters(query)
@@ -239,6 +243,9 @@ def _grep_search(
 
     results: list[dict] = []
     paths = list(iter_concept_md(root, staging_dir))
+    # Eligibility is checked before any document body is opened (scan backend).
+    if gate is not None:
+        paths = [p for p in paths if gate(rel(root, p))]
     if prefix is not None:
         paths = [p for p in paths if _under_prefix(p, prefix)]
 
@@ -364,8 +371,11 @@ def _bm25_eligible(
     prefix: Path | _InvalidPathFilter | None,
     include_exits: bool,
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> bool:
     if prefix is _INVALID_PATH_FILTER:
+        return False
+    if gate is not None and not gate(page.path):
         return False
     if page.role == "log":
         return False
@@ -404,6 +414,7 @@ def _bm25_search(
     include_exits: bool,
     persist: bool = False,
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> tuple[list[dict] | None, list[str], dict]:
     """Rank with SQLite FTS5. Returns (None, warnings, {}) when grep must take over.
 
@@ -472,7 +483,7 @@ def _bm25_search(
         db_path = recall_index.build_ephemeral(projection)
         ephemeral = True
 
-    eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold)}
+    eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold, gate)}
     try:
         try:
             ranked, match_mode = _fts5_rank(db_path, rest, eligible, limit)
@@ -534,6 +545,7 @@ def _nanograph_search(
     limit: int,
     include_exits: bool,
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> tuple[list[dict] | None, list[str], dict]:
     """Rank with the optional nanograph driver.
 
@@ -555,7 +567,7 @@ def _nanograph_search(
         if prefix is not None and not prefix.exists():
             return [], warnings, {"index": None}
         pages = source["pages"]
-        eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold)}
+        eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold, gate)}
         ranked = driver.bm25_search(root, rest, 0, source=source)
     except (graph_core.GraphError, DriverError) as e:
         return None, [], {"error": str(e)}
@@ -617,9 +629,10 @@ def run(
     include_exits: bool = False,
     profile: str | None = None,
     allow_partial: bool = False,
+    include_archived: bool = False,
 ) -> int:
     r = store_root(root)
-    outcome = search(r, query, limit, engine_override, include_exits, profile, allow_partial)
+    outcome = search(r, query, limit, engine_override, include_exits, profile, allow_partial, include_archived=include_archived)
     return render(outcome, as_json)
 
 
@@ -634,6 +647,7 @@ def run_scoped(
     allow_partial: bool = False,
     scope: str | None = None,
     rrf_k: str | None = None,
+    include_archived: bool = False,
 ) -> int:
     """``recall run`` with ``--scope``: store scope is :func:`run`, unchanged; mesh scope federates."""
     r = store_root(root)
@@ -642,7 +656,7 @@ def run_scoped(
     except mesh_recall.MeshRecallError as e:
         return _fail(as_json, {"ok": False, "error": str(e), "root": str(r), "query": query})
     if settings.scope != "mesh":
-        return run(root, query, limit, as_json, engine_override, include_exits, profile, allow_partial)
+        return run(root, query, limit, as_json, engine_override, include_exits, profile, allow_partial, include_archived)
     if profile:
         return _fail(as_json, {"ok": False, "error": mesh_recall.PROFILE_ERROR, "root": str(r), "query": query})
     if allow_partial:
@@ -650,7 +664,12 @@ def run_scoped(
     if limit < 0:
         return _fail(as_json, {"ok": False, "error": mesh_recall.LIMIT_ERROR, "root": str(r), "query": query})
     payload, code = mesh_recall.federate(
-        settings, query, limit=limit, engine_override=engine_override, include_exits=include_exits
+        settings,
+        query,
+        limit=limit,
+        engine_override=engine_override,
+        include_exits=include_exits,
+        include_archived=include_archived,
     )
     if as_json:
         print(json.dumps(payload, indent=2))
@@ -669,6 +688,7 @@ def search(
     profile: str | None = None,
     allow_partial: bool = False,
     withhold: Withhold | None = None,
+    include_archived: bool = False,
 ) -> SearchOutcome:
     """Run one store's recall without printing.
 
@@ -689,6 +709,35 @@ def search(
             }
             return SearchOutcome("critical", payload, 2, r, query)
         effective = merged
+    # Fail closed: recall never searches an unfiltered corpus (cli-contracts 2.5).
+    try:
+        manifest, eligibility_source = eligibility_core.for_recall(r, effective)
+    except Exception as e:  # noqa: BLE001 - any failure to establish eligibility is exit 2
+        payload = {
+            "ok": False,
+            "error": f"eligibility could not be established: {e}",
+            "code": "eligibility_unavailable",
+            "root": str(r),
+            "query": query,
+        }
+        return SearchOutcome("fail", payload, 2, r, query)
+    allowed_set, historical_set = eligibility_core.allowed_paths(manifest, include_archived)
+
+    def gate(path: str) -> bool:
+        return path in allowed_set
+
+    eligibility_active = eligibility_core.is_active(r, effective, manifest)
+    eligibility_block = {
+        "mode": "historical" if include_archived else "default",
+        "manifest_digest": manifest.get("digest"),
+        "source": eligibility_source,
+        "excluded_counts": manifest.get("excluded_counts"),
+    }
+
+    def mark(hits: list[dict] | None) -> None:
+        for h in hits or []:
+            if h.get("path") in historical_set:
+                h["historical"] = True
     if engine_override and profile:
         return SearchOutcome(
             "fail",
@@ -715,9 +764,13 @@ def search(
             include_exits=include_exits,
             limit=limit,
             withhold=withhold,
+            gate=gate,
         )
         if not payload.get("legacy"):
             if payload.get("ok"):
+                mark(payload.get("hits"))
+                if eligibility_active:
+                    payload["eligibility"] = eligibility_block
                 payload["engine_requested"] = pref.requested
                 payload["engine_source"] = pref.source
                 preset = (payload.get("recall") or {}).get("preset")
@@ -751,7 +804,7 @@ def search(
     _, free_text = _split_filters(query)
     has_terms = bool(fts5_driver.query_tokens(free_text))
     if engine == "nanograph" and has_terms:
-        hits, extra_warnings, nano_meta = _nanograph_search(r, query, limit, include_exits, withhold)
+        hits, extra_warnings, nano_meta = _nanograph_search(r, query, limit, include_exits, withhold, gate)
         if hits is not None:
             mode_used = "nanograph"
         else:
@@ -762,7 +815,7 @@ def search(
             engine = "bm25"
     if hits is None and engine == "bm25" and has_terms:
         bm25_hits, bm25_warnings, bm25_meta = _bm25_search(
-            r, schema, query, limit, include_exits, persist=persist, withhold=withhold
+            r, schema, query, limit, include_exits, persist=persist, withhold=withhold, gate=gate
         )
         if bm25_hits is None:
             warning = bm25_warnings[-1] if bm25_warnings else None
@@ -771,7 +824,7 @@ def search(
                 steps.append(("bm25", "failed", warning))
             mode_used = "grep"
             hits, grep_warnings = _grep_search(
-                r, query, staging_name, limit, include_exits, page_ver, withhold
+                r, query, staging_name, limit, include_exits, page_ver, withhold, gate
             )
             extra_warnings += [w for w in grep_warnings if w not in extra_warnings]
         else:
@@ -781,7 +834,7 @@ def search(
     elif hits is None:
         mode_used = "grep"
         hits, extra_warnings = _grep_search(
-            r, query, staging_name, limit, include_exits, page_ver, withhold
+            r, query, staging_name, limit, include_exits, page_ver, withhold, gate
         )
 
     # Federated merge reads this payload. A rejected filter is no hits, even if
@@ -789,6 +842,7 @@ def search(
     path_rejected = _mesh_symlink_path(r, query)
     if path_rejected:
         hits = []
+    mark(hits)
 
     all_warnings: list = [w for w in [warning, *extra_warnings] if w]
     index_warnings: list[dict] = []
@@ -824,6 +878,8 @@ def search(
         "agentic_guidance": AGENTIC_GUIDANCE if mode_used == "grep" else None,
         "discipline": DISCIPLINE if mode_used == "grep" else None,
     }
+    if eligibility_active:
+        payload["eligibility"] = eligibility_block
     if requested in ("bm25", "nanograph"):
         payload["driver_used"] = mode_used
     if notes:

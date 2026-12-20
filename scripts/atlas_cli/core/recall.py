@@ -52,8 +52,11 @@ def _eligible(
     filters: dict[str, str],
     include_exits: bool,
     withhold: Callable[[dict], bool] | None = None,
+    gate: Callable[[str], bool] | None = None,
 ) -> bool:
     if page.role == "log":
+        return False
+    if gate is not None and not gate(page.path):
         return False
     meta = page.meta
     if withhold is not None and withhold(meta):
@@ -91,6 +94,7 @@ def run_recall(
     include_exits: bool = False,
     limit: int | None = None,
     withhold: Callable[[dict], bool] | None = None,
+    gate: Callable[[str], bool] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """``withhold`` (mesh scope): pages whose frontmatter matches are not eligible, before ranking."""
     schema, err, effective = _effective(root)
@@ -164,7 +168,7 @@ def run_recall(
                 extra_warnings += [w for w in fresh.warnings if is_warning(w) and w.get("code")]
 
     pages: list[ProjectedPage] = [
-        p for p in projection_pages if _eligible(p, filters, include_exits, withhold)
+        p for p in projection_pages if _eligible(p, filters, include_exits, withhold, gate)
     ]
     if not rest and filters:
         hits = [
@@ -266,7 +270,11 @@ def run_recall(
         hits = scan_driver.search(pages, rest or query, max_hits)
         engine_used = "scan"
 
-    by_id = {p.page_id: p for p in projection_pages if withhold is None or not withhold(p.meta)}
+    by_id = {
+        p.page_id: p
+        for p in projection_pages
+        if (withhold is None or not withhold(p.meta)) and (gate is None or gate(p.path))
+    }
     for hit in hits:
         page = by_id.get(hit["path"])
         if page:

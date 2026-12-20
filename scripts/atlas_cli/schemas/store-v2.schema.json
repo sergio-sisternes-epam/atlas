@@ -112,6 +112,9 @@
     },
     "atlas_release": {
       "type": "string"
+    },
+    "capabilities": {
+      "$ref": "https://atlas.local/schemas/capabilities-v1"
     }
   }
 }

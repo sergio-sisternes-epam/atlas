@@ -277,7 +277,8 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             top = False
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
-        found.extend(here / name for name in filenames if name.endswith(".md"))
+        # Raw envelopes (*.raw.md) are evidence, never concept pages.
+        found.extend(here / name for name in filenames if name.endswith(".md") and not name.endswith(".raw.md"))
     for path in sorted(found):
         if mesh and is_symlink_entry(path):
             continue

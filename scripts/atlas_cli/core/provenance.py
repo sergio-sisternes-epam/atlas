@@ -1,0 +1,269 @@
+"""Provenance edges (``relates_to`` kind ``derived_from``) into raw envelopes.
+
+Selectors address 1-based inclusive line ranges of the declared representation
+(inline body or extraction), optionally combined with physical page ranges via
+``extraction.page_map``. ``quote_hash`` is always tooling-computed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .capabilities import finding
+from .raw import HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_text, sha256_tag
+
+
+class SelectorError(ValueError):
+    pass
+
+
+@dataclass
+class RawEdge:
+    page: str
+    ordinal: int  # 1-based over raw derived_from edges
+    index: int  # index in relates_to
+    path: str
+    resolved: str | None
+    cross_store: bool
+    target_hash: str | None
+    selector: dict[str, Any] | None
+    raw_item: dict[str, Any]
+
+
+def page_meta(path: Path) -> dict[str, Any]:
+    """Full YAML frontmatter of a Markdown page (nested selectors included)."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        return {}
+    end = text.find("\n---", 3)
+    if end < 0:
+        return {}
+    try:
+        meta = load_yaml(text[3:end])
+    except yaml.YAMLError:
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def resolve_target(root: Path, page_rel: str, target: str) -> str | None:
+    t = target.strip().replace("\\", "/")
+    while t.startswith("./"):
+        t = t[2:]
+    if t.startswith("/") or not t:
+        return None
+    root_r = root.resolve()
+    candidates = [root / t, (root / page_rel).parent / t]
+    for cand in candidates:
+        try:
+            rel = cand.resolve().relative_to(root_r).as_posix()
+        except (OSError, ValueError):
+            continue
+        if (root / rel).is_file():
+            return rel
+    return None
+
+
+def raw_edges(root: Path, page_rel: str, meta: dict[str, Any]) -> list[RawEdge]:
+    rels = meta.get("relates_to")
+    if not isinstance(rels, list):
+        return []
+    edges: list[RawEdge] = []
+    ordinal = 0
+    for i, item in enumerate(rels):
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or item.get("role") or "").strip()
+        target = str(item.get("path") or "").strip()
+        if kind != "derived_from" or not target.split("#", 1)[0].endswith(".raw.md"):
+            continue
+        ordinal += 1
+        cross = target.startswith("atlas://") or "://" in target
+        resolved = None if cross else resolve_target(root, page_rel, target)
+        if resolved is None and not cross:
+            from .redirects import resolve_path
+
+            moved = resolve_path(root, target.lstrip("./"))
+            if moved and (root / moved).is_file():
+                resolved = moved
+        sel = item.get("selector")
+        edges.append(
+            RawEdge(
+                page=page_rel,
+                ordinal=ordinal,
+                index=i,
+                path=target,
+                resolved=resolved,
+                cross_store=cross,
+                target_hash=str(item.get("target_hash")) if item.get("target_hash") is not None else None,
+                selector=sel if isinstance(sel, dict) else ({} if sel is None else {"__invalid__": sel}),
+                raw_item=item,
+            )
+        )
+    return edges
+
+
+def _int(sel: dict[str, Any], key: str) -> int | None:
+    v = sel.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise SelectorError(f"selector.{key} must be an integer")
+    if v < 1:
+        raise SelectorError(f"selector.{key} must be >= 1")
+    return v
+
+
+def line_range(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, int]:
+    """Validated (line_start, line_end) for a selector over ``text`` (whole text when absent)."""
+    if "__invalid__" in sel:
+        raise SelectorError("selector must be a mapping")
+    lines = line_spans(text)
+    total = len(lines)
+    ls, le = _int(sel, "line_start"), _int(sel, "line_end")
+    ps, pe = _int(sel, "page_start"), _int(sel, "page_end")
+    any_range = any(v is not None for v in (ls, le, ps, pe))
+    rep = sel.get("representation")
+    if any_range:
+        if rep not in ("verbatim", "extracted"):
+            raise SelectorError("selector.representation (verbatim|extracted) is required with a range")
+        if rep != env.representation and not (rep == "extracted" and env.representation == "none"):
+            raise SelectorError(f"selector.representation {rep} != envelope representation {env.representation}")
+    if (ls is None) != (le is None):
+        raise SelectorError("selector needs both line_start and line_end")
+    if (ps is None) != (pe is None):
+        raise SelectorError("selector needs both page_start and page_end")
+    if ls is not None and le is not None:
+        if ls > le:
+            raise SelectorError(f"inverted line range {ls}-{le}")
+        if le > total:
+            raise SelectorError(f"line_end {le} > line count {total}")
+    if ps is not None and pe is not None:
+        if ps > pe:
+            raise SelectorError(f"inverted page range {ps}-{pe}")
+        extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else {}
+        page_map = extraction.get("page_map")
+        if not isinstance(page_map, list) or not page_map:
+            raise SelectorError("page selector requires extraction.page_map")
+        pages: dict[int, tuple[int, int]] = {}
+        for row in page_map:
+            if not isinstance(row, dict):
+                raise SelectorError("extraction.page_map rows must be mappings")
+            try:
+                pages[int(row["page"])] = (int(row["line_start"]), int(row["line_end"]))
+            except (KeyError, TypeError, ValueError) as e:
+                raise SelectorError("extraction.page_map rows need page, line_start, line_end") from e
+        if pe > max(pages):
+            raise SelectorError(f"page_end {pe} > page count {max(pages)}")
+        if ps not in pages or pe not in pages:
+            raise SelectorError("page range not covered by extraction.page_map")
+        lo, hi = pages[ps][0], pages[pe][1]
+        if ls is None:
+            ls, le = lo, min(hi, total)
+        elif ls < lo or (le or 0) > hi:
+            raise SelectorError(f"line range {ls}-{le} lies outside pages {ps}-{pe} (lines {lo}-{hi})")
+    if ls is None:
+        return (1, total) if total else (0, 0)
+    return ls, int(le or ls)
+
+
+def selected_bytes(text: bytes, start: int, end: int) -> bytes:
+    if start == 0:
+        return b""
+    return b"".join(line_spans(text)[start - 1 : end])
+
+
+def validate_selector(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, int, bytes]:
+    start, end = line_range(env, text, sel)
+    chosen = selected_bytes(text, start, end)
+    heading = sel.get("heading")
+    if heading is not None:
+        if not isinstance(heading, str) or heading.encode("utf-8") not in chosen:
+            raise SelectorError(f"heading {heading!r} does not occur within the selected range")
+    qh = sel.get("quote_hash")
+    if qh is not None:
+        if not isinstance(qh, str) or not HASH_RE.match(qh):
+            raise SelectorError("quote_hash must be sha256:<64 lowercase hex>")
+        if sha256_tag(chosen) != qh:
+            raise SelectorError("quote_hash does not match the selected lines")
+    return start, end, chosen
+
+
+def check_store(
+    root: Path,
+    pages: list[Path],
+    envelopes: dict[str, Envelope],
+    store_key: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    """(critical, warnings, referenced envelope paths) for every raw edge in the store."""
+    critical: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    referenced: set[str] = set()
+    for page in pages:
+        page_rel = page.resolve().relative_to(root.resolve()).as_posix()
+        meta = page_meta(page)
+        if not meta:
+            continue
+        ranges: dict[str, list[tuple[int, int, int]]] = {}
+        for edge in raw_edges(root, page_rel, meta):
+            def bad(msg: str) -> None:
+                critical.append(finding("SELECTOR-INVALID", "critical", page_rel, f"relates_to[{edge.index}] -> {edge.path}: {msg}", store_key))
+
+            if edge.cross_store:
+                bad("cross-store raw edges are invalid in v0.15.0")
+                continue
+            if edge.resolved is None:
+                bad("target raw envelope does not exist in this store")
+                continue
+            referenced.add(edge.resolved)
+            env = envelopes.get(edge.resolved)
+            if env is None:
+                try:
+                    env = read_envelope(root, edge.resolved)
+                except OSError:
+                    bad("target envelope unreadable")
+                    continue
+            if env.error:
+                bad(f"target envelope invalid: {env.error}")
+                continue
+            if not edge.target_hash:
+                bad("target_hash is required")
+                continue
+            if edge.target_hash != env.content_hash:
+                bad("target_hash does not match the envelope content_hash")
+                continue
+            sel = edge.selector or {}
+            if not sel:
+                continue
+            text, why = representation_text(root, env)
+            if text is None:
+                # Un-hydrated extraction payloads can only be checked by --verify-payloads / evidence.
+                if "not hydrated" in str(why):
+                    continue
+                bad(str(why))
+                continue
+            try:
+                start, end, _ = validate_selector(env, text, sel)
+            except SelectorError as e:
+                bad(str(e))
+                continue
+            if any(k in sel for k in ("line_start", "page_start")):
+                ranges.setdefault(edge.resolved, []).append((start, end, edge.index))
+        for target, spans in ranges.items():
+            spans.sort()
+            for (s1, e1, i1), (s2, e2, i2) in zip(spans, spans[1:]):
+                if s2 <= e1:
+                    warnings.append(
+                        finding(
+                            "SELECTOR-OVERLAP",
+                            "warning",
+                            page_rel,
+                            f"relates_to[{i1}] and relates_to[{i2}] overlap on {target} (lines {s2}-{min(e1, e2)})",
+                            store_key,
+                            blocking=False,
+                        )
+                    )
+    return critical, warnings, referenced

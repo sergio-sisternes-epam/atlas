@@ -34,6 +34,8 @@ whitespace is percent-encoded and round-trips through
 
 from __future__ import annotations
 
+import functools
+
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -232,6 +234,7 @@ def store_search(
     limit: int,
     engine_override: str | None,
     include_exits: bool,
+    include_archived: bool = False,
 ) -> MemberAnswer:
     """Run one member's own ``recall run`` pipeline in process (P23, P26 unchanged).
 
@@ -244,7 +247,15 @@ def store_search(
     if schema is None:
         raise MemberError(err or "missing schema")
     outcome = search_cmd.search(
-        root, query, limit or MEMBER_UNBOUNDED, engine_override, include_exits, None, False, withhold=withhold
+        root,
+        query,
+        limit or MEMBER_UNBOUNDED,
+        engine_override,
+        include_exits,
+        None,
+        False,
+        withhold=withhold,
+        include_archived=include_archived,
     )
     payload = outcome.payload
     if outcome.render in ("critical", "fail", "partial") or payload.get("ok") is False or outcome.code != 0:
@@ -301,6 +312,7 @@ def federate(
     engine_override: str | None = None,
     include_exits: bool = False,
     search: MemberSearch | None = None,
+    include_archived: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Ask every included member for ``2 x limit`` hits, fuse, and build the M12 payload.
 
@@ -311,7 +323,7 @@ def federate(
         raise MeshRecallError("federated recall needs mesh scope")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise MeshRecallError(LIMIT_ERROR)
-    run_member = search or store_search
+    run_member = search or functools.partial(store_search, include_archived=include_archived)
     per_member = limit * OVERFETCH
     records: list[dict[str, Any]] = []
     lists: list[RankedList] = []

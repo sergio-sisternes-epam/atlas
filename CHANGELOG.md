@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased - v0.15.0 draft (store contract 0.14.0)
+
+- Added the SGM(R) raw primitive: `*.raw.md` envelopes and `*.raw.blob` Git LFS
+  pointers, `.gitattributes` validation, admission receipts under
+  `.atlas/receipts/`, and `RAW-*` diagnostics in `atlas compile`
+  (`--verify-payloads`).
+- Added `atlas ingest`, which runs an external admission CLI fail-closed and
+  verifies receipt schema, bindings and optional SSH signatures.
+- Added `atlas evidence` (`show`, `selector`, `inspect`, `verify`).
+- Recall isolation: a compile-generated eligibility manifest keeps raw
+  artefacts and receipts out of every recall backend (fts5/bm25, tgrep, scan).
+- Added the JDex capability: `capabilities.jdex`, `JDEX-*` diagnostics, Wave 3
+  enforcement at 2027-06-01T00:00:00+02:00, and new-store B18 from 2027-02-12.
+- Added transactional `atlas mv` with `.atlas/redirects.yaml`.
+- Added `atlas jdex migrate|compliance|check|verify|archive`.
+- Store outputs are unchanged for stores that do not opt into
+  `capabilities.raw` or `capabilities.jdex`.
+
 ## 0.14.2 - 2026-12-14
 
 - Restored okf as a marketplace dependency (`okf@atlas`), matching 0.13.1.

@@ -1,0 +1,418 @@
+"""Managed-store fleet policy: binding, cache and the JDEX-* decision table.
+
+Contract 0.14.0 ``managed_store_policy`` and cli-contracts sections 0.5 and 1.4.
+A store is managed only when the authoritative policy says so; local store
+configuration can make a store stricter, never exempt it.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .capabilities import B18_NEW_STORE_EFFECTIVE_FROM, WAVE3_ENFORCEMENT_AT, effective, finding
+
+ENV_VAR = "ATLAS_FLEET_POLICY"
+BINDING_NAME = "fleet-policy.binding.json"
+CACHE_MAX_AGE_DAYS = 14
+REQUIRED_FIELDS = ("policy_version", "issued_at", "issuer", "namespaces", "enforcement", "new_store_rule", "stores")
+STORE_REQUIRED = (
+    "store_key",
+    "steward",
+    "management_classification",
+    "confidentiality_boundary",
+    "migration_wave",
+    "compliance_state",
+)
+CLASSIFICATIONS = ("managed", "unmanaged", "retired", "archived")
+COMPLIANCE_STATES = ("inventoried", "planned", "backed-up", "migrated", "validated", "steward-approved", "enforced")
+MIGRATION_RECEIPT_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}\.json$")
+
+
+class PolicyError(ValueError):
+    pass
+
+
+def parse_instant(value: str) -> dt.datetime:
+    text = value.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", text):
+        return dt.datetime.fromisoformat(text + "T00:00:00+00:00")
+    t = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        raise ValueError(f"timestamp {value!r} needs a UTC offset")
+    return t
+
+
+def parse_now(value: str | None) -> dt.datetime:
+    if value is None or not str(value).strip():
+        return dt.datetime.now(dt.timezone.utc)
+    try:
+        return parse_instant(str(value))
+    except ValueError as e:
+        raise PolicyError(f"bad --now value {value!r}: {e}") from e
+
+
+@dataclass
+class Binding:
+    kind: str  # flag | env | host
+    source: str
+    digest: str | None = None
+
+
+@dataclass
+class PolicyState:
+    binding: Binding | None
+    policy: dict[str, Any] | None = None
+    digest: str | None = None
+    source: str | None = None  # live | cache
+    unknown_reason: str | None = None
+    entry: dict[str, Any] | None = None
+    complete_namespace: bool = False
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def classification(self) -> str | None:
+        return str(self.entry.get("management_classification")) if self.entry else None
+
+    def block(self) -> dict[str, Any] | None:
+        if self.binding is None and self.policy is None and not self.complete_namespace:
+            return None
+        enforcement = (self.policy or {}).get("enforcement") or {}
+        return {
+            "binding": self.binding.kind if self.binding else None,
+            "source": self.source,
+            "digest": self.digest,
+            "classification": self.classification if self.entry else ("unknown" if self.unknown_reason else None),
+            "compliance_state": (self.entry or {}).get("compliance_state"),
+            "enforcement_at": enforcement.get("enforcement_at") or WAVE3_ENFORCEMENT_AT,
+            "enforcement_status": enforcement.get("status"),
+            "unknown_reason": self.unknown_reason,
+        }
+
+
+def resolve_binding(flag: str | None) -> Binding | None:
+    if flag:
+        return Binding("flag", flag)
+    env = os.environ.get(ENV_VAR, "").strip()
+    if env:
+        return Binding("env", env)
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    host = Path(xdg) / "atlas" / BINDING_NAME
+    if host.is_file():
+        try:
+            data = json.loads(host.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return Binding("host", str(host), digest="unreadable-binding")
+        if isinstance(data, dict) and isinstance(data.get("source"), str):
+            return Binding("host", data["source"], data.get("digest"))
+        return Binding("host", str(host), digest="unreadable-binding")
+    return None
+
+
+def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, Any]]:
+    if source.startswith("atlas://"):
+        from .identity import IdentityError, parse_pointer
+        from .meshfile import MeshFileError, find_project_root, load as load_mesh
+
+        try:
+            ptr = parse_pointer(source)
+            proj = find_project_root(project or Path.cwd())
+            mesh = load_mesh(proj)
+        except (IdentityError, MeshFileError, OSError) as e:
+            raise PolicyError(f"cannot resolve {source}: {e}") from e
+        target = None
+        for row in (mesh or {}).get("stores") or []:
+            if isinstance(row, dict) and row.get("id") == ptr.atlas_id and row.get("path"):
+                target = Path(proj) / str(row["path"]) / ptr.in_store
+        if target is None:
+            raise PolicyError(f"{source}: store {ptr.atlas_id} is not mounted")
+        path = target
+    else:
+        path = Path(source).expanduser()
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise PolicyError(f"policy source unreadable: {e}") from e
+    try:
+        if path.suffix in (".yaml", ".yml"):
+            doc = yaml.safe_load(data.decode("utf-8"))
+        else:
+            doc = json.loads(data.decode("utf-8"))
+    except (yaml.YAMLError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise PolicyError(f"policy source unparseable: {e}") from e
+    if not isinstance(doc, dict):
+        raise PolicyError("policy document must be an object")
+    return data, _normalise(doc)
+
+
+def _normalise(doc: dict[str, Any]) -> dict[str, Any]:
+    out = json.loads(json.dumps(doc, default=str))
+    return out
+
+
+def validate_document(doc: dict[str, Any], require_header: bool = True) -> str | None:
+    fields = REQUIRED_FIELDS if require_header else ("namespaces", "enforcement", "new_store_rule", "stores")
+    missing = [k for k in fields if k not in doc]
+    if missing:
+        return f"policy document missing {', '.join(missing)}"
+    if not isinstance(doc.get("stores"), list):
+        return "policy stores must be a list"
+    for i, s in enumerate(doc["stores"]):
+        if not isinstance(s, dict):
+            return f"stores[{i}] must be an object"
+        miss = [k for k in STORE_REQUIRED if k not in s]
+        if miss:
+            return f"stores[{i}] missing {', '.join(miss)}"
+        if s.get("management_classification") not in CLASSIFICATIONS:
+            return f"stores[{i}] management_classification is invalid"
+    enforcement = doc.get("enforcement")
+    if not isinstance(enforcement, dict) or "enforcement_at" not in enforcement:
+        return "policy enforcement.enforcement_at is required"
+    try:
+        parse_instant(str(enforcement["enforcement_at"]))
+    except ValueError:
+        return "policy enforcement.enforcement_at is not RFC 3339"
+    return None
+
+
+def _cache_path(project: Path, issuer: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", issuer or "unknown")
+    return project / ".atlas" / "policy" / safe / "fleet-policy.json"
+
+
+def _exclude_cache(project: Path) -> None:
+    """Keep the last-known-good cache out of commits (local ``info/exclude`` only)."""
+    from . import gitcmd
+
+    if not gitcmd.is_repo(project):
+        return
+    try:
+        rel = gitcmd.out(project, "rev-parse", "--git-path", "info/exclude")
+        exclude = Path(rel) if Path(rel).is_absolute() else project / rel
+        text = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        if "/.atlas/policy/" not in text.splitlines():
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            exclude.write_text(text + ("" if not text or text.endswith("\n") else "\n") + "/.atlas/policy/\n", encoding="utf-8")
+    except (OSError, gitcmd.GitError):
+        pass
+
+
+def _write_cache(project: Path, doc: dict[str, Any], digest: str, now: dt.datetime) -> None:
+    path = _cache_path(project, str(doc.get("issuer") or "unknown"))
+    _exclude_cache(project)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"cached_at": now.astimezone(dt.timezone.utc).isoformat(), "digest": digest, "policy": doc}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _read_caches(project: Path) -> list[dict[str, Any]]:
+    base = project / ".atlas" / "policy"
+    out = []
+    if not base.is_dir():
+        return out
+    for p in sorted(base.glob("*/fleet-policy.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("policy"), dict):
+            out.append(data)
+    return out
+
+
+def _namespace_complete(doc: dict[str, Any], store_key: str) -> bool:
+    for ns in doc.get("namespaces") or []:
+        if isinstance(ns, dict) and ns.get("complete") is True and store_key.startswith(str(ns.get("prefix") or "\0")):
+            return True
+    return False
+
+
+def _entry(doc: dict[str, Any], store_key: str) -> tuple[dict[str, Any] | None, str | None]:
+    rows = [s for s in doc.get("stores") or [] if isinstance(s, dict) and s.get("store_key") == store_key]
+    if not rows:
+        return None, None
+    classes = {r.get("management_classification") for r in rows}
+    if len(classes) > 1:
+        return None, "contradictory entries for this store"
+    return rows[0], None
+
+
+def load_state(
+    store_key: str,
+    flag: str | None,
+    project: Path,
+    now: dt.datetime,
+    *,
+    require_header: bool = True,
+) -> PolicyState:
+    binding = resolve_binding(flag)
+    state = PolicyState(binding)
+    if binding is None:
+        # Product default unless a cached policy declares a complete namespace for this id.
+        for cache in _read_caches(project):
+            if _namespace_complete(cache["policy"], store_key):
+                state.complete_namespace = True
+                state.unknown_reason = "no policy binding, but the atlas_id lies under a complete namespace"
+                return state
+        return state
+    doc: dict[str, Any] | None = None
+    if binding.digest == "unreadable-binding":
+        state.unknown_reason = "host policy binding file is unreadable"
+    else:
+        try:
+            data, doc = _load_document(binding.source, project)
+            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+            problem = validate_document(doc, require_header)
+            if problem:
+                raise PolicyError(problem)
+            if binding.digest and binding.digest != digest:
+                raise PolicyError("policy digest does not match the binding")
+            state.policy, state.digest, state.source = doc, digest, "live"
+            _write_cache(project, doc, digest, now)
+        except PolicyError as e:
+            state.notes.append(str(e))
+            doc = None
+            for cache in _read_caches(project):
+                try:
+                    cached_at = parse_instant(str(cache.get("cached_at")))
+                except ValueError:
+                    continue
+                if (now - cached_at).total_seconds() <= CACHE_MAX_AGE_DAYS * 86400:
+                    if binding.digest and cache.get("digest") != binding.digest:
+                        continue
+                    doc = cache["policy"]
+                    state.policy, state.digest, state.source = doc, cache.get("digest"), "cache"
+                    break
+            if doc is None:
+                state.unknown_reason = f"policy unavailable ({e}) and no last-known-good cache within {CACHE_MAX_AGE_DAYS} days"
+                return state
+    if state.policy is None:
+        return state
+    entry, contradiction = _entry(state.policy, store_key)
+    state.complete_namespace = _namespace_complete(state.policy, store_key)
+    if contradiction:
+        state.unknown_reason = contradiction
+        return state
+    if entry is None:
+        if state.complete_namespace:
+            state.unknown_reason = "store is missing from a complete namespace"
+        return state
+    state.entry = entry
+    return state
+
+
+def migration_evidence(root: Path, schema: dict[str, Any] | None, state: PolicyState | None) -> list[str]:
+    """Reasons the store counts as previously migrated (rolled-back migrations excluded)."""
+    from .redirects import load as load_redirects
+
+    reasons: list[str] = []
+    if state is not None and state.entry:
+        cs = state.entry.get("compliance_state")
+        if cs in COMPLIANCE_STATES and COMPLIANCE_STATES.index(cs) >= COMPLIANCE_STATES.index("migrated"):
+            reasons.append(f"policy compliance_state {cs}")
+    caps_block = (schema or {}).get("capabilities")
+    jdex_block = caps_block.get("jdex") if isinstance(caps_block, dict) else None
+    if isinstance(jdex_block, dict) and jdex_block.get("migrated_at"):
+        reasons.append("capabilities.jdex.migrated_at")
+    mig = Path(root) / ".atlas" / "jdex-migration"
+    rolled_back: set[str] = set()
+    if mig.is_dir():
+        for p in mig.glob("*.rollback.json"):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and data.get("rollback_of") and data.get("published_rollback", True):
+                rolled_back.add(str(data["rollback_of"]))
+        for p in sorted(mig.iterdir()):
+            if MIGRATION_RECEIPT_RE.match(p.name) and p.name[:-5] not in rolled_back:
+                reasons.append(f"migration receipt {p.name}")
+    red, _err = load_redirects(root)
+    if red is not None:
+        for e in red.entries:
+            if isinstance(e, dict) and e.get("reason") == "jdex-migration" and not e.get("restored_at") and str(e.get("migration_id")) not in rolled_back:
+                reasons.append("redirects with reason jdex-migration")
+                break
+    return reasons
+
+
+def is_new_store(entry: dict[str, Any] | None, policy: dict[str, Any] | None) -> bool:
+    if not entry:
+        return False
+    provisioned = entry.get("provisioned_at") or entry.get("provisioned_on")
+    if not provisioned:
+        return False
+    rule = (policy or {}).get("new_store_rule") or {}
+    effective_from = str(rule.get("effective_from") or B18_NEW_STORE_EFFECTIVE_FROM)
+    try:
+        return str(provisioned)[:10] >= effective_from[:10]
+    except TypeError:
+        return False
+
+
+def enforcement_instant(policy: dict[str, Any] | None) -> dt.datetime:
+    enforcement = (policy or {}).get("enforcement") or {}
+    return parse_instant(str(enforcement.get("enforcement_at") or WAVE3_ENFORCEMENT_AT))
+
+
+def decide(
+    root: Path,
+    schema: dict[str, Any] | None,
+    state: PolicyState,
+    now: dt.datetime,
+    *,
+    store_key: str | None,
+    fleet_compliance: bool = False,
+) -> dict[str, Any] | None:
+    """At most one JDEX-* policy finding, evaluated REGRESSION -> REQUIRED -> POLICY-UNKNOWN -> PENDING."""
+    path = "CONTRACT.json"
+    jdex_on = effective(schema)["jdex"]["enabled"]
+    if state.binding is None and not state.complete_namespace:
+        return None
+    unknown = state.unknown_reason is not None and state.entry is None
+    evidence = [] if jdex_on else migration_evidence(root, schema, state)
+    if jdex_on and not unknown:
+        return None
+    if evidence and (unknown or state.classification == "managed"):
+        return finding("JDEX-REGRESSION", "critical", path, f"JDex disabled despite migration evidence ({'; '.join(evidence)})", store_key)
+    if unknown:
+        if fleet_compliance:
+            return finding("JDEX-POLICY-UNKNOWN", "critical", path, f"managed status cannot be established: {state.unknown_reason}", store_key)
+        return finding(
+            "JDEX-POLICY-UNKNOWN", "warning", path, f"managed status cannot be established: {state.unknown_reason}", store_key, blocking=False
+        )
+    if state.classification != "managed":
+        return None
+    enforcement_at = enforcement_instant(state.policy)
+    if now >= enforcement_at:
+        return finding("JDEX-REQUIRED", "critical", path, f"managed store lacks JDex after enforcement ({enforcement_at.isoformat()})", store_key)
+    if is_new_store(state.entry, state.policy):
+        rule = (state.policy or {}).get("new_store_rule") or {}
+        return finding(
+            "JDEX-REQUIRED",
+            "critical",
+            path,
+            f"managed store provisioned on or after {rule.get('effective_from') or B18_NEW_STORE_EFFECTIVE_FROM} requires JDex immediately (B18)",
+            store_key,
+        )
+    return finding(
+        "JDEX-MIGRATION-PENDING",
+        "warning",
+        path,
+        f"managed store has not migrated to JDex; enforcement at {enforcement_at.isoformat()}",
+        store_key,
+        blocking=False,
+    )

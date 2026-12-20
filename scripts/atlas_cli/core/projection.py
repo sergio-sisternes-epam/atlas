@@ -100,7 +100,8 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         for name in filenames:
-            if not name.endswith(".md"):
+            # Raw envelopes (*.raw.md) are evidence, never recall content.
+            if not name.endswith(".md") or name.endswith(".raw.md"):
                 continue
             path = here / name
             if mesh and is_symlink_entry(path):
