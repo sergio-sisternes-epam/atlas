@@ -30,7 +30,7 @@ import yaml
 
 from ..core import gitcmd, raw, receipts
 from ..core.capabilities import effective
-from ..core.paths import store_root
+from ..core.paths import has_symlink_component, join_under, store_root
 from ..core.schema import load_schema
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
@@ -104,30 +104,41 @@ def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
     if not text.startswith("---\n"):
         raise IngestError(2, "frontmatter", f"{page.name} has no frontmatter")
     end = text.find("\n---", 3)
+    if end < 0:
+        raise IngestError(2, "frontmatter", f"{page.name} has no closing frontmatter delimiter")
     fm, rest = text[4 : end + 1], text[end + 1 :]
-    if target_rel in fm and target_hash in fm:
+    try:
+        meta = yaml.safe_load(fm)
+    except yaml.YAMLError as e:
+        raise IngestError(2, "frontmatter", f"{page.name} has invalid frontmatter: {e}") from e
+    if not isinstance(meta, dict):
+        raise IngestError(2, "frontmatter", f"{page.name} frontmatter must be a mapping")
+    edges = meta.setdefault("relates_to", [])
+    if not isinstance(edges, list):
+        raise IngestError(2, "frontmatter", f"{page.name} relates_to must be a list")
+    if any(isinstance(edge, dict) and edge.get("path") == target_rel and edge.get("target_hash") == target_hash and edge.get("kind") == "derived_from" for edge in edges):
         return False
-    item = f"  - path: {target_rel}\n    kind: derived_from\n    target_hash: {target_hash}\n"
-    lines = fm.splitlines(keepends=True)
-    out: list[str] = []
-    inserted = False
-    i = 0
-    while i < len(lines):
-        out.append(lines[i])
-        if re.match(r"^relates_to:\s*$", lines[i]):
-            j = i + 1
-            while j < len(lines) and (lines[j].startswith(" ") or lines[j].startswith("-")):
-                out.append(lines[j])
-                j += 1
-            out.append(item)
-            inserted = True
-            i = j
-            continue
-        i += 1
-    if not inserted:
-        out.append("relates_to:\n" + item)
-    page.write_text("---\n" + "".join(out) + rest, encoding="utf-8")
+    edges.append({"path": target_rel, "kind": "derived_from", "target_hash": target_hash})
+    page.write_text("---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + rest, encoding="utf-8")
     return True
+
+
+def _snapshot_link(root: Path, link: str) -> tuple[bytes, str]:
+    content = (root / link).read_bytes()
+    index = gitcmd.out(root, "ls-files", "--format=%(objectmode) %(objectname) %(stage)", "--", link)
+    if index and (len(index.splitlines()) != 1 or index.split()[2] != "0"):
+        raise IngestError(3, "dirty", "--link has unresolved index conflicts")
+    return content, index
+
+
+def _restore_link(root: Path, link: str, snapshot: tuple[bytes, str]) -> None:
+    content, index = snapshot
+    (root / link).write_bytes(content)
+    if index:
+        mode, oid, _ = index.split()
+        gitcmd.git(root, "update-index", "--add", "--cacheinfo", mode, oid, link)
+    else:
+        gitcmd.git(root, "update-index", "--force-remove", "--", link)
 
 
 def _rewrite_frontmatter(envelope: bytes, overrides: dict[str, Any]) -> bytes:
@@ -333,7 +344,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             source_hash = raw.sha256_tag(data)
             dup = _find_duplicate(r, source_hash, domain)
             if dup:
-                return _dedup(r, dup, source_hash, o, as_json)
+                return _dedup(r, schema, dup, source_hash, o, as_json)
             day = o["date"] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
                 raise IngestError(2, "usage", "--date must be YYYY-MM-DD")
@@ -371,7 +382,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             raise IngestError(4, "frontmatter", f"admitted envelope invalid: {env.error}")
         dup = _find_duplicate(r, env.content_hash, domain)
         if dup:
-            return _dedup(r, dup, env.content_hash, o, as_json)
+            return _dedup(r, schema, dup, env.content_hash, o, as_json)
         overrides = {"title": o["title"], "origin": o["origin"], "description": o["description"]}
         rewritten = (src_root / env_rel).read_bytes()
         if any(v is not None for v in overrides.values()):
@@ -384,8 +395,12 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         for code, sev, msg in raw.check_envelope_fields(env, caps):
             if sev == "critical":
                 problems.append(f"{code}: {msg}")
-        if (r / env_rel).exists():
-            problems.append(f"{env_rel} already exists in the store")
+        for dest_rel in [env_rel, rec_rel, *ptr_rels]:
+            dest = join_under(r, dest_rel)
+            if dest is None or has_symlink_component(r, dest_rel):
+                problems.append(f"unsafe destination {dest_rel}")
+            elif dest.exists() or gitcmd.git(r, "ls-files", "--error-unmatch", "--", dest_rel, check=False).returncode == 0:
+                problems.append(f"{dest_rel} already exists in the store or index")
         schema_errs = receipts.schema_errors(receipt_data)
         if schema_errs:
             problems.append("ADM-RECEIPT-INVALID: " + "; ".join(schema_errs[:3]))
@@ -431,6 +446,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
 
         # Publish into the store (envelope, pointers, receipt, local LFS objects).
         written: list[Path] = []
+        link_snapshot = _snapshot_link(r, o["link"]) if o["link"] else None
         try:
             for prel, obj, oid, _size in objects:
                 dest = gitcmd.lfs_object_path(r, oid)
@@ -440,16 +456,21 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                     shutil.copyfile(obj, dest)
                 p = r / prel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src_root / prel, p)
-                written.append(p)
+                with p.open("xb") as target:
+                    written.append(p)
+                    with (src_root / prel).open("rb") as source_file:
+                        shutil.copyfileobj(source_file, target)
             p = r / env_rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(rewritten)
-            written.append(p)
+            with p.open("xb") as target:
+                written.append(p)
+                target.write(rewritten)
             p = r / rec_rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src_root / rec_rel, p)
-            written.append(p)
+            with p.open("xb") as target:
+                written.append(p)
+                with (src_root / rec_rel).open("rb") as source_file:
+                    shutil.copyfileobj(source_file, target)
             linked = False
             if o["link"]:
                 linked = append_derived_from(r / o["link"], env_rel, env.content_hash)
@@ -467,9 +488,9 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         except BaseException:
             for p in written:
                 p.unlink(missing_ok=True)
-            if o["link"] and gitcmd.is_repo(r):
-                gitcmd.git(r, "checkout", "--", o["link"], check=False)
-            if gitcmd.is_repo(r):
+            if o["link"] and link_snapshot is not None:
+                _restore_link(r, o["link"], link_snapshot)
+            if written and gitcmd.is_repo(r):
                 gitcmd.git(r, "reset", "-q", "--", *[str(x.relative_to(r)) for x in written], check=False)
             raise
         payload = {
@@ -493,16 +514,35 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         shutil.rmtree(workspace, ignore_errors=True)
 
 
-def _dedup(r: Path, existing: str, content_hash: str, o: dict[str, Any], as_json: bool) -> int:
+def _dedup(r: Path, schema: dict[str, Any], existing: str, content_hash: str, o: dict[str, Any], as_json: bool) -> int:
     """Repeat acquisition: append provenance to the canonical capture; never mutate it."""
+    env = raw.read_envelope(r, existing)
+    recs, _ = raw.load_receipts(r)
+    adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
+    rec = recs.get(str(adm.get("receipt_id") or ""))
+    problems = raw.check_envelope_fields(env, effective(schema)["raw"])
+    problems += raw.check_receipt(env, recs, schema)
+    problems += raw.check_payloads(r, env, True, raw.RawReport(), rec, effective(schema)["raw"])
+    if env.error or rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or any(sev == "critical" for _, sev, _ in problems):
+        raise IngestError(4, "ADM-RECEIPT-INVALID", "existing duplicate failed integrity or receipt validation")
+    signers = o["allowed_signers"] or os.environ.get(SIGNERS_ENV)
+    if signers:
+        ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
+        if not ok:
+            raise IngestError(4, code, msg)
     linked = False
     commit = None
     if o["link"]:
-        linked = append_derived_from(r / o["link"], existing, content_hash)
-        if linked:
-            gitcmd.git(r, "add", "--", o["link"])
-            if not o["no_commit"]:
-                gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: link {Path(existing).name}", "--", o["link"])
-                commit = gitcmd.head_commit(r)
+        snapshot = _snapshot_link(r, o["link"])
+        try:
+            linked = append_derived_from(r / o["link"], existing, content_hash)
+            if linked:
+                gitcmd.git(r, "add", "--", o["link"])
+                if not o["no_commit"]:
+                    gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: link {Path(existing).name}", "--", o["link"])
+                    commit = gitcmd.head_commit(r)
+        except BaseException:
+            _restore_link(r, o["link"], snapshot)
+            raise
     _emit(as_json, {"ok": True, "root": str(r), "deduplicated": True, "envelope": existing, "content_hash": content_hash, "linked": o["link"] if linked else None, "commit": commit})
     return 0

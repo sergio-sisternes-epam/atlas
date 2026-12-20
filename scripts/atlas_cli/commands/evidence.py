@@ -148,6 +148,11 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
     env = raw.read_envelope(r, e.resolved)
     if env.error:
         raise EvidenceError(4, f"target envelope invalid: {env.error}")
+    recs, _ = raw.load_receipts(r)
+    adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
+    rec = recs.get(str(adm.get("receipt_id") or ""))
+    if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
+        raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
     if env.meta.get("sensitivity") == "restricted" and os.environ.get(RESTRICTED_ENV) != "1":
         raise EvidenceError(3, f"restricted evidence requires store evidence authorisation ({RESTRICTED_ENV}=1)")
     if not e.target_hash or e.target_hash != env.content_hash:
@@ -267,12 +272,13 @@ def backlinks(r: Path, target: str) -> list[dict[str, Any]]:
     from ..core.paths import iter_concept_md, rel as relpath
 
     out: list[dict[str, Any]] = []
+    target_hash = raw.read_envelope(r, target).content_hash
     for page in iter_concept_md(r):
         prel = relpath(r, page)
         meta = provenance.page_meta(page)
         for e in provenance.raw_edges(r, prel, meta):
             if e.resolved == target:
-                out.append({"page": prel, "edge": e.ordinal, "target_hash_ok": e.target_hash is not None})
+                out.append({"page": prel, "edge": e.ordinal, "target_hash_ok": bool(e.target_hash and e.target_hash == target_hash)})
     return out
 
 
@@ -293,11 +299,11 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
     caps = effective(schema)["raw"]
     findings = [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_envelope_fields(env, caps)]
     report = raw.RawReport()
-    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_payloads(r, env, True, report)]
     recs, _ = raw.load_receipts(r)
-    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_receipt(env, recs, schema)]
     adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
     rec = recs.get(str(adm.get("receipt_id") or ""))
+    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_payloads(r, env, True, report, rec, caps)]
+    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_receipt(env, recs, schema)]
     receipt_info: dict[str, Any] | None = None
     if rec is not None:
         receipt_info = {

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from .identity import IdentityError, parse_pointer
-from .meshfile import MeshFileError
-from .meshfile import load as load_mesh
 
 URI_RE = re.compile(r"atlas://[^\s)\]\"'<>`]+")
 
@@ -24,33 +23,24 @@ class Ref:
 def members(root: Path) -> list[tuple[str, Path]]:
     """(atlas_id, root) of mounted mesh members other than ``root``."""
     root_r = Path(root).resolve()
-    project = None
-    doc: dict = {}
-    for d in [root_r, *root_r.parents]:
-        if (d / "atlas-mesh.json").is_file():
-            try:
-                doc = load_mesh(d)
-            except (MeshFileError, OSError):
-                return []
-            project = d
-            break
-    if project is None:
+    from .mesh_scope import MeshScopeError, STATUS_OK, discover, members as mesh_members
+
+    try:
+        mesh = discover(root_r)
+    except (MeshScopeError, OSError):
         return []
-    out: list[tuple[str, Path]] = []
-    for row in doc.get("stores") or []:
-        if not isinstance(row, dict) or not row.get("id") or not row.get("path"):
-            continue
-        p = (project / str(row["path"])).resolve()
-        if p == root_r or not p.is_dir():
-            continue
-        out.append((str(row["id"]), p))
-    return out
+    return [(m.atlas_id, m.root) for m in mesh_members(mesh) if m.status == STATUS_OK and m.root.resolve() != root_r]
 
 
 def refs_in(store_root: Path, store_id: str) -> list[Ref]:
     out: list[Ref] = []
     base = Path(store_root)
-    for path in sorted(base.rglob("*.md")):
+    paths = []
+    for folder, dirs, files in os.walk(base, followlinks=False):
+        directory = Path(folder)
+        dirs[:] = sorted(d for d in dirs if d not in (".git", ".atlas") and not (directory / d).is_symlink())
+        paths.extend(directory / f for f in files if f.endswith(".md") and not (directory / f).is_symlink())
+    for path in sorted(paths):
         parts = path.relative_to(base).parts
         if parts and parts[0] in (".git", ".atlas") or path.name.endswith(".raw.md"):
             continue

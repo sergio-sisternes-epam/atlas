@@ -87,6 +87,9 @@ def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None
             meta, _ = read_page(path, version)
         except (FrontmatterError, OSError):
             meta = {}
+        if isinstance(meta, dict) and str(meta.get("type") or "").strip().lower() == "raw":
+            counts["raw"] += 1
+            continue
         if isinstance(meta, dict) and _is_exit(meta):
             counts["exits"] += 1
             exits.append({"path": r, "historical": is_hist})
@@ -171,8 +174,11 @@ def for_recall(root: Path, schema: dict[str, Any] | None) -> tuple[dict[str, Any
         stored is not None
         and stored.get("store_revision") == fresh["store_revision"]
         and stored.get("contract_digest") == fresh["contract_digest"]
+        and stored.get("registry_digest") == fresh["registry_digest"]
+        and stored.get("rules_version") == fresh["rules_version"]
         and stored.get("default") == fresh["default"]
         and stored.get("historical_extra") == fresh["historical_extra"]
+        and stored.get("exits_extra") == fresh["exits_extra"]
     ):
         return stored, "manifest"
     return fresh, "computed"

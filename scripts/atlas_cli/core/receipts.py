@@ -88,7 +88,10 @@ def verify_signature(receipt: dict[str, Any], allowed_signers: Path) -> tuple[bo
         return False, "ADM-INTERNAL", "allowed-signers file unavailable"
     with tempfile.TemporaryDirectory(prefix="atlas-receipt-verify-") as tmp:
         sig_path = Path(tmp) / "receipt.sig"
-        sig_path.write_text(str(sig["value"]), encoding="ascii", errors="strict")
+        try:
+            sig_path.write_text(str(sig["value"]), encoding="ascii", errors="strict")
+        except UnicodeEncodeError:
+            return False, "ADM-RECEIPT-INVALID", "signature armor must be ASCII"
         try:
             proc = subprocess.run(
                 ["ssh-keygen", "-Y", "verify", "-f", str(allowed_signers), "-I", PRINCIPAL, "-n", NAMESPACE, "-s", str(sig_path)],

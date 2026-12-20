@@ -109,12 +109,20 @@ def _step(mapping: dict[str, str], path: str) -> str | None:
     return mapping[best] + path[len(best) :]
 
 
+def _safe_path(root: Path, path: str) -> bool:
+    from .paths import has_symlink_component
+
+    return not path_problem(path) and not has_symlink_component(Path(root), path)
+
+
 def resolve(red: Redirects, root: Path, path: str, max_hops: int = MAX_HOPS, live_first: bool = True) -> tuple[str | None, int]:
     """Resolve a historical address: live path wins, else follow active entries.
 
     Returns (path or None, hops). Raises RedirectError on a cycle or a chain
     longer than ``max_hops``.
     """
+    if not _safe_path(root, path):
+        return None, 0
     if live_first and (Path(root) / path).exists():
         return path, 0
     mapping = _map(red.active())
@@ -124,6 +132,8 @@ def resolve(red: Redirects, root: Path, path: str, max_hops: int = MAX_HOPS, liv
         nxt = _step(mapping, cur)
         if nxt is None:
             return None, hop - 1
+        if not _safe_path(root, nxt):
+            return None, hop
         if nxt in seen:
             raise RedirectError(f"redirect cycle at {nxt}")
         seen.add(nxt)
@@ -136,7 +146,7 @@ def resolve(red: Redirects, root: Path, path: str, max_hops: int = MAX_HOPS, liv
 def resolve_path(root: Path, path: str) -> str | None:
     red, err = load(root)
     if red is None or err:
-        return path if (Path(root) / path).exists() else None
+        return path if _safe_path(root, path) and (Path(root) / path).exists() else None
     try:
         return resolve(red, root, path)[0]
     except RedirectError:

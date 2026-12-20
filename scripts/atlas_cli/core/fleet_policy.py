@@ -120,18 +120,21 @@ def resolve_binding(flag: str | None) -> Binding | None:
 def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, Any]]:
     if source.startswith("atlas://"):
         from .identity import IdentityError, parse_pointer
-        from .meshfile import MeshFileError, find_project_root, load as load_mesh
+        from .mesh_scope import MeshScopeError, STATUS_OK, discover, members
+        from .paths import has_symlink_component, join_under
 
         try:
             ptr = parse_pointer(source)
-            proj = find_project_root(project or Path.cwd())
-            mesh = load_mesh(proj)
-        except (IdentityError, MeshFileError, OSError) as e:
+            mesh = discover(project or Path.cwd())
+        except (IdentityError, MeshScopeError, OSError) as e:
             raise PolicyError(f"cannot resolve {source}: {e}") from e
         target = None
-        for row in (mesh or {}).get("stores") or []:
-            if isinstance(row, dict) and row.get("id") == ptr.atlas_id and row.get("path"):
-                target = Path(proj) / str(row["path"]) / ptr.in_store
+        for member in members(mesh):
+            if member.atlas_id == ptr.atlas_id and member.status == STATUS_OK:
+                target = join_under(member.root, ptr.in_store)
+                if not ptr.in_store or has_symlink_component(member.root, ptr.in_store):
+                    target = None
+                break
         if target is None:
             raise PolicyError(f"{source}: store {ptr.atlas_id} is not mounted")
         path = target
@@ -188,6 +191,10 @@ def _cache_path(project: Path, issuer: str) -> Path:
     return project / ".atlas" / "policy" / safe / "fleet-policy.json"
 
 
+def _cache_source(source: str) -> str:
+    return source if source.startswith("atlas://") else str(Path(source).expanduser().resolve())
+
+
 def _exclude_cache(project: Path) -> None:
     """Keep the last-known-good cache out of commits (local ``info/exclude`` only)."""
     from . import gitcmd
@@ -205,13 +212,13 @@ def _exclude_cache(project: Path) -> None:
         pass
 
 
-def _write_cache(project: Path, doc: dict[str, Any], digest: str, now: dt.datetime) -> None:
+def _write_cache(project: Path, doc: dict[str, Any], digest: str, now: dt.datetime, source: str) -> None:
     path = _cache_path(project, str(doc.get("issuer") or "unknown"))
     _exclude_cache(project)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"cached_at": now.astimezone(dt.timezone.utc).isoformat(), "digest": digest, "policy": doc}, indent=2) + "\n",
+            json.dumps({"cached_at": now.astimezone(dt.timezone.utc).isoformat(), "digest": digest, "source": source, "policy": doc}, indent=2) + "\n",
             encoding="utf-8",
         )
     except OSError:
@@ -281,11 +288,13 @@ def load_state(
             if binding.digest and binding.digest != digest:
                 raise PolicyError("policy digest does not match the binding")
             state.policy, state.digest, state.source = doc, digest, "live"
-            _write_cache(project, doc, digest, now)
+            _write_cache(project, doc, digest, now, _cache_source(binding.source))
         except PolicyError as e:
             state.notes.append(str(e))
             doc = None
             for cache in _read_caches(project):
+                if cache.get("source") != _cache_source(binding.source):
+                    continue
                 try:
                     cached_at = parse_instant(str(cache.get("cached_at")))
                 except ValueError:
@@ -380,14 +389,14 @@ def decide(
     """At most one JDEX-* policy finding, evaluated REGRESSION -> REQUIRED -> POLICY-UNKNOWN -> PENDING."""
     path = "CONTRACT.json"
     jdex_on = effective(schema)["jdex"]["enabled"]
-    if state.binding is None and not state.complete_namespace:
-        return None
     unknown = state.unknown_reason is not None and state.entry is None
     evidence = [] if jdex_on else migration_evidence(root, schema, state)
+    if evidence:
+        return finding("JDEX-REGRESSION", "critical", path, f"JDex disabled despite migration evidence ({'; '.join(evidence)})", store_key)
+    if state.binding is None and not state.complete_namespace:
+        return None
     if jdex_on and not unknown:
         return None
-    if evidence and (unknown or state.classification == "managed"):
-        return finding("JDEX-REGRESSION", "critical", path, f"JDex disabled despite migration evidence ({'; '.join(evidence)})", store_key)
     if unknown:
         if fleet_compliance:
             return finding("JDEX-POLICY-UNKNOWN", "critical", path, f"managed status cannot be established: {state.unknown_reason}", store_key)

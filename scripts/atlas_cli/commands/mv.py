@@ -317,12 +317,12 @@ def plan_move(
     return plan, red
 
 
-def _compile_exit(root: Path) -> tuple[int, list[dict[str, Any]]]:
+def _compile_exit(root: Path, fleet_policy: str | None = None, now: str | None = None) -> tuple[int, list[dict[str, Any]]]:
     from . import validate as cmd_validate
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        code = cmd_validate.run(str(root), True, None, None, True, migration_check=True)
+        code = cmd_validate.run(str(root), True, None, None, True, migration_check=True, fleet_policy=fleet_policy, now=now)
     try:
         data = json.loads(buf.getvalue())
     except json.JSONDecodeError:
@@ -345,11 +345,11 @@ def _restore_base(root: Path, base: str | None, created: list[str]) -> None:
             d = root / rel
 
 
-def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redirects, *, no_commit: bool, message: str, validate: bool = True) -> str | None:
+def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redirects, *, no_commit: bool, message: str, validate: bool = True, fleet_policy: str | None = None, now: str | None = None) -> str | None:
     """Apply a plan in the working tree; returns the commit or None (staged). Raises MvError(4)."""
     base = plan.base_revision
     created: list[str] = [m["to"] for m in plan.moves] + [redirects.REDIRECTS_FILE]
-    pre_code, _ = _compile_exit(root) if validate else (0, [])
+    pre_code, _ = _compile_exit(root, fleet_policy, now) if validate else (0, [])
     try:
         for m in plan.moves:
             dest = root / m["to"]
@@ -377,7 +377,7 @@ def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redir
                 if got != m["blob_oid"]:
                     raise MvError(4, f"raw file {m['from']} changed bytes during the move")
         if validate:
-            code, critical = _compile_exit(root)
+            code, critical = _compile_exit(root, fleet_policy, now)
             if code == 2 or code > max(pre_code, 0):
                 detail = "; ".join(f"{c.get('id')} {c.get('path')}: {c.get('msg')}" for c in critical[:3]) or f"compile exit {code}"
                 raise MvError(4, f"compile --migration-check failed on the staged result: {detail}")
@@ -444,7 +444,7 @@ def run(
             assert gitcmd.head_tree(r) == tree_before
             payload["ok"] = True
         else:
-            payload["commit"] = execute(r, schema, plan, red, no_commit=no_commit, message=f"atlas mv: {src_n} -> {dst_n}")
+            payload["commit"] = execute(r, schema, plan, red, no_commit=no_commit, message=f"atlas mv: {src_n} -> {dst_n}", fleet_policy=fleet_policy, now=now)
             payload["ok"] = True
     except MvError as e:
         payload.update({"ok": False, "error": str(e), "code": e.finding, "exit": e.exit_code})
@@ -460,7 +460,6 @@ def run(
 
             release_store_lock(lock)
     _emit(payload, as_json)
-    _ = fleet_policy  # accepted for interface parity; policy is evaluated by the staged compile
     return 0
 
 

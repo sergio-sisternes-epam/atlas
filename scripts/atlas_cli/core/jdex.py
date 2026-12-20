@@ -165,6 +165,11 @@ def registry_rel(schema: dict[str, Any] | None) -> str:
 
 
 def load_registry(root: Path, schema: dict[str, Any] | None) -> tuple[Registry | None, str | None]:
+    from .paths import has_symlink_component, join_under
+
+    rel = registry_rel(schema)
+    if join_under(Path(root), rel) is None or has_symlink_component(Path(root), rel):
+        return None, f"JDex registry {rel} must be a non-symlink path inside the store"
     path = Path(root) / registry_rel(schema)
     if not path.is_file():
         return None, f"JDex registry {registry_rel(schema)} is missing"
@@ -399,15 +404,15 @@ def run_rules(
     reg_rel = str(caps["registry"])
     days = int(caps.get("inbox_stale_days") or 7)
     info: dict[str, Any] = {"enabled": True, "registry": reg_rel, "checker": None, "ids": 0, "closed_ids": 0, "inbox_stale": 0}
-    reg_path = root / reg_rel
-    if not reg_path.is_file():
+    reg, reg_err = load_registry(root, schema)
+    if reg is None:
         info["checker"] = "none"
-        return [finding("JDEX-RULE", "critical", reg_rel, "JD018: JDex registry is missing (R11 JDex first)", store_key, jd_code="JD018")], info
+        return [finding("JDEX-RULE", "critical", reg_rel, f"JD018: {reg_err}", store_key, jd_code="JD018")], info
+    reg_path = root / reg_rel
     rows = listing(root)
     now_s = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     checker = find_checker()
     findings: list[dict[str, Any]] = []
-    reg, reg_err = load_registry(root, schema)
     if reg is not None:
         info["ids"] = len(reg.ids())
         info["closed_ids"] = sum(1 for i in reg.ids() if i.status == "closed")

@@ -543,6 +543,7 @@ class Migration(PolicyCase):
         self.assertEqual(self.apply(plan["plan_path"])[0], 6)
         self.assertEqual(self.apply(plan["plan_path"], "--local-only")[0], 0)
         self.assertEqual(atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--local-only")[0], 6)
+        self.assertEqual(atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))[0], 6)
 
 
 class ComplianceAndArchive(PolicyCase):

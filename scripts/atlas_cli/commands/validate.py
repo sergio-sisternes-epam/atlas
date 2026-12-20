@@ -224,6 +224,8 @@ def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
         else:
             # strip optional title
             target = target.split()[0].strip("\"'")
+        if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
+            continue
         cand = (parent / target).resolve()
         if not cand.exists():
             # try as root-relative

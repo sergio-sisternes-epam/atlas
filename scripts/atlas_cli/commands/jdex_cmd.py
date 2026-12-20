@@ -430,7 +430,7 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
             gitcmd.git(r, "tag", "-d", tag, check=False)
             raise JdexCmdError(4, f"cannot create staging worktree: {e}") from e
         try:
-            commit = _stage_migration(worktree, plan, approved_by, when, raw_before, tag, branch)
+            commit = _stage_migration(worktree, plan, approved_by, when, raw_before, tag, branch, local_only)
         except BaseException:
             gitcmd.git(r, "worktree", "remove", "--force", str(worktree), check=False)
             gitcmd.git(r, "branch", "-D", branch, check=False)
@@ -469,7 +469,7 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
     return 0
 
 
-def _stage_migration(wt: Path, plan: dict[str, Any], approved_by: str, when: dt.datetime, raw_before: list[str], tag: str, branch: str) -> str:
+def _stage_migration(wt: Path, plan: dict[str, Any], approved_by: str, when: dt.datetime, raw_before: list[str], tag: str, branch: str, local_only: bool = False) -> str:
     mid = str(plan["migration_id"])
     day = _today(when)
     reg_rel = str(plan.get("registry_path") or "00 System/00.00 JDex/jdex.md")
@@ -534,6 +534,7 @@ def _stage_migration(wt: Path, plan: dict[str, Any], approved_by: str, when: dt.
         "tool_version": TOOL_VERSION,
         "baseline_tag": tag,
         "branch": branch,
+        "local_only": bool(local_only or plan.get("local_only") or plan.get("confidentiality_boundary") == "confidential_local_only"),
         "registry": reg_rel,
         "jdex_registry_digest": plan["jdex_registry_digest"],
         "moves": [{"from": m["from"], "to": m["to"], "kind": m.get("kind"), "raw": m.get("raw")} for m in plan.get("moves") or []],
@@ -758,7 +759,7 @@ def store_report(
 
 
 def _exit_for(codes: list[str]) -> int:
-    if any(c in ("JDEX-REQUIRED", "JDEX-REGRESSION", "JDEX-POLICY-UNKNOWN") for c in codes):
+    if any(c in ("JDEX-REQUIRED", "JDEX-REGRESSION", "JDEX-POLICY-UNKNOWN", "JDEX-RULE") for c in codes):
         return 2
     if "JDEX-MIGRATION-PENDING" in codes:
         return 1
@@ -1052,7 +1053,7 @@ def archive(target: str | None, root: str | None, close_id: str | None, year: st
         if not re.match(r"^[0-9]{4}$", yy):
             raise JdexCmdError(2, "--year must be YYYY")
         base = posixpath.basename(src)
-        prefixed = base if base.startswith(ident.id + " ") else f"{ident.id} {base}"
+        prefixed = base if base.endswith(".raw.md") or base.startswith(ident.id + " ") else f"{ident.id} {base}"
         dst = f"{cfolder}/{ident.ac}.09 Archive/{yy}/{prefixed}"
     except JdexCmdError as e:
         _emit({"ok": False, "error": str(e)}, as_json, "archive")

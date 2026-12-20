@@ -106,11 +106,16 @@ def run(
 ) -> V015Result:
     res = V015Result()
     now = now or dt.datetime.now(dt.timezone.utc)
+    invalid_capabilities = False
     if contract is not None:
-        for f in caps_core.validate(contract, contract_name, run_json_schema=not schema_v2_validated):
+        for f in caps_core.validate(contract, contract_name):
+            if f.get("id") == "schema_v2":
+                invalid_capabilities = True
+                if schema_v2_validated:
+                    continue
             f.setdefault("severity", "critical")
             res.critical.append(f)
-    if schema is None:
+    if schema is None or invalid_capabilities:
         return res
     store_key = str(schema.get("atlas_id") or "") or None
     eff = caps_core.effective(schema)
