@@ -380,8 +380,7 @@ def listing(root: Path) -> list[dict[str, str]]:
 def find_checker() -> Path | None:
     env = os.environ.get("ATLAS_JDEX_CHECKER", "").strip()
     if env:
-        p = Path(env).expanduser()
-        return p if p.is_file() else None
+        return Path(env).expanduser()
     base = skill_root()
     for cand in (
         base / "apm_modules" / "jdex" / "scripts" / "jdex.py",

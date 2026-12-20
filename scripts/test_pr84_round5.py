@@ -1,5 +1,6 @@
 """Focused regressions for the fifth PR 84 review pass."""
 
+import json
 import os
 import tempfile
 import time
@@ -7,12 +8,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from atlas_cli.core import eligibility
+from atlas_cli.commands import ingest, jdex_cmd
+from atlas_cli.core import eligibility, fleet_policy, jdex, raw
 from v015_testlib import (
+    JDEX_CAP,
     atlas_json,
     commit_all,
     contract,
     git,
+    jdex_tree,
     make_store,
     page,
     synthetic_capture,
@@ -173,6 +177,141 @@ def test_eligibility_cache_hit_cannot_admit_raw_or_staging_paths(tmp_path):
     allowed, _ = eligibility.allowed_paths(manifest, include_archived=True)
     assert not {"staging/secret.md", "notes/x.raw.md", "notes/typed.md"} & allowed
     assert "notes/alpha.md" in allowed
+
+
+def test_eligibility_skips_outside_store_markdown_symlink_before_classification(tmp_path):
+    root = make_store(tmp_path)
+    outside = tmp_path / "outside.md"
+    outside.write_text(page("External target"))
+    link = root / "notes/escape.md"
+    link.symlink_to(outside)
+    calls, counted = _counting_classify()
+    with patch.object(eligibility, "read_page", side_effect=counted):
+        manifest = eligibility.compute(root, contract(root))
+    allowed, _ = eligibility.allowed_paths(manifest, include_archived=True)
+    assert "notes/escape.md" not in allowed
+    assert "outside.md" not in calls
+
+
+def test_ingest_streams_source_and_lfs_object_hashes(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    source_bytes = b"streamed source\n"
+    source = tmp_path / "source.bin"
+    source.write_bytes(source_bytes)
+
+    def admit(_cmd, _source, _artifact, workspace, _opts):
+        synthetic_capture(workspace, "notes", "streamed", source_bytes)
+
+    source_opts = {
+        "folder": "notes", "slug": "streamed", "date": "2026-12-20",
+        "title": None, "origin": None, "description": None, "sensitivity": "internal",
+        "media_type": None, "source_uri": None, "bundle": None, "lfs_objects": None,
+        "admission_cmd": "unused", "policy": "policy", "signing_key": "signing",
+        "public_key": "public", "audit_log": "audit", "quota_approvals": None,
+        "policy_version": None, "approval_ref": None, "allowed_signers": None,
+        "link": None, "no_commit": True, "as_json": True,
+    }
+    with patch.object(ingest, "_run_admission", side_effect=admit), patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
+        assert ingest._run(root, str(source), **source_opts) == 0
+        assert source.resolve() in [Path(call.args[0]).resolve() for call in stream.call_args_list]
+
+    bundle = _bundle(tmp_path)
+    payload = b"large object " * 1024
+    synthetic_capture(bundle, "notes", "object", b"", representation="none", payload=payload)
+    object_path = next((bundle / ".git/lfs/objects").glob("*/*/*"))
+    bundle_opts = {
+        "bundle": str(bundle), "lfs_objects": None, "title": None, "origin": None,
+        "description": None, "allowed_signers": None, "link": None,
+        "no_commit": True, "as_json": True,
+    }
+    with patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
+        assert ingest._run(root, None, **bundle_opts) == 0
+        assert object_path.resolve() in [Path(call.args[0]).resolve() for call in stream.call_args_list]
+
+
+def test_migration_attestation_ignores_symlinked_receipts_and_directory(tmp_path):
+    root = make_store(tmp_path)
+    outside = tmp_path / "external"
+    outside.mkdir()
+    (outside / "01JFR2V3K0A1B2C3D4E5F6G7H8.json").write_text(json.dumps({"plan_digest": "external-value"}))
+    migration_dir = root / ".atlas/jdex-migration"
+    migration_dir.parent.mkdir(parents=True, exist_ok=True)
+    migration_dir.symlink_to(outside, target_is_directory=True)
+    report = {
+        "findings": [], "store_key": "store", "compliance_state": None,
+        "management_classification": "unmanaged", "revision": "revision",
+    }
+    now = fleet_policy.parse_now("2026-12-20T00:00:00Z")
+    assert jdex_cmd._attest(report, root, now)["plan_digest"] is None
+
+    migration_dir.unlink()
+    migration_dir.mkdir()
+    (migration_dir / "01JFR2V3K0A1B2C3D4E5F6G7H8.json").symlink_to(
+        outside / "01JFR2V3K0A1B2C3D4E5F6G7H8.json"
+    )
+    assert jdex_cmd._attest(report, root, now)["plan_digest"] is None
+
+
+def test_migration_evidence_does_not_follow_symlink_rollback_receipt(tmp_path):
+    root = make_store(tmp_path)
+    migration_dir = root / ".atlas/jdex-migration"
+    migration_dir.mkdir(parents=True)
+    mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"
+    (migration_dir / f"{mid}.json").write_text("{}")
+    outside = tmp_path / "rollback.json"
+    outside.write_text(json.dumps({"rollback_of": mid, "published_rollback": True}))
+    (migration_dir / f"{mid}.rollback.json").symlink_to(outside)
+    evidence = fleet_policy.migration_evidence(root, contract(root), None)
+    assert f"migration receipt {mid}.json" in evidence
+
+
+def test_migration_verify_rejects_symlink_and_unbound_receipts(tmp_path):
+    root = make_store(tmp_path)
+    migration_dir = root / ".atlas/jdex-migration"
+    migration_dir.mkdir(parents=True)
+    mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"
+    outside = tmp_path / "receipt.json"
+    outside.write_text(json.dumps({
+        "receipt_version": 1, "migration_id": mid,
+        "store_key": contract(root)["atlas_id"], "baseline_tag": "external",
+    }))
+    (migration_dir / f"{mid}.json").symlink_to(outside)
+    code, result = atlas_json("jdex", "verify", mid, "--root", str(root))
+    assert code == 4
+    assert "symlink" in result["problems"][0]
+    invalid = jdex_cmd._verify_migration(root, mid, {})
+    assert not invalid["ok"]
+    assert any("receipt_version" in problem for problem in invalid["problems"])
+    assert any("migration_id" in problem for problem in invalid["problems"])
+    assert any("store_key" in problem for problem in invalid["problems"])
+    boolean_version = jdex_cmd._verify_migration(root, mid, {
+        "receipt_version": True, "migration_id": mid, "store_key": contract(root)["atlas_id"],
+    })
+    assert any("receipt_version" in problem for problem in boolean_version["problems"])
+
+
+def test_migration_rollback_rejects_symlinked_input_receipt(tmp_path):
+    root = make_store(tmp_path)
+    migration_dir = root / ".atlas/jdex-migration"
+    migration_dir.mkdir(parents=True)
+    mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"
+    outside = tmp_path / "receipt.json"
+    outside.write_text(json.dumps({"baseline_tag": "external", "moves": []}))
+    (migration_dir / f"{mid}.json").symlink_to(outside)
+    code, result = atlas_json("jdex", "migrate", "--rollback", mid, "--root", str(root))
+    assert code == 4 and "symlink" in result["error"], result
+
+
+def test_explicit_missing_jdex_checker_fails_instead_of_using_builtin(tmp_path):
+    root = make_store(tmp_path, jdex=dict(JDEX_CAP))
+    jdex_tree(root)
+    schema = contract(root)
+    checker = tmp_path / "missing-checker.py"
+    with patch.dict(os.environ, {"ATLAS_JDEX_CHECKER": str(checker)}):
+        assert jdex.find_checker() == checker
+        findings, info = jdex.run_rules(root, schema, now=fleet_policy.parse_now("2026-12-20T00:00:00Z"))
+    assert info["checker"] == checker.name
+    assert any(f.get("code") == "JDEX-RULE" and f.get("severity") == "critical" for f in findings), findings
 
 
 if __name__ == "__main__":

@@ -746,6 +746,8 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
         when = fleet_policy.parse_now(now)
         branch = f"atlas-migration/{mid}"
         rp_rel = f"{MIGRATION_DIR}/{mid}.json"
+        if has_symlink_component(r, rp_rel):
+            raise JdexCmdError(4, "migration receipt crosses a symlink")
         published = (r / rp_rel).is_file()
         if not published:
             if not _branch_exists(r, branch):
@@ -894,11 +896,17 @@ def _exit_for(codes: list[str]) -> int:
 
 def _attest(report: dict[str, Any], root: Path | None, now: dt.datetime) -> dict[str, Any]:
     plan = None
-    if root is not None and (root / MIGRATION_DIR).is_dir():
-        for p in sorted((root / MIGRATION_DIR).glob("*.json")):
+    migration_dir = root / MIGRATION_DIR if root is not None else None
+    if root is not None and migration_dir is not None and not has_symlink_component(root, MIGRATION_DIR) and migration_dir.is_dir():
+        for p in sorted(migration_dir.glob("*.json")):
             if fleet_policy.MIGRATION_RECEIPT_RE.match(p.name):
+                rel = p.relative_to(root).as_posix()
+                if has_symlink_component(root, rel) or not p.is_file():
+                    continue
                 try:
-                    plan = json.loads(p.read_text(encoding="utf-8")).get("plan_digest")
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        plan = data.get("plan_digest")
                 except (OSError, json.JSONDecodeError):
                     pass
     counts: dict[str, int] = {}
@@ -1068,7 +1076,16 @@ def verify(receipt: str, root: str | None, as_json: bool) -> int:
     except JdexCmdError as e:
         _emit({"ok": False, "error": str(e)}, as_json, "verify")
         return 2
-    rp = r / MIGRATION_DIR / f"{mid}.json"
+    rp_rel = f"{MIGRATION_DIR}/{mid}.json"
+    rp = r / rp_rel
+    if has_symlink_component(r, rp_rel):
+        payload = {"ok": False, "migration_id": mid, "problems": ["migration receipt crosses a symlink"]}
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"atlas jdex verify — {mid}: FAIL")
+            print("  migration receipt crosses a symlink")
+        return 4
     if not rp.is_file():
         _emit({"ok": False, "error": f"receipt {rp.relative_to(r)} not found"}, as_json, "verify")
         return 2
@@ -1086,8 +1103,26 @@ def verify(receipt: str, root: str | None, as_json: bool) -> int:
 def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Path | None = None) -> dict[str, Any]:
     problems: list[str] = []
     schema, _ = load_schema(r)
+    if not isinstance(data, dict):
+        return {"ok": False, "migration_id": mid, "rolled_back": False, "problems": ["migration receipt must be an object"]}
+    store_key = str((schema or {}).get("atlas_id") or "")
+    if type(data.get("receipt_version")) is not int or data.get("receipt_version") != 1:
+        problems.append("migration receipt_version is missing or unsupported")
+    if data.get("migration_id") != mid:
+        problems.append("migration migration_id does not match the receipt filename")
+    if not store_key or data.get("store_key") != store_key:
+        problems.append("migration store_key does not match this store")
+    if problems:
+        return {"ok": False, "migration_id": mid, "rolled_back": False, "problems": problems}
     eff = effective(schema)["jdex"]
-    rolled_back = (r / MIGRATION_DIR / f"{mid}.rollback.json").is_file()
+    migration_dir_linked = has_symlink_component(r, MIGRATION_DIR)
+    if migration_dir_linked:
+        problems.append("migration directory crosses a symlink")
+    rollback_rel = f"{MIGRATION_DIR}/{mid}.rollback.json"
+    rollback_linked = has_symlink_component(r, rollback_rel)
+    if rollback_linked:
+        problems.append("rollback receipt crosses a symlink")
+    rolled_back = not migration_dir_linked and not rollback_linked and (r / rollback_rel).is_file()
     if not rolled_back:
         problems.extend(_consumer_problems(mesh_root or r, data))
         if not eff["enabled"]:

@@ -23,7 +23,13 @@ from typing import Any
 
 from . import gitcmd
 from .capabilities import RULES_VERSION, effective, file_digest
-from .frontmatter import FrontmatterError, read_page
+from .frontmatter import (
+    MAX_FRONTMATTER_BYTES,
+    FrontmatterError,
+    read_page,
+    split_fm,
+    split_fm_v2,
+)
 from .raw import iter_raw_files
 from .recall_config import schema_version
 from .schema import find_contract_path, staging_dir_name
@@ -120,6 +126,30 @@ def _classify(path: Path, version: str) -> str:
     return "page"
 
 
+def _cached_page_is_raw(path: Path, version: str) -> bool | None:
+    """Recheck a cached page's bounded frontmatter without reading its body."""
+    try:
+        with path.open("rb") as stream:
+            first = stream.readline(MAX_FRONTMATTER_BYTES + 5)
+            if first.rstrip(b"\r\n") != b"---":
+                if first.startswith(b"---"):
+                    return None
+                return False
+            data = bytearray(first)
+            while len(data) <= MAX_FRONTMATTER_BYTES:
+                line = stream.readline(MAX_FRONTMATTER_BYTES + 5 - len(data))
+                if not line:
+                    return False
+                data.extend(line)
+                if line.rstrip(b"\r\n") == b"---":
+                    text = data.decode("utf-8", errors="replace")
+                    meta, _ = split_fm_v2(text) if str(version).strip() == "2.0" else split_fm(text)
+                    return isinstance(meta, dict) and str(meta.get("type") or "").strip().lower() == "raw"
+    except (FrontmatterError, OSError):
+        return None
+    return None
+
+
 def compute(
     root: Path,
     schema: dict[str, Any] | None,
@@ -134,8 +164,8 @@ def compute(
     always re-evaluated, so a cache entry can never make such a path eligible.
     ``save_cache`` (compile) persists the refreshed entries; recall only reads."""
     from .jdex import is_archive_path
-    from .projection import eligible_paths
     from .paths import rel
+    from .projection import eligible_paths
 
     root = Path(root)
     # Archive folders are JDex semantics: a store that has not opted in keeps 0.14.x recall.
@@ -149,6 +179,8 @@ def compute(
     version = schema_version(schema) if schema else "1.0"
     staging = staging_dir_name(schema)
     staging_dir = root / staging
+    root_resolved = root.resolve()
+    staging_resolved = staging_dir.resolve()
     staging_count = sum(1 for p in staging_dir.rglob("*") if p.is_file()) if staging_dir.is_dir() else 0
     default: list[str] = []
     historical: list[str] = []
@@ -160,7 +192,13 @@ def compute(
     racy_after = time.time_ns() - RACY_WINDOW_NS
     for path in paths:
         r = rel(root, path)
-        if path.resolve().is_relative_to(staging_dir.resolve()):
+        try:
+            target = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not target.is_relative_to(root_resolved):
+            continue
+        if target.is_relative_to(staging_resolved):
             continue
         if r.endswith(".raw.md"):
             continue
@@ -181,6 +219,12 @@ def compute(
         hit = cached.get(r) if key is not None else None
         if isinstance(hit, dict) and hit.get("key") == key and hit.get("class") in ("raw", "exit", "page"):
             kind = hit["class"]
+            if kind == "page":
+                raw_type = _cached_page_is_raw(path, version)
+                if raw_type is None:
+                    kind = _classify(path, version)
+                elif raw_type:
+                    kind = "raw"
         else:
             kind = _classify(path, version)
         if key is not None and max(key[3], key[4]) < racy_after:

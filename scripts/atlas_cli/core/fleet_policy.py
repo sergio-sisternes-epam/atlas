@@ -21,7 +21,13 @@ from typing import Any
 
 import yaml
 
-from .capabilities import B18_NEW_STORE_EFFECTIVE_FROM, WAVE3_ENFORCEMENT_AT, effective, finding
+from .capabilities import (
+    B18_NEW_STORE_EFFECTIVE_FROM,
+    WAVE3_ENFORCEMENT_AT,
+    effective,
+    finding,
+)
+from .paths import has_symlink_component
 
 ENV_VAR = "ATLAS_FLEET_POLICY"
 BINDING_NAME = "fleet-policy.binding.json"
@@ -129,7 +135,13 @@ def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, 
 def _load_source(source: str, project: Path | None) -> tuple[bytes, dict[str, Any], str]:
     if source.startswith("atlas://"):
         from .identity import IdentityError, parse_pointer
-        from .mesh_scope import MeshScopeError, STATUS_OK, decode_path, discover, members
+        from .mesh_scope import (
+            STATUS_OK,
+            MeshScopeError,
+            decode_path,
+            discover,
+            members,
+        )
         from .paths import has_symlink_component, join_under
 
         try:
@@ -506,9 +518,13 @@ def migration_evidence(root: Path, schema: dict[str, Any] | None, state: PolicyS
     if isinstance(jdex_block, dict) and jdex_block.get("migrated_at"):
         reasons.append("capabilities.jdex.migrated_at")
     mig = Path(root) / ".atlas" / "jdex-migration"
+    mig_rel = ".atlas/jdex-migration"
     rolled_back: set[str] = set()
-    if mig.is_dir():
+    if not has_symlink_component(Path(root), mig_rel) and mig.is_dir():
         for p in mig.glob("*.rollback.json"):
+            rollback_rel = p.relative_to(root).as_posix()
+            if has_symlink_component(Path(root), rollback_rel) or not p.is_file():
+                continue
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -516,7 +532,13 @@ def migration_evidence(root: Path, schema: dict[str, Any] | None, state: PolicyS
             if isinstance(data, dict) and data.get("rollback_of") and data.get("published_rollback", True):
                 rolled_back.add(str(data["rollback_of"]))
         for p in sorted(mig.iterdir()):
-            if MIGRATION_RECEIPT_RE.match(p.name) and p.name[:-5] not in rolled_back:
+            receipt_rel = p.relative_to(root).as_posix()
+            if (
+                MIGRATION_RECEIPT_RE.match(p.name)
+                and not has_symlink_component(Path(root), receipt_rel)
+                and p.is_file()
+                and p.name[:-5] not in rolled_back
+            ):
                 reasons.append(f"migration receipt {p.name}")
     red, _err = load_redirects(root)
     if red is not None:

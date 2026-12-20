@@ -15,7 +15,6 @@ attributes, store state); 4 admission denied or verification failed;
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -401,8 +400,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             for key in ("policy", "signing_key", "public_key", "audit_log"):
                 if not o[key]:
                     raise IngestError(2, "usage", f"--{key.replace('_', '-')} is required for admission")
-            data = src.read_bytes()
-            source_hash = raw.sha256_tag(data)
+            source_digest, _ = raw._stream_sha256(src)
+            source_hash = "sha256:" + source_digest
             dup = _find_duplicate(r, source_hash, domain, str(staging))
             if dup:
                 return _dedup(r, schema, dup, source_hash, o, as_json)
@@ -491,8 +490,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             if obj is None:
                 problems.append(f"RAW-PAYLOAD-MISSING: LFS object for {prel} is not available")
                 continue
-            got = hashlib.sha256(obj.read_bytes()).hexdigest()
-            if got != ptr[0] or obj.stat().st_size != ptr[1]:
+            got, size = raw._stream_sha256(obj)
+            if got != ptr[0] or size != ptr[1]:
                 problems.append(f"RAW-HASH-MISMATCH: LFS object for {prel} is corrupt")
                 continue
             objects.append((prel, obj, ptr[0], ptr[1]))
