@@ -85,6 +85,7 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
     skip = set(SKIP_TOP) | {staging}
     out: list[Path] = []
     root_r = root.resolve()
+    staging_r = (root / staging).resolve()
     mesh = skipping_symlinks()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
@@ -105,6 +106,8 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
                 continue
             path = here / name
             if mesh and is_symlink_entry(path):
+                continue
+            if path.resolve().is_relative_to(staging_r):
                 continue
             if path.is_file():
                 out.append(path)

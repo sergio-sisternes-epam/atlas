@@ -258,8 +258,17 @@ def run(
     no_commit: bool,
     as_json: bool,
 ) -> int:
+    from ..core.schema_upgrade import acquire_store_lock, release_store_lock
+
     r = store_root(root)
+    lock = None
     try:
+        try:
+            lock = acquire_store_lock(r, "ingest")
+        except FileExistsError as e:
+            raise IngestError(5, "lock", "store writer lock is busy") from e
+        except OSError as e:
+            raise IngestError(3, "lock", f"cannot acquire store writer lock: {e}") from e
         return _run(
             r,
             source,
@@ -290,6 +299,9 @@ def run(
     except IngestError as e:
         _emit(as_json, {"ok": False, "code": e.finding, "error": str(e), "root": str(r)})
         return e.exit_code
+    finally:
+        if lock is not None:
+            release_store_lock(lock)
 
 
 def _run(r: Path, source: str | None, **o: Any) -> int:
@@ -314,7 +326,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             raise IngestError(2, "usage", f"--link page {o['link']} must not be or cross a symlink")
         o["link"] = canonical
     if gitcmd.is_repo(r) and gitcmd.head_commit(r) is not None:
-        dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(".atlas/indexes") and not p.startswith(".atlas/policy")]
+        dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(".atlas/indexes") and not p.startswith(".atlas/policy") and p != ".atlas-upgrade.lock"]
         if dirty and not o["no_commit"]:
             raise IngestError(3, "dirty", f"working tree is not clean ({len(dirty)} paths); commit or use --no-commit")
 

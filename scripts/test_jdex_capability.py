@@ -510,6 +510,27 @@ class Migration(PolicyCase):
         self.assertIn("base_revision", out["error"])
         self.assertEqual(git(self.root, "tag", "-l"), "")
 
+    def test_publish_rechecks_current_fleet_boundary(self) -> None:
+        _, plan = self.plan()
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, applied)
+        base = git(self.root, "rev-parse", "HEAD")
+        policy = self.policy(policy_doc([entry(confidentiality_boundary="confidential_local_only")]))
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--fleet-policy", policy, "--now", NOW)
+        self.assertEqual(code, 6, result)
+        self.assertIn("confidential_local_only", result["error"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--fleet-policy", str(self.tmp / "missing-policy"), "--now", NOW)
+        self.assertEqual(code, 6, result)
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+        policy = self.policy(policy_doc([entry()]))
+        atlas_json("jdex", "compliance", "--root", str(self.root), "--fleet-policy", policy, "--now", NOW)
+        Path(policy).unlink()
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--fleet-policy", policy, "--now", NOW)
+        self.assertEqual(code, 6, result)
+        self.assertIn("current authoritative policy", result["error"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+
     def test_publish_refuses_edited_revision_without_redirects(self) -> None:
         _, plan = self.plan()
         code, applied = self.apply(plan["plan_path"])

@@ -737,7 +737,7 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
         mismatches.append("store_key (atlas_id)")
     extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else None
     rext = r.get("extraction") if isinstance(r.get("extraction"), dict) else None
-    if extraction and rext and rext.get("content_hash") != extraction.get("content_hash"):
+    if extraction is not None and (not rext or not extraction.get("content_hash") or rext.get("content_hash") != extraction.get("content_hash")):
         mismatches.append("extraction.content_hash")
     raw_payloads = r.get("payloads")
     if raw_payloads is not None and not (isinstance(raw_payloads, list) and all(isinstance(item, dict) for item in raw_payloads)):

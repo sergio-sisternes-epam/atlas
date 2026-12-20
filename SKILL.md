@@ -157,6 +157,9 @@ still copies into staging; do not use it for strategy moves.
 | **help** | Explain installed modules without running them | `references/paths/help.md` |
 | **getting-started** | First-use purpose, prerequisites, first journey, storage choices | `references/paths/getting-started.md` |
 
+For raw admission, evidence and JDex operations, also read the
+[raw/JDex guidance](references/raw-jdex.md).
+
 Paths are **not** separate catalog skills. CLI verbs (`recall run`, `compile`, ...)
 are tools used inside paths. **help** and **getting-started** are explanation
 modules; they are not CLI verbs.
@@ -212,6 +215,11 @@ python3 <atlas-skill>/scripts/atlas.py store init [--strategy shared|dedicated] 
 python3 <atlas-skill>/scripts/atlas.py store rehost --destination-strategy shared|dedicated [--remote <url>] [--id <atlas_id>]
 python3 <atlas-skill>/scripts/atlas.py migrate <source> --root <atlas>
 python3 <atlas-skill>/scripts/atlas.py promote <staging-file> --to <path> [--type ...] --root <atlas>
+python3 <atlas-skill>/scripts/atlas.py ingest [<source>] --root <atlas> [--bundle <dir>] [--link <page>]
+python3 <atlas-skill>/scripts/atlas.py evidence <page> --edge N --max-tokens N --root <atlas> [--fetch]
+python3 <atlas-skill>/scripts/atlas.py evidence selector|inspect|verify --help
+python3 <atlas-skill>/scripts/atlas.py mv <src> <dst> --root <atlas> [--dry-run]
+python3 <atlas-skill>/scripts/atlas.py jdex migrate|compliance|check|archive --help
 python3 <atlas-skill>/scripts/atlas.py schema new <id> --root <atlas> [--claim <folder>]
 python3 <atlas-skill>/scripts/atlas.py schema install <source> --root <atlas> [--force]
 python3 <atlas-skill>/scripts/atlas.py schema uninstall <id> --root <atlas>
@@ -223,6 +231,9 @@ python3 <atlas-skill>/scripts/atlas.py memory-migrate --root <atlas> --operation
 python3 <atlas-skill>/scripts/atlas_optimise.py plan|apply --root <atlas> --target <folder|.> [--optimise-mode path|full|custom|incremental] [--since-hours <N>] [--custom-tree <prefix>] [--tidy-only] [--auto-verbatim] [--fill-sensible] [--cost-ceiling <pages>] [--pilot] [--out-dir <dir>] [--plan <plan.json>]
                        # path atlas-optimise only: standalone helper, operator-chosen, never run by install or compile. Full is serial only.
 ```
+
+For admission, evidence and JDex migration discipline, read
+[`references/raw-jdex.md`](references/raw-jdex.md) before operating.
 
 Search engine: grep by default until recall is enabled. Without recall, `--engine bm25` ranks with SQLite FTS5 on a fresh on-disk index, falling back to grep with a warning only if FTS5 is unavailable or projection fails. A preferred engine (`atlas-mesh.json` `recall.engine` or `ATLAS_RECALL_ENGINE`) becomes the default, its index auto-created and refreshed; an enabled store recall profile still wins. An all-words FTS5 miss triggers one any-word retry labelled `match: "any"`. Opt-in default is `atlas:ranked` (published FTS5, content-digest fast path; beats grep on speed and follow-up reads). `atlas:tgrep` is advanced/limited. See paths `recall` and `configure`. Provenance: atlas-atlas lesson `lessons/2026-09-09-opt-in-ranked-after-fast-path.md`.
 

@@ -21,7 +21,7 @@ import yaml
 from ..core import eligibility, gitcmd, provenance, raw, receipts
 from ..core.capabilities import effective
 from ..core.paths import regular_file, store_root
-from ..core.schema import load_schema
+from ..core.schema import load_schema, staging_dir_name
 
 HARD_MAX_ENV = "ATLAS_EVIDENCE_HARD_MAX_TOKENS"
 RESTRICTED_ENV = "ATLAS_EVIDENCE_AUTHORISED"
@@ -101,7 +101,7 @@ def _hydrate(root: Path, env: raw.Envelope) -> None:
     if not rel:
         raise EvidenceError(5, "no extraction payload to fetch")
     proc = subprocess.run(
-        ["git", "lfs", "pull", "--include", rel, "--exclude", ""],
+        ["git", "lfs", "fetch", "--include", rel, "--exclude", ""],
         cwd=root,
         capture_output=True,
         text=True,
@@ -145,6 +145,8 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
         raise EvidenceError(3, "cross-store raw edges are invalid in v0.15.0")
     if e.resolved is None:
         raise EvidenceError(4, f"edge target {e.path} does not exist")
+    if (r / e.resolved).resolve().is_relative_to((r / staging_dir_name(schema)).resolve()):
+        raise EvidenceError(3, "staging evidence is not eligible")
     env = raw.read_envelope(r, e.resolved)
     if env.error:
         raise EvidenceError(4, f"target envelope invalid: {env.error}")
@@ -158,7 +160,7 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
     if not e.target_hash or e.target_hash != env.content_hash:
         raise EvidenceError(4, "edge target_hash does not match the envelope content_hash")
     caps = effective(schema)["raw"]
-    integrity = [m for code, sev, m in raw.check_envelope_fields(env, caps) if code == "RAW-HASH-MISMATCH" or "UTF-8" in m]
+    integrity = [m for _code, sev, m in raw.check_envelope_fields(env, caps) if sev == "critical"]
     if integrity:
         raise EvidenceError(4, integrity[0])
     if env.representation == "none":
@@ -245,9 +247,21 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
         rel = _page_rel(r, raw_path)
         if not rel.endswith(".raw.md"):
             raise EvidenceError(2, "selector target must be a .raw.md envelope")
+        schema, err = load_schema(r)
+        if schema is None:
+            raise EvidenceError(2, err or "missing contract")
+        if (r / rel).resolve().is_relative_to((r / staging_dir_name(schema)).resolve()):
+            raise EvidenceError(3, "staging evidence is not eligible")
         env = raw.read_envelope(r, rel)
         if env.error:
             raise EvidenceError(4, f"envelope invalid: {env.error}")
+        if env.meta.get("sensitivity") == "restricted" and os.environ.get(RESTRICTED_ENV) != "1":
+            raise EvidenceError(3, f"restricted evidence requires store evidence authorisation ({RESTRICTED_ENV}=1)")
+        recs, _ = raw.load_receipts(r)
+        adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
+        rec = recs.get(str(adm.get("receipt_id") or ""))
+        if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
+            raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
         text, why = raw.representation_text(r, env, verify_lfs=True)
         if text is None:
             raise EvidenceError(5 if why and "hydrated" in why else 4, str(why))

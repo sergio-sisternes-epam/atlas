@@ -12,6 +12,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,8 @@ def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None
     counts = {"raw": len(envelopes) + len(payloads), "staging": staging_count, "closed_id": 0, "archive": 0, "exits": 0, "log": 0}
     for path in paths:
         r = rel(root, path)
+        if path.resolve().is_relative_to(staging_dir.resolve()):
+            continue
         if r.endswith(".raw.md"):
             continue
         if path.name == "log.md":
@@ -143,6 +147,9 @@ def manifest_path(root: Path) -> Path:
 
     loc = index_location.resolve(root)
     base = loc.project_root / index_location.INDEXES_REL
+    for guarded in (base.parent, base):
+        if guarded.is_symlink():
+            raise index_location.IndexLocationError(f"{guarded} must not be a symlink")
     path = base / "eligibility" / index_location.safe_id_path(loc.atlas_id) / "eligibility.json"
     index_location.reject_symlink_escape(base, path)
     return path
@@ -151,9 +158,14 @@ def manifest_path(root: Path) -> Path:
 def write(root: Path, manifest: dict[str, Any]) -> Path:
     path = manifest_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    fd, name = tempfile.mkstemp(prefix=".eligibility-", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

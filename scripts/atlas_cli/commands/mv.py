@@ -133,6 +133,10 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
             return None
         trailing = "/" if path.endswith("/") else ""
         old_target = resolve_rel(path, old_dir)
+        root_target = posixpath.normpath(path)
+        exists = lambda p: p in files or any(f.startswith(p.rstrip("/") + "/") for f in files)
+        if not exists(old_target) and exists(root_target):
+            old_target = root_target
         if old_target.startswith(".."):
             return None
         new_target = mapf(old_target)

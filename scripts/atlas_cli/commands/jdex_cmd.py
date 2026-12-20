@@ -605,7 +605,20 @@ def _is_ancestor(root: Path, a: str, b: str) -> bool:
     return gitcmd.git(root, "merge-base", "--is-ancestor", a, b, check=False).returncode == 0
 
 
-def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: bool) -> int:
+def _check_publish_boundary(root: Path, fleet_policy_src: str | None, now: str | None) -> None:
+    schema, err = load_schema(root)
+    if schema is None:
+        raise JdexCmdError(4, err or "missing contract")
+    state = fleet_policy.load_state(str(schema.get("atlas_id") or ""), fleet_policy_src, _project(root), fleet_policy.parse_now(now))
+    if state.unknown_reason:
+        raise JdexCmdError(6, f"fleet policy unavailable: {state.unknown_reason}")
+    if state.binding is not None and state.source != "live":
+        raise JdexCmdError(6, "fleet policy unavailable: publication requires the current authoritative policy")
+    if schema.get("confidentiality_boundary") == "confidential_local_only" or _boundary(schema, state) == "confidential_local_only":
+        raise JdexCmdError(6, "confidential_local_only stores are never published by the tool")
+
+
+def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: bool, fleet_policy_src: str | None = None, now: str | None = None) -> int:
     from ..core.schema_upgrade import acquire_store_lock, release_store_lock
 
     r = store_root(root)
@@ -627,6 +640,7 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
             lock = acquire_store_lock(r, "jdex-publish")
         except FileExistsError as e:
             raise JdexCmdError(5, "store writer lock is busy") from e
+        _check_publish_boundary(r, fleet_policy_src, now)
         base = gitcmd.head_commit(r)
         if [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]:
             raise JdexCmdError(5, "working tree is not clean")
@@ -654,6 +668,7 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
                     raise JdexCmdError(4, "publication verification failed: " + "; ".join(verification["problems"]))
                 if gitcmd.head_commit(r) != base:
                     raise JdexCmdError(4, "store HEAD changed during publication verification")
+                _check_publish_boundary(r, fleet_policy_src, now)
                 gitcmd.git(r, "merge", "-q", "--ff-only", publication)
             finally:
                 gitcmd.git(r, "worktree", "remove", "--force", str(wt))
@@ -673,7 +688,7 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
         payload.update({"ok": False, "error": str(e)})
         _emit(payload, as_json, "migrate --publish")
         return e.exit_code
-    except (OSError, json.JSONDecodeError, gitcmd.GitError) as e:
+    except (OSError, json.JSONDecodeError, gitcmd.GitError, fleet_policy.PolicyError) as e:
         payload.update({"ok": False, "error": str(e)})
         _emit(payload, as_json, "migrate --publish")
         return 4
@@ -704,7 +719,10 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
                 gitcmd.git(r, "branch", "-D", branch)
             _emit(payload, as_json, "migrate --rollback")
             return 0
-        if (r / MIGRATION_DIR / f"{mid}.rollback.json").exists():
+        rollback_rel = f"{MIGRATION_DIR}/{mid}.rollback.json"
+        if has_symlink_component(r, rollback_rel):
+            raise JdexCmdError(4, "rollback receipt crosses a symlink")
+        if (r / rollback_rel).exists():
             raise JdexCmdError(3, f"migration {mid} is already rolled back")
         dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]
         if dirty:
@@ -733,6 +751,8 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
             lock = acquire_store_lock(r, "jdex-rollback")
         except FileExistsError as e:
             raise JdexCmdError(5, "store writer lock is busy") from e
+        if has_symlink_component(r, rollback_rel):
+            raise JdexCmdError(4, "rollback receipt crosses a symlink")
         try:
             contract_path, contract = _load_contract(r)
             caps = contract.setdefault("capabilities", {})
@@ -1181,14 +1201,13 @@ def archive(target: str | None, root: str | None, close_id: str | None, year: st
             return 0
         assert target is not None
         src = mvcmd._norm(target)
-        ident = None
-        for seg in src.split("/"):
-            m = jdex.ID_RE.match(seg)
-            if m:
-                ident = reg.find(f"{m.group(1)}.{m.group(2)}")
+        ident = next(
+            (i for i in reg.ids() if (folder := jdex.id_folder(r, reg, i)) and (src == folder or src.startswith(folder + "/"))),
+            None,
+        )
         if ident is None:
             raise JdexCmdError(3, f"{src} is not inside a registered JDex ID")
-        cat = reg.category(ident.ac, ident.sys)
+        cat = jdex.path_category(reg, ident.ac, ident.sys)
         cfolder = jdex.category_folder(r, reg, cat) if cat else None
         if not cfolder:
             raise JdexCmdError(3, f"category folder for {ident.ac} not found")

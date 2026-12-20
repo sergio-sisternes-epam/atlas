@@ -225,7 +225,7 @@ def category_folder(root: Path, reg: Registry, cat: Category) -> str | None:
 
 
 def id_folder(root: Path, reg: Registry, ident: JdexId) -> str | None:
-    cat = reg.category(ident.ac, ident.sys)
+    cat = path_category(reg, ident.ac, ident.sys)
     if cat is None:
         return None
     cfolder = category_folder(root, reg, cat)
@@ -249,7 +249,7 @@ def expected_id_folder(reg: Registry, ident: JdexId, root: Path | None = None) -
         found = id_folder(root, reg, ident)
         if found:
             return found
-    cat = reg.category(ident.ac, ident.sys)
+    cat = path_category(reg, ident.ac, ident.sys)
     cname = f"{cat.ac} {cat.name}" if cat else ident.ac
     if root is not None and cat is not None:
         cfolder = category_folder(root, reg, cat)
@@ -279,10 +279,27 @@ def is_inbox_path(path: str) -> bool:
     return any(INBOX_SEGMENT.match(seg) for seg in path.split("/"))
 
 
+def path_system(reg: Registry, path: str) -> str | None:
+    first = path.lstrip("/").split("/", 1)[0]
+    match = SYS_RE.match(first)
+    if match:
+        return match.group(1)
+    return None
+
+
+def path_category(reg: Registry, ac: str, sys_code: str | None) -> Category | None:
+    return next((cat for cat in reg.categories if cat.ac == ac and cat.sys == sys_code), None)
+
+
+def path_id(reg: Registry, ref: str, sys_code: str | None) -> JdexId | None:
+    return next((ident for ident in reg.ids() if ident.id == ref and ident.sys == sys_code), None)
+
+
 def placement_problem(root: Path, reg: Registry, dst: str, is_dir: bool = False) -> str | None:
     """R1-R11 placement for an ``atlas mv`` destination (None when valid)."""
     parts = dst.split("/")
     folders = parts if is_dir else parts[:-1]
+    sys_code = path_system(reg, dst)
     # Locate the ID or zero folder segment.
     for i, seg in enumerate(folders):
         m = ID_RE.match(seg)
@@ -293,12 +310,12 @@ def placement_problem(root: Path, reg: Registry, dst: str, is_dir: bool = False)
         if nn in ("06", "07", "08"):
             return f"{seg}: .06-.08 are never used (R4)"
         if f".{nn}" in ZEROS:
-            cat = reg.category(m.group(1))
+            cat = path_category(reg, m.group(1), sys_code)
             if cat is None or f".{nn}" not in cat.zeros:
                 return f"{seg}: zero {ref} is not declared in the JDex (R4)"
-        elif reg.find(ref) is None:
+        elif path_id(reg, ref, sys_code) is None:
             return f"{seg}: ID {ref} is not registered in the JDex"
-        ident = reg.find(ref)
+        ident = path_id(reg, ref, sys_code)
         inner = folders[i + 1 :]
         if ident is not None and ident.legacy:
             return None
@@ -515,7 +532,7 @@ def builtin_check(root: Path, reg: Registry, rows: list[dict[str, str]], reg_rel
     def add(code: str, sev: str, path: str, msg: str) -> None:
         out.append(finding("JDEX-RULE", "critical" if sev == "error" else "warning", path, f"{code}: {msg}", store_key, blocking=sev == "error", jd_code=code))
 
-    seen_ids: set[str] = set()
+    seen_ids: set[tuple[str | None, str]] = set()
     for cat in reg.categories:
         if not re.match(r"^[0-9]{2}$", cat.ac):
             add("JD002", "error", reg_rel, f"category '{cat.ac}' must be 00 or 01..99")
@@ -528,9 +545,9 @@ def builtin_check(root: Path, reg: Registry, rows: list[dict[str, str]], reg_rel
                 add("JD004", "error", reg_rel, f"id '{ident.id}' does not belong to category {cat.ac}")
             elif ident.id != "00.00" and int(m.group(2)) < 10:
                 add("JD004", "error", reg_rel, f"id '{ident.id}' is a zero slot")
-            if ident.id in seen_ids:
+            if (ident.sys, ident.id) in seen_ids:
                 add("JD004", "error", reg_rel, f"id '{ident.id}' is listed twice")
-            seen_ids.add(ident.id)
+            seen_ids.add((ident.sys, ident.id))
             if ident.status not in ("open", "closed"):
                 add("JD018", "error", reg_rel, f"id '{ident.id}' status must be open or closed")
             if ident.status == "closed" and not (ident.closed and re.match(r"^\d{4}-\d{2}-\d{2}$", ident.closed)):
@@ -545,6 +562,7 @@ def builtin_check(root: Path, reg: Registry, rows: list[dict[str, str]], reg_rel
     folders = [r["path"].lstrip("/") for r in rows if r["kind"] == "folder"]
     for f in folders:
         parts = f.split("/")
+        sys_code = path_system(reg, f)
         leaf = parts[-1]
         m = ID_RE.match(leaf)
         if m:
@@ -553,10 +571,10 @@ def builtin_check(root: Path, reg: Registry, rows: list[dict[str, str]], reg_rel
             if nn in ("06", "07", "08"):
                 add("JD006", "error", f, f"a .{nn} folder exists (.06-.08 are never used)")
             elif f".{nn}" in ZEROS and ref != "00.00":
-                cat = reg.category(m.group(1))
+                cat = path_category(reg, m.group(1), sys_code)
                 if cat is None or f".{nn}" not in cat.zeros:
                     add("JD009E", "error", f, f"zero folder {ref} is not declared in the JDex")
-            elif reg.find(ref) is None:
+            elif path_id(reg, ref, sys_code) is None:
                 add("JD009B", "error", f, f"id folder {ref} has no JDex entry")
         # Dated-level rule inside open, non-legacy IDs.
         for i, seg in enumerate(parts):
@@ -564,7 +582,7 @@ def builtin_check(root: Path, reg: Registry, rows: list[dict[str, str]], reg_rel
             if not mm:
                 continue
             ref = f"{mm.group(1)}.{mm.group(2)}"
-            ident = reg.find(ref)
+            ident = path_id(reg, ref, sys_code)
             if ident is None or ident.legacy or f".{mm.group(2)}" in ZEROS:
                 break
             inner = parts[i + 1 :]

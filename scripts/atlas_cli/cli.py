@@ -864,7 +864,7 @@ def jdex_migrate_cmd(root, dry_run, apply_plan, publish, rollback, draft, mappin
     if apply_plan:
         raise SystemExit(cmd_jdex.migrate_apply(apply_plan, root, approved_by, staging, local_only, now, as_json))
     if publish:
-        raise SystemExit(cmd_jdex.migrate_publish(publish, root, local_only, as_json))
+        raise SystemExit(cmd_jdex.migrate_publish(publish, root, local_only, as_json, fleet_policy, now))
     raise SystemExit(cmd_jdex.migrate_dry_run(root, draft, mapping, out, now, local_only, fleet_policy, as_json))
 
 

@@ -84,12 +84,19 @@ def raw_edges(root: Path, page_rel: str, meta: dict[str, Any]) -> list[RawEdge]:
         ordinal += 1
         cross = target.startswith("atlas://") or "://" in target
         resolved = None if cross else resolve_target(root, page_rel, target)
-        if resolved is None and not cross:
+        if resolved is None and not cross and not target.strip().replace("\\", "/").startswith("/"):
             from .redirects import resolve_path
 
-            moved = resolve_path(root, target.lstrip("./"))
-            if moved and (root / moved).is_file():
-                resolved = moved
+            local_target = target.strip().replace("\\", "/")
+            for candidate in (root / local_target, (root / page_rel).parent / local_target):
+                try:
+                    old = candidate.resolve().relative_to(root.resolve()).as_posix()
+                except (OSError, ValueError):
+                    continue
+                moved = resolve_path(root, old)
+                if moved and (root / moved).resolve().is_relative_to(root.resolve()) and (root / moved).is_file():
+                    resolved = moved
+                    break
         sel = item.get("selector")
         edges.append(
             RawEdge(
