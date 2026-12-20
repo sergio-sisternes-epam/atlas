@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from atlas_cli.commands import evidence, ingest, jdex_cmd, mv
-from atlas_cli.core import eligibility, gitcmd, index_location, jdex, provenance, raw, redirects, schema_upgrade
+from atlas_cli.core import eligibility, fleet_policy, gitcmd, index_location, jdex, mesh_scope, provenance, raw, redirects, schema_upgrade
 from atlas_cli.core.schema_upgrade import acquire_store_lock, release_store_lock
 from test_pr84_round3_jdex import _two_system_registry
 from v015_testlib import (
@@ -189,6 +189,86 @@ def test_ingest_respects_and_releases_writer_lock(tmp_path):
         release_store_lock(lock)
     code, _ = atlas_json("ingest", "--root", str(root), "--bundle", str(tmp_path / "missing"))
     assert code == 2 and not (root / ".atlas-upgrade.lock").exists()
+
+
+def test_move_rechecks_cleanliness_after_lock(tmp_path):
+    root = make_store(tmp_path)
+    real_acquire = schema_upgrade.acquire_store_lock
+    before = git(root, "rev-parse", "HEAD")
+
+    def competing_writer(path, purpose):
+        write(root, "concurrent.txt", "keep staged\n")
+        git(root, "add", "concurrent.txt")
+        return real_acquire(path, purpose)
+
+    with patch.object(schema_upgrade, "acquire_store_lock", side_effect=competing_writer):
+        code = mv.run("notes/alpha.md", "notes/beta.md", str(root), dry_run=False, reason="renamed",
+                      restore=False, no_commit=False, fleet_policy=None, now=NOW, as_json=True)
+    assert code == 5
+    assert git(root, "rev-parse", "HEAD") == before
+    assert git(root, "show", ":concurrent.txt") == "keep staged"
+    assert (root / "notes/alpha.md").exists()
+
+
+def test_recorded_excluded_consumer_is_not_read(tmp_path):
+    root = make_store(tmp_path)
+    consumer = make_store(tmp_path, "consumer", atlas_id="example.org/test-owner/consumer")
+    write(tmp_path, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+        {"id": contract(root)["atlas_id"], "path": "store"},
+        {"id": "example.org/test-owner/consumer", "path": "consumer", "mesh_member": False},
+    ]}))
+    original = mesh_scope._included_has_contract
+
+    def check_root(path):
+        assert path != consumer, "excluded consumer was read"
+        return original(path)
+
+    with patch.object(mesh_scope, "_included_has_contract", side_effect=check_root):
+        problems = jdex_cmd._consumer_problems(root, {"link_impact": {"inbound": [{"consumer": "example.org/test-owner/consumer"}]}})
+    assert len(problems) == 1 and "JDEX-LINK-UNRESOLVED" in problems[0]
+
+
+def test_duplicate_fleet_entries_reject_conflicting_enforcement_metadata():
+    from test_jdex_capability import entry
+
+    first = entry()
+    for changed in (entry(confidentiality_boundary="confidential_local_only"),
+                    entry(compliance_state="enforced"), entry(migration_wave=2),
+                    entry(enforcement={"status": "active"})):
+        for rows in ([first, changed], [changed, first]):
+            assert fleet_policy._entry({"stores": rows}, first["store_key"])[1] == "contradictory entries for this store"
+    assert fleet_policy._entry({"stores": [first, dict(first)]}, first["store_key"]) == (first, None)
+
+
+def test_wrong_inline_extraction_size_rejected_by_compile_and_show(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    cap = synthetic_capture(root, "notes", "scan", b"", representation="extracted", payload=b"source", extraction=b"approved\n")
+    derived_page(root, "notes/derived.md", cap["envelope"], cap["content_hash"])
+    code, result = atlas_json("evidence", "notes/derived.md", "--edge", "1", "--max-tokens", "10", "--root", str(root))
+    assert code == 0, result
+    receipt = root / cap["receipt"]
+    data = json.loads(receipt.read_text())
+    data["extraction"]["byte_size"] += 1
+    receipt.write_text(json.dumps(data))
+    code, result = atlas_json("compile", "--root", str(root))
+    assert code == 2 and any("extraction.byte_size" in f.get("msg", "") for f in result["critical"]), result
+    code, result = atlas_json("evidence", "notes/derived.md", "--edge", "1", "--max-tokens", "10", "--root", str(root))
+    assert code == 4 and "text" not in result, result
+
+
+def test_ingest_rejects_wrong_inline_extraction_size(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    git(bundle, "init", "-q")
+    cap = synthetic_capture(bundle, "notes", "scan", b"", representation="extracted", payload=b"source", extraction=b"approved\n")
+    receipt = bundle / cap["receipt"]
+    data = json.loads(receipt.read_text())
+    data["extraction"]["byte_size"] += 1
+    receipt.write_text(json.dumps(data))
+    code, result = atlas_json("ingest", "--root", str(root), "--bundle", str(bundle), "--no-commit")
+    assert code == 4 and "extraction.byte_size" in result["error"], result
+    assert not (root / cap["envelope"]).exists()
 
 
 def test_rollback_rejects_dangling_receipt_symlink(tmp_path):

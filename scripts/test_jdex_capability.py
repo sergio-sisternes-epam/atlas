@@ -575,6 +575,55 @@ class Migration(PolicyCase):
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
         self.assertEqual(status(self.root), "")
 
+    def test_recorded_consumer_must_remain_mounted_for_apply_and_publish(self) -> None:
+        consumer_id = "example.org/test-owner/consumer"
+        consumer = make_store(self.tmp, "consumer", atlas_id=consumer_id)
+        write(consumer, "notes/alpha.md", page("Consumer", body=f"See atlas://{STORE_ID}/notes/alpha.md for the producer.\n"))
+        commit_all(consumer, "reference producer")
+        mesh = self.tmp / "atlas-mesh.json"
+        producer = {"id": STORE_ID, "path": "store", "ref": "atlas"}
+        member = {"id": consumer_id, "path": "consumer", "ref": "atlas"}
+        mesh.write_text(json.dumps({"version": 1, "stores": [producer, member]}))
+        code, plan = self.plan()
+        self.assertEqual(code, 0, plan)
+        self.assertEqual(plan["link_impact"]["inbound"], [{"consumer": consumer_id, "references": 1}])
+        mesh.write_text(json.dumps({"version": 1, "stores": [producer]}))
+        code, result = self.apply(plan["plan_path"])
+        self.assertEqual(code, 4, result)
+        self.assertEqual(result["code"], "JDEX-LINK-UNRESOLVED")
+        mesh.write_text(json.dumps({"version": 1, "stores": [producer, {**member, "mesh_member": False}]}))
+        code, result = self.apply(plan["plan_path"])
+        self.assertEqual(code, 4, result)
+        self.assertEqual(result["code"], "JDEX-LINK-UNRESOLVED")
+        mesh.write_text(json.dumps({"version": 1, "stores": [producer, member]}))
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, applied)
+        receipt = json.loads(git(self.root, "show", f"{applied['branch']}:{applied['receipt']}"))
+        self.assertEqual(receipt["link_impact"], plan["link_impact"])
+        base = git(self.root, "rev-parse", "HEAD")
+        mesh.write_text(json.dumps({"version": 1, "stores": [producer]}))
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))
+        self.assertEqual(code, 4, result)
+        self.assertIn("JDEX-LINK-UNRESOLVED", result["error"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+        mesh.write_text(json.dumps({"version": 1, "stores": [producer, member]}))
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))
+        self.assertEqual(code, 0, result)
+
+    def test_publish_refuses_conflicting_fleet_rows_in_either_order(self) -> None:
+        _, plan = self.plan()
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, applied)
+        standard = entry()
+        restricted = entry(confidentiality_boundary="confidential_local_only")
+        base = git(self.root, "rev-parse", "HEAD")
+        for rows in ([standard, restricted], [restricted, standard]):
+            policy = self.policy(policy_doc(rows))
+            code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--fleet-policy", policy)
+            self.assertEqual(code, 6, result)
+            self.assertIn("contradictory", result["error"])
+            self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+
     def test_verify_requires_redirects_for_concept_only_migration(self) -> None:
         self.root = make_store(self.tmp, "concept-store")
         self.mapping.write_text(json.dumps({"src": "notes", "id": "10.11", "legacy": True}) + "\n")

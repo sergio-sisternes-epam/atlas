@@ -481,6 +481,20 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
     return 0
 
 
+def _consumer_problems(mesh_root: Path, data: dict[str, Any]) -> list[str]:
+    impact = data.get("link_impact")
+    if impact is None:
+        return []
+    if not isinstance(impact, dict) or not isinstance(impact.get("inbound"), list):
+        return ["JDEX-LINK-UNRESOLVED: invalid recorded inbound consumers"]
+    consumers = impact["inbound"]
+    if any(not isinstance(row, dict) or not isinstance(row.get("consumer"), str) or not row["consumer"] for row in consumers):
+        return ["JDEX-LINK-UNRESOLVED: invalid recorded inbound consumers"]
+    mounted = {store_id for store_id, _ in xref.members(mesh_root)}
+    return [f"JDEX-LINK-UNRESOLVED: recorded consumer {store_id} is unavailable"
+            for store_id in sorted({row["consumer"] for row in consumers} - mounted)]
+
+
 def _stage_migration(
     wt: Path, plan: dict[str, Any], approved_by: str, when: dt.datetime, raw_before: list[str], tag: str, branch: str, local_only: bool = False,
     mesh_root: Path | None = None,
@@ -572,6 +586,7 @@ def _stage_migration(
         "moves": [{"from": m["from"], "to": m["to"], "kind": m.get("kind"), "raw": m.get("raw")} for m in plan.get("moves") or []],
         "redirects_appended": len(plan.get("moves") or []),
         "raw_blob_oids": len(raw_before),
+        "link_impact": plan.get("link_impact"),
         "published_revision": None,
     }
     rp = wt / receipt_rel
@@ -580,6 +595,9 @@ def _stage_migration(
     gitcmd.git(wt, "add", "--", rp.relative_to(wt).as_posix())
     if _staged_raw_oids(wt) != raw_before:
         raise JdexCmdError(4, "raw blob oids changed during staging")
+    consumer_problems = _consumer_problems(mesh_root or wt, receipt)
+    if consumer_problems:
+        raise JdexCmdError(4, "; ".join(consumer_problems), "JDEX-LINK-UNRESOLVED")
     with mesh_context(wt, mesh_root or wt):
         code, critical = mvcmd._compile_exit(wt)
     if code == 2:
@@ -1061,6 +1079,7 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
     eff = effective(schema)["jdex"]
     rolled_back = (r / MIGRATION_DIR / f"{mid}.rollback.json").is_file()
     if not rolled_back:
+        problems.extend(_consumer_problems(mesh_root or r, data))
         if not eff["enabled"]:
             problems.append("capabilities.jdex is not enabled")
         if eff.get("migration_receipt") != f"{MIGRATION_DIR}/{mid}.json":

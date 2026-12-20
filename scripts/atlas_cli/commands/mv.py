@@ -443,6 +443,12 @@ def run(
                 lock = acquire_store_lock(r, "mv")
             except FileExistsError as e:
                 raise MvError(5, "store writer lock is busy") from e
+            schema, err = load_schema(r)
+            if schema is None:
+                raise MvError(2, err or "missing contract")
+            dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(IGNORED_DIRTY)]
+            if dirty:
+                raise MvError(5, f"working tree is not clean ({len(dirty)} path(s), e.g. {dirty[0]})")
         src_n, dst_n = _norm(src), _norm(dst)
         tree_before = gitcmd.head_tree(r)
         plan, red = plan_move(r, schema, src_n, dst_n, restore=restore, reason=reason, moved_at=_today(now))

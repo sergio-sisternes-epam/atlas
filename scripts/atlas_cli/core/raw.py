@@ -739,6 +739,8 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     rext = r.get("extraction") if isinstance(r.get("extraction"), dict) else None
     if extraction is not None and (not rext or not extraction.get("content_hash") or rext.get("content_hash") != extraction.get("content_hash")):
         mismatches.append("extraction.content_hash")
+    if env.meta.get("representation") == "extracted" and (not rext or rext.get("byte_size") != len(env.body)):
+        mismatches.append("extraction.byte_size")
     raw_payloads = r.get("payloads")
     if raw_payloads is not None and not (isinstance(raw_payloads, list) and all(isinstance(item, dict) for item in raw_payloads)):
         mismatches.append("payloads")

@@ -371,8 +371,7 @@ def _entry(doc: dict[str, Any], store_key: str) -> tuple[dict[str, Any] | None, 
     rows = [s for s in doc.get("stores") or [] if isinstance(s, dict) and s.get("store_key") == store_key]
     if not rows:
         return None, None
-    classes = {r.get("management_classification") for r in rows}
-    if len(classes) > 1:
+    if any(row != rows[0] for row in rows[1:]):
         return None, "contradictory entries for this store"
     return rows[0], None
 
