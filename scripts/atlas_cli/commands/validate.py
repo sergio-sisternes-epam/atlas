@@ -297,6 +297,11 @@ def _check_relates_to(root: Path, path: Path, meta: dict) -> list[dict]:
             continue
         if target.startswith(("http://", "https://", "atlas://")):
             continue
+        if str(item.get("kind") or item.get("role") or "").strip() == "derived_from" and target.endswith(".raw.md"):
+            from ..core.provenance import raw_edges
+
+            if raw_edges(root, rel(root, path), {"relates_to": [item]})[0].resolved is not None:
+                continue
         cand = (root / target).resolve()
         if not cand.exists():
             issues.append(

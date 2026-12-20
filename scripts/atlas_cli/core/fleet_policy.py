@@ -315,9 +315,11 @@ def _verified_cache(cache: dict[str, Any], pinned: str | None, require_header: b
     """The cached policy re-derived from its stored bytes, or None when it cannot be authenticated.
 
     The digest is recomputed exactly as on the live path and must equal both the
-    stored digest and any digest pinned by the binding; the ``policy`` field is
-    never trusted on its own. Caches without stored bytes (older format) fail.
+    stored digest and the digest pinned by the binding; the ``policy`` field is
+    never trusted on its own. Unpinned caches and older formats fail closed.
     """
+    if not pinned:
+        return None
     encoded, stored, fmt = cache.get("document"), cache.get("digest"), cache.get("format")
     if not isinstance(encoded, str) or not isinstance(stored, str) or fmt not in ("json", "yaml"):
         return None
@@ -326,7 +328,7 @@ def _verified_cache(cache: dict[str, Any], pinned: str | None, require_header: b
     except (binascii.Error, ValueError, UnicodeEncodeError):
         return None
     recomputed = _digest(data)
-    if recomputed != stored or (pinned and recomputed != pinned):
+    if recomputed != stored or recomputed != pinned:
         return None
     try:
         doc = _parse_document(data, fmt)

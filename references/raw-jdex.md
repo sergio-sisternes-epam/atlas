@@ -17,3 +17,8 @@ references and redirects. For JDex, assess with `jdex compliance` and
 approve and apply the plan before publication. Respect the current fleet policy
 and confidentiality boundary. Use `jdex archive` for archival rather than
 manually moving or closing IDs. Run compile and address critical findings.
+
+During a policy outage, a checkout-local cache is usable only when the host
+binding pins its digest. An unpinned binding becomes policy-unknown, even
+within the 0.14.0 contract's last-known-good window; the cached digest alone
+cannot authenticate checkout-controlled content.

@@ -127,11 +127,13 @@ class CacheAuthentication(PolicyCase):
         self.assertIsNone(state.policy)
         self.assertIsNotNone(state.unknown_reason)
 
-    def test_unpinned_binding_ignores_tampered_policy_field(self):
+    def test_unpinned_binding_rejects_self_consistent_forgery(self):
         cache = self._prime_then_outage(str(self.source))
-        self._edit(cache, policy=self._unmanaged(cache))
+        forged = json.dumps(self._unmanaged(cache)).encode()
+        self._edit(cache, document=base64.b64encode(forged).decode(), digest="sha256:" + hashlib.sha256(forged).hexdigest())
         state = fleet_policy.load_state(STORE_ID, str(self.source), self.root, LATER_DT)
-        self.assertEqual(state.classification, "managed")
+        self.assertIsNone(state.policy)
+        self.assertIsNotNone(state.unknown_reason)
 
     def test_old_format_cache_degrades_to_policy_unknown(self):
         self._bind(self.digest)
@@ -155,9 +157,11 @@ class CacheAuthentication(PolicyCase):
     def test_yaml_source_round_trips_through_cache(self):
         ysrc = self.tmp / "policy" / "fleet-policy.yaml"
         ysrc.write_text(yaml.safe_dump(policy_doc([entry("managed")])), encoding="utf-8")
-        self.assertEqual(fleet_policy.load_state(STORE_ID, str(ysrc), self.root, NOW_DT).source, "live")
+        self.source = ysrc
+        self._bind("sha256:" + hashlib.sha256(ysrc.read_bytes()).hexdigest())
+        self.assertEqual(fleet_policy.load_state(STORE_ID, None, self.root, NOW_DT).source, "live")
         ysrc.unlink()
-        state = fleet_policy.load_state(STORE_ID, str(ysrc), self.root, LATER_DT)
+        state = fleet_policy.load_state(STORE_ID, None, self.root, LATER_DT)
         self.assertEqual((state.source, state.classification), ("cache", "managed"))
 
 

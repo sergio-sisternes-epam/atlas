@@ -262,9 +262,22 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
         rec = recs.get(str(adm.get("receipt_id") or ""))
         if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
             raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
+        caps = effective(schema)["raw"]
+        checks = raw.check_envelope_fields(env, caps) + raw.check_payloads(r, env, False, raw.RawReport(), rec, caps)
+        integrity = [msg for _, severity, msg in checks if severity == "critical"]
+        if integrity:
+            raise EvidenceError(4, integrity[0])
         text, why = raw.representation_text(r, env, verify_lfs=True)
         if text is None:
             raise EvidenceError(5 if why and "hydrated" in why else 4, str(why))
+        if env.representation == "none" and raw.sha256_tag(text) != (env.meta.get("extraction") or {}).get("content_hash"):
+            raise EvidenceError(4, "extraction payload hash does not match extraction.content_hash")
+        if env.representation in ("extracted", "none"):
+            extraction = rec.data.get("extraction")
+            if not isinstance(extraction, dict) or extraction.get("byte_size") != len(text):
+                raise EvidenceError(4, "extraction size does not match the target receipt")
+        if not raw.utf8_ok(text):
+            raise EvidenceError(4, "evidence text is not valid UTF-8")
         lr = _parse_range(lines, "lines")
         pr = _parse_range(pages, "pages")
         if lr is None and pr is None:

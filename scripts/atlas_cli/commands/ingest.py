@@ -30,7 +30,7 @@ import yaml
 
 from ..core import gitcmd, raw, receipts
 from ..core.capabilities import effective
-from ..core.paths import has_symlink_component, join_under, store_root
+from ..core.paths import has_symlink_component, join_under, regular_file, store_root
 from ..core.schema import load_schema, staging_dir_name
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
@@ -85,9 +85,11 @@ def _preflight(root: Path) -> dict[str, Any]:
     return schema
 
 
-def _find_duplicate(root: Path, content_hash: str, domain: str | None) -> str | None:
+def _find_duplicate(root: Path, content_hash: str, domain: str | None, staging: str) -> str | None:
     envelopes, _ = raw.iter_raw_files(root)
     for rel in envelopes:
+        if Path(rel).is_relative_to(Path(staging)):
+            continue
         try:
             env = raw.read_envelope(root, rel)
         except OSError:
@@ -208,12 +210,23 @@ def _run_admission(
     return payload
 
 
+def _safe_bundle_file(bundle: Path, rel: str) -> Path:
+    path = join_under(bundle, rel)
+    if path is None or has_symlink_component(bundle, rel) or not regular_file(path):
+        raise IngestError(4, "ADM-RECEIPT-INVALID", f"unsafe bundle path {rel}")
+    return path
+
+
 def _bundle_files(bundle: Path) -> tuple[str, str, list[str]]:
     """(envelope rel, receipt rel, pointer rels) found in an admitted bundle directory."""
+    if has_symlink_component(bundle, raw.RECEIPTS_DIR):
+        raise IngestError(4, "ADM-RECEIPT-INVALID", "bundle receipts directory crosses a symlink")
     envs, ptrs = raw.iter_raw_files(bundle)
     recs = sorted(p.relative_to(bundle).as_posix() for p in (bundle / raw.RECEIPTS_DIR).rglob("*.receipt.json")) if (bundle / raw.RECEIPTS_DIR).is_dir() else []
     if len(envs) != 1 or len(recs) != 1:
         raise IngestError(4, "ADM-RECEIPT-MISSING", f"bundle must hold exactly one envelope and one receipt (found {len(envs)} and {len(recs)})")
+    for rel in [*envs, *recs, *ptrs]:
+        _safe_bundle_file(bundle, rel)
     return envs[0], recs[0], ptrs
 
 
@@ -225,9 +238,36 @@ def _lfs_source(bundle: Path, oid: str, extra_objects: Path | None) -> Path | No
     if extra_objects is not None:
         cands += [extra_objects / oid[:2] / oid[2:4] / oid, extra_objects / oid]
     for c in cands:
-        if c.is_file():
+        base = bundle if c.is_relative_to(bundle) else extra_objects
+        if base is not None and not has_symlink_component(base, c.relative_to(base).as_posix()) and regular_file(c):
             return c
     return None
+
+
+def _lfs_object_shared(root: Path, oid: str) -> bool:
+    """Keep an object if any other worktree or Git history references it."""
+    worktrees = gitcmd.git(root, "worktree", "list", "--porcelain", check=False)
+    if worktrees.returncode != 0 or sum(line.startswith(b"worktree ") for line in worktrees.stdout.splitlines()) != 1:
+        return True
+    proc = gitcmd.git(root, "lfs", "ls-files", "--all", "--long", check=False)
+    if proc.returncode != 0:
+        return True
+    if any(line.startswith(oid + " ") for line in proc.stdout.decode("utf-8", "replace").splitlines()):
+        return True
+    errors: list[OSError] = []
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=errors.append):
+        dirs[:] = [d for d in dirs if d != ".git" and not (Path(directory) / d).is_symlink()]
+        for name in files:
+            path = Path(directory) / name
+            try:
+                if regular_file(path):
+                    with path.open("rb") as source:
+                        prefix = source.read(1024)
+                    if prefix.startswith(b"version https://git-lfs.github.com/spec/v1\n") and b"oid sha256:" + oid.encode("ascii") in prefix:
+                        return True
+            except OSError:
+                return True
+    return bool(errors)
 
 
 def run(
@@ -363,7 +403,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                     raise IngestError(2, "usage", f"--{key.replace('_', '-')} is required for admission")
             data = src.read_bytes()
             source_hash = raw.sha256_tag(data)
-            dup = _find_duplicate(r, source_hash, domain)
+            dup = _find_duplicate(r, source_hash, domain, str(staging))
             if dup:
                 return _dedup(r, schema, dup, source_hash, o, as_json)
             day = o["date"] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
@@ -407,15 +447,15 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         env = raw.read_envelope(src_root, env_rel)
         if env.error:
             raise IngestError(4, "frontmatter", f"admitted envelope invalid: {env.error}")
-        dup = _find_duplicate(r, env.content_hash, domain)
+        dup = _find_duplicate(r, env.content_hash, domain, str(staging))
         if dup:
             return _dedup(r, schema, dup, env.content_hash, o, as_json)
         overrides = {"title": o["title"], "origin": o["origin"], "description": o["description"]}
-        rewritten = (src_root / env_rel).read_bytes()
+        rewritten = _safe_bundle_file(src_root, env_rel).read_bytes()
         if any(v is not None for v in overrides.values()):
             rewritten = _rewrite_frontmatter(rewritten, overrides)
         env = raw.parse_envelope(env_rel, rewritten)
-        receipt_data = json.loads((src_root / rec_rel).read_text(encoding="utf-8"))
+        receipt_data = json.loads(_safe_bundle_file(src_root, rec_rel).read_text(encoding="utf-8"))
 
         # Verification in the private workspace (fail closed).
         problems: list[str] = []
@@ -438,6 +478,9 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         rmap = {str(receipt_data.get("receipt_id")): raw.Receipt(rec_rel, receipt_data, 0)}
         for code, sev, msg in raw.check_receipt(env, rmap, schema):
             problems.append(f"{code}: {msg}")
+        for code, sev, msg in raw.check_payloads(src_root, env, False, raw.RawReport(), rmap[str(receipt_data.get("receipt_id"))], caps):
+            if sev == "critical":
+                problems.append(f"{code}: {msg}")
         signers = o["allowed_signers"] or os.environ.get(SIGNERS_ENV)
         signature_verified = False
         if signers:
@@ -447,7 +490,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             signature_verified = ok
         objects: list[tuple[str, Path, str, int]] = []
         for prel in ptr_rels:
-            ptr = raw.parse_lfs_pointer((src_root / prel).read_bytes())
+            ptr = raw.parse_lfs_pointer(_safe_bundle_file(src_root, prel).read_bytes())
             if ptr is None:
                 problems.append(f"RAW-PAYLOAD-MISSING: {prel} is not an LFS pointer")
                 continue
@@ -473,19 +516,25 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
 
         # Publish into the store (envelope, pointers, receipt, local LFS objects).
         written: list[Path] = []
+        created_objects: dict[str, tuple[Path, int]] = {}
         link_snapshot = _snapshot_link(r, o["link"]) if o["link"] else None
         try:
             for prel, obj, oid, _size in objects:
                 dest = gitcmd.lfs_object_path(r, oid)
                 assert dest is not None
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                if not dest.exists():
-                    shutil.copyfile(obj, dest)
+                try:
+                    with dest.open("xb") as target:
+                        created_objects[oid] = (dest, os.fstat(target.fileno()).st_ino)
+                        with obj.open("rb") as source_file:
+                            shutil.copyfileobj(source_file, target)
+                except FileExistsError:
+                    pass
                 p = r / prel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 with p.open("xb") as target:
                     written.append(p)
-                    with (src_root / prel).open("rb") as source_file:
+                    with _safe_bundle_file(src_root, prel).open("rb") as source_file:
                         shutil.copyfileobj(source_file, target)
             p = r / env_rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -496,7 +545,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             p.parent.mkdir(parents=True, exist_ok=True)
             with p.open("xb") as target:
                 written.append(p)
-                with (src_root / rec_rel).open("rb") as source_file:
+                with _safe_bundle_file(src_root, rec_rel).open("rb") as source_file:
                     shutil.copyfileobj(source_file, target)
             linked = False
             if o["link"]:
@@ -519,6 +568,9 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                 _restore_link(r, o["link"], link_snapshot)
             if written and gitcmd.is_repo(r):
                 gitcmd.git(r, "reset", "-q", "--", *[str(x.relative_to(r)) for x in written], check=False)
+            for oid, (obj, inode) in created_objects.items():
+                if obj.exists() and obj.stat().st_ino == inode and not _lfs_object_shared(r, oid):
+                    obj.unlink()
             raise
         payload = {
             "ok": True,

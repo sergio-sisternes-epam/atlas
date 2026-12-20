@@ -238,6 +238,9 @@ def build_plan(
             inbox.append({"src": src, "to": f"{ac}.01", "reason": str(row.get("reason") or "uncertain placement")})
         else:
             ref = str(row.get("id") or "")
+            if sum(1 for i in reg.ids() if i.id == ref) > 1:
+                blockers.append({"code": "PLAN-UNVERIFIED-DEPENDENCY", "detail": f"{src}: ID {ref} is registered in more than one system; pass <SYS>.{ref}"})
+                continue
             ident = reg.find(ref)
             if ident is None:
                 blockers.append({"code": "PLAN-UNVERIFIED-DEPENDENCY", "detail": f"{src}: ID {ref or '?'} is not registered in the JDex"})
@@ -700,11 +703,17 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
 
 
 def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: bool, now: str | None, as_json: bool) -> int:
+    from ..core.schema_upgrade import acquire_store_lock
+
     r = store_root(root)
     payload: dict[str, Any] = {"ok": False, "dry_run": dry_run}
     lock = None
-    base = gitcmd.head_commit(r)
     try:
+        try:
+            lock = acquire_store_lock(r, "jdex-rollback")
+        except FileExistsError as e:
+            raise JdexCmdError(5, "store writer lock is busy") from e
+        base = gitcmd.head_commit(r)
         mid = _receipt_id(receipt)
         when = fleet_policy.parse_now(now)
         branch = f"atlas-migration/{mid}"
@@ -745,12 +754,6 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
             payload["ok"] = True
             _emit(payload, as_json, "migrate --rollback")
             return 0
-        from ..core.schema_upgrade import acquire_store_lock
-
-        try:
-            lock = acquire_store_lock(r, "jdex-rollback")
-        except FileExistsError as e:
-            raise JdexCmdError(5, "store writer lock is busy") from e
         if has_symlink_component(r, rollback_rel):
             raise JdexCmdError(4, "rollback receipt crosses a symlink")
         try:

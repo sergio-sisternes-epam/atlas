@@ -1,5 +1,6 @@
 """Focused regressions for the fourth PR 84 review pass."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -9,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from atlas_cli.commands import evidence, jdex_cmd, mv
-from atlas_cli.core import eligibility, index_location, jdex, provenance, raw, redirects
+from atlas_cli.commands import evidence, ingest, jdex_cmd, mv
+from atlas_cli.core import eligibility, gitcmd, index_location, jdex, provenance, raw, redirects, schema_upgrade
 from atlas_cli.core.schema_upgrade import acquire_store_lock, release_store_lock
 from test_pr84_round3_jdex import _two_system_registry
 from v015_testlib import (
@@ -22,6 +23,7 @@ from v015_testlib import (
     contract,
     derived_page,
     git,
+    lfs_pointer,
     make_store,
     page,
     set_contract,
@@ -201,6 +203,162 @@ def test_rollback_rejects_dangling_receipt_symlink(tmp_path):
     code, result = atlas_json("jdex", "migrate", "--rollback", mid, "--root", str(root))
     assert code == 4 and "symlink" in result["error"]
     assert link.is_symlink() and not outside.exists() and git(root, "rev-parse", "HEAD") == head
+
+
+def test_selector_rejects_tampered_inline_representations(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    for representation in ("verbatim", "extracted"):
+        cap = synthetic_capture(root, "notes", representation, b"approved\n", representation=representation,
+                                payload=b"original" if representation == "extracted" else None,
+                                extraction=b"approved\n" if representation == "extracted" else None)
+        code, result = atlas_json("evidence", "selector", cap["envelope"], "--lines", "1", "--root", str(root))
+        assert code == 0, result
+        path = root / cap["envelope"]
+        path.write_bytes(path.read_bytes().replace(b"approved\n", b"modified\n"))
+        code, result = atlas_json("evidence", "selector", cap["envelope"], "--lines", "1", "--root", str(root))
+        assert code == 4 and "edge" not in result, result
+
+
+def test_selector_rejects_wrong_receipt_extraction_size(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    for representation in ("extracted", "none"):
+        cap = synthetic_capture(root, "notes", representation, b"", representation=representation,
+                                payload=b"source", extraction=b"approved\n")
+        receipt = root / cap["receipt"]
+        data = json.loads(receipt.read_text())
+        data["extraction"]["byte_size"] += 1
+        receipt.write_text(json.dumps(data))
+        code, result = atlas_json("evidence", "selector", cap["envelope"], "--lines", "1", "--root", str(root))
+        assert code == 4 and "edge" not in result, result
+
+
+def test_compile_accepts_page_relative_raw_relation(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    cap = synthetic_capture(root, "notes", "capture", b"content\n")
+    derived_page(root, "notes/derived.md", Path(cap["envelope"]).name, cap["content_hash"])
+    write(root, "notes/index.md", "# Notes\n\n- [Alpha](alpha.md)\n- [Derived](derived.md)\n")
+    commit_all(root, "page-relative relation")
+    code, result = atlas_json("compile", "--root", str(root))
+    assert code == 0, result["critical"]
+
+
+def test_ingest_ignores_configured_staging_duplicates(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    schema = contract(root)
+    schema["structure"]["staging_dir"] = "drafts/nested"
+    set_contract(root, schema)
+    staged = synthetic_capture(root, "drafts/nested", "capture", b"same\n")
+    bundle = tmp_path / "bundle"
+    cap = synthetic_capture(bundle, "notes", "capture", b"same\n")
+    code, result = atlas_json("ingest", "--root", str(root), "--bundle", str(bundle), "--no-commit")
+    assert code == 0 and not result["deduplicated"], result
+    assert result["envelope"] == cap["envelope"] != staged["envelope"]
+
+
+def test_ingest_rejects_symlinked_bundle_files(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    for key in ("envelope", "receipt", "payload"):
+        bundle = tmp_path / ("bundle-" + key)
+        bundle.mkdir()
+        git(bundle, "init", "-q")
+        cap = synthetic_capture(bundle, "notes", key, b"", representation="none", payload=b"source")
+        target = bundle / cap[key]
+        outside = tmp_path / ("outside-" + key)
+        target.rename(outside)
+        target.symlink_to(outside)
+        code, result = atlas_json("ingest", "--root", str(root), "--bundle", str(bundle), "--no-commit")
+        assert code == 4 and not result["ok"], result
+        assert not (root / cap["envelope"]).exists()
+
+
+def test_ingest_checks_pointer_receipt_before_publishing(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    git(bundle, "init", "-q")
+    cap = synthetic_capture(bundle, "notes", "capture", b"", representation="none", payload=b"source", extraction=b"extract")
+    receipt = bundle / cap["receipt"]
+    data = json.loads(receipt.read_text())
+    data["payloads"][1]["byte_size"] += 1
+    receipt.write_text(json.dumps(data))
+    code, result = atlas_json("ingest", "--root", str(root), "--bundle", str(bundle), "--no-commit")
+    assert code == 4 and not result["ok"], result
+    for content in (b"source", b"extract"):
+        assert not gitcmd.lfs_object_path(root, hashlib.sha256(content).hexdigest()).exists()
+
+
+def test_ingest_failure_cleans_new_but_preserves_shared_lfs_objects(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    git(bundle, "init", "-q")
+    cap = synthetic_capture(bundle, "notes", "capture", b"", representation="none", payload=b"source", extraction=b"extract")
+    opts = {"bundle": str(bundle), "link": None, "no_commit": True, "as_json": True, "lfs_objects": None,
+            "title": None, "origin": None, "description": None, "allowed_signers": None}
+    shared = gitcmd.lfs_object_path(root, hashlib.sha256(b"source").hexdigest())
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    shared.write_bytes(b"source")
+    new = gitcmd.lfs_object_path(root, hashlib.sha256(b"extract").hexdigest())
+    with patch.object(raw, "validate_store", side_effect=OSError("synthetic post-write failure")), \
+         unittest.TestCase().assertRaises(OSError):
+        ingest._run(root, None, **opts)
+    assert shared.read_bytes() == b"source"
+    assert not new.exists()
+    assert not (root / cap["envelope"]).exists()
+
+
+def test_ingest_failure_preserves_new_object_if_referenced(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    git(bundle, "init", "-q")
+    synthetic_capture(bundle, "notes", "capture", b"", representation="none", payload=b"source")
+    obj = gitcmd.lfs_object_path(root, hashlib.sha256(b"source").hexdigest())
+    opts = {"bundle": str(bundle), "link": None, "no_commit": True, "as_json": True, "lfs_objects": None,
+            "title": None, "origin": None, "description": None, "allowed_signers": None}
+
+    def fail_after_reference(*args, **kwargs):
+        pointer = lfs_pointer(b"source").replace(b"oid sha256:", b"ext-0-custom " + b"x" * 150 + b"\noid sha256:")
+        write(root, "notes/other.raw.blob", pointer)
+        raise OSError("synthetic post-write failure")
+
+    with patch.object(raw, "validate_store", side_effect=fail_after_reference), \
+         unittest.TestCase().assertRaises(OSError):
+        ingest._run(root, None, **opts)
+    assert obj.read_bytes() == b"source"
+
+
+def test_migration_plan_rejects_ambiguous_bare_id(tmp_path):
+    root = make_store(tmp_path)
+    draft = write(tmp_path, "jdex.md", _two_system_registry())
+    mapping = write(tmp_path, "mapping.jsonl", json.dumps({"src": "notes/alpha.md", "id": "10.11"}) + "\n")
+    args = ("jdex", "migrate", "--dry-run", "--root", str(root), "--jdex", str(draft), "--mapping", str(mapping), "--out", str(tmp_path / "plans"), "--now", NOW)
+    _, plan = atlas_json(*args)
+    assert any("more than one system" in item["detail"] for item in plan["blockers"]), plan
+    mapping.write_text(json.dumps({"src": "notes/alpha.md", "id": "B02.10.11"}) + "\n")
+    _, plan = atlas_json(*args)
+    assert not plan["blockers"] and plan["moves"][0]["to"].startswith("B02/"), plan
+
+
+def test_rollback_preserves_commit_made_before_lock(tmp_path):
+    root = make_store(tmp_path)
+    git(root, "tag", "baseline")
+    mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"
+    write(root, f".atlas/jdex-migration/{mid}.json", json.dumps({"baseline_tag": "baseline", "moves": []}))
+    commit_all(root, "migration receipt")
+    real_acquire = schema_upgrade.acquire_store_lock
+    latest = []
+
+    def competing_writer(path, purpose):
+        write(root, "concurrent.txt", "survives\n")
+        latest.append(commit_all(root, "concurrent writer"))
+        return real_acquire(path, purpose)
+
+    with patch.object(schema_upgrade, "acquire_store_lock", side_effect=competing_writer), \
+         patch.object(mv, "_compile_exit", return_value=(2, [{"id": "synthetic", "path": "", "msg": "failure"}])):
+        assert jdex_cmd.migrate_rollback(mid, str(root), False, False, NOW, True) == 4
+    assert git(root, "rev-parse", "HEAD") == latest[0]
+    assert (root / "concurrent.txt").read_text() == "survives\n"
 
 
 if __name__ == "__main__":

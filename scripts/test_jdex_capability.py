@@ -8,6 +8,7 @@ new-store JDex rule (B18) effective 2027-02-12.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -144,10 +145,14 @@ class DecisionTable(PolicyCase):
 
     def test_last_known_good_cache_within_14_days(self) -> None:
         pol = self.policy(policy_doc([entry()]))
-        self.decide(self.root, pol, "2027-01-01T00:00:00Z")
+        xdg = self.tmp / "xdg"
+        digest = "sha256:" + hashlib.sha256(Path(pol).read_bytes()).hexdigest()
+        write(xdg, "atlas/fleet-policy.binding.json", json.dumps({"source": pol, "digest": digest}))
+        env = {"XDG_CONFIG_HOME": str(xdg)}
+        self.decide(self.root, None, "2027-01-01T00:00:00Z", env=env)
         Path(pol).unlink()
-        self.assertEqual(self.decide(self.root, pol, "2027-01-14T00:00:00Z")[1], ["JDEX-MIGRATION-PENDING"])
-        self.assertEqual(self.decide(self.root, pol, "2027-01-16T00:00:00Z")[1], ["JDEX-POLICY-UNKNOWN"])
+        self.assertEqual(self.decide(self.root, None, "2027-01-14T00:00:00Z", env=env)[1], ["JDEX-MIGRATION-PENDING"])
+        self.assertEqual(self.decide(self.root, None, "2027-01-16T00:00:00Z", env=env)[1], ["JDEX-POLICY-UNKNOWN"])
         self.assertEqual(status(self.root), "", "the policy cache must stay out of commits")
 
     def test_binding_precedence_env_and_host(self) -> None:
@@ -524,9 +529,13 @@ class Migration(PolicyCase):
         self.assertEqual(code, 6, result)
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
         policy = self.policy(policy_doc([entry()]))
-        atlas_json("jdex", "compliance", "--root", str(self.root), "--fleet-policy", policy, "--now", NOW)
+        xdg = self.tmp / "xdg"
+        digest = "sha256:" + hashlib.sha256(Path(policy).read_bytes()).hexdigest()
+        write(xdg, "atlas/fleet-policy.binding.json", json.dumps({"source": policy, "digest": digest}))
+        env = {"XDG_CONFIG_HOME": str(xdg)}
+        atlas_json("jdex", "compliance", "--root", str(self.root), "--now", NOW, env=env)
         Path(policy).unlink()
-        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--fleet-policy", policy, "--now", NOW)
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--now", NOW, env=env)
         self.assertEqual(code, 6, result)
         self.assertIn("current authoritative policy", result["error"])
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
