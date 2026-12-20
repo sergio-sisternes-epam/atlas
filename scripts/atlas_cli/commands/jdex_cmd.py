@@ -172,7 +172,6 @@ def build_plan(
             code, payload = jdex._run_checker(checker, ["check-index", str(p)])
             if code != 0:
                 raise JdexCmdError(2, f"check-index failed: {payload.get('error') or payload.get('findings')}")
-    reg_digest = "sha256:" + hashlib.sha256(reg_text.encode("utf-8")).hexdigest()
     files = set(gitcmd.tracked_files(root))
     atlas_id = store_key
     inbound_refs = xref.inbound(root, atlas_id) if atlas_id else []
@@ -257,6 +256,13 @@ def build_plan(
                     dst = f"{id_dir}/{posixpath.basename(src)}"
             if row.get("legacy") or ident.legacy:
                 legacy_units.append({"src": src, "id": ident.id, "legacy": True})
+                if not ident.legacy:
+                    try:
+                        reg_text = _update_registry_entry(reg_text, reg, ident, {"legacy": "true"}, {"legacy": True})
+                    except JdexCmdError:
+                        blockers.append({"code": "PLAN-UNVERIFIED-DEPENDENCY", "detail": f"{src}: cannot mark {ident.id} legacy in the JDex registry"})
+                        continue
+                    ident.legacy = True
         if src == dst:
             continue  # already in place (idempotence)
         if dst in targets or (root / dst).exists() or redirects.path_problem(dst):
@@ -289,6 +295,8 @@ def build_plan(
     for r in inbound_refs:
         if any(r.target_path == s or r.target_path.startswith(s + "/") for s in moved_prefixes):
             consumers[r.store] = consumers.get(r.store, 0) + 1
+    # Digest the planned registry (legacy marks included): --apply writes exactly these bytes.
+    reg_digest = "sha256:" + hashlib.sha256(reg_text.encode("utf-8")).hexdigest()
     already = reg_text == store_text and effective(schema)["jdex"]["enabled"]
     plan: dict[str, Any] = {
         "plan_version": 1,
@@ -882,6 +890,20 @@ def _find_checkouts(base: Path, depth: int = 3) -> dict[str, Path]:
     return found
 
 
+def _inventory_row_problem(s: Any) -> str | None:
+    """Why an inventory row is malformed (validated before any checkout discovery), or None."""
+    if not isinstance(s, dict):
+        return "must be an object"
+    if not isinstance(s.get("store_key"), str) or not s["store_key"].strip():
+        return "has no store_key"
+    miss = [k for k in fleet_policy.STORE_REQUIRED if s.get(k) is None]
+    if miss:
+        return f"missing {', '.join(miss)}"
+    if s.get("management_classification") not in fleet_policy.CLASSIFICATIONS:
+        return "management_classification is invalid"
+    return None
+
+
 def compliance(root: str | None, fleet: str | None, checkouts: str | None, fleet_policy_src: str | None, now: str | None, attest: bool, fleet_compliance: bool, as_json: bool) -> int:
     try:
         when = fleet_policy.parse_now(now)
@@ -904,9 +926,10 @@ def compliance(root: str | None, fleet: str | None, checkouts: str | None, fleet
         if not isinstance(stores, list):
             _emit({"ok": False, "error": "inventory must be a mapping with a 'stores' list"}, as_json, "compliance")
             return 3
-        bad = [i for i, s in enumerate(stores) if not isinstance(s, dict) or not isinstance(s.get("store_key"), str) or not s["store_key"].strip()]
-        if bad:
-            _emit({"ok": False, "error": f"inventory stores[{bad[0]}] has no store_key", "invalid_rows": bad}, as_json, "compliance")
+        problems = [(i, p) for i, p in ((i, _inventory_row_problem(s)) for i, s in enumerate(stores)) if p]
+        if problems:
+            i, why = problems[0]
+            _emit({"ok": False, "error": f"inventory stores[{i}] {why}", "invalid_rows": [n for n, _ in problems]}, as_json, "compliance")
             return 3
         found = _find_checkouts(Path(checkouts))
         policy_src = fleet_policy_src or str(Path(fleet).resolve())
@@ -1055,9 +1078,11 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
 # ---------------------------------------------------------------- archive
 
 
-def _set_registry_status(text: str, ident: str, closed: str) -> str:
+def _set_registry_fields(text: str, ident: str, fields: dict[str, str]) -> list[str]:
+    """Every candidate rewrite of a ``- id: <ident>`` entry with ``fields`` set (one per matching line)."""
     lines = text.splitlines(keepends=True)
     pat = re.compile(r"^(\s*)-\s*id:\s*['\"]?" + re.escape(ident) + r"['\"]?\s*$")
+    out_texts: list[str] = []
     for i, line in enumerate(lines):
         m = pat.match(line.rstrip("\n"))
         if not m:
@@ -1065,24 +1090,46 @@ def _set_registry_status(text: str, ident: str, closed: str) -> str:
         indent = m.group(1) + "  "
         j = i + 1
         out = lines[: i + 1]
-        seen_status = seen_closed = False
+        seen: set[str] = set()
         while j < len(lines) and lines[j].startswith(indent) and not lines[j].lstrip().startswith("- "):
             key = lines[j].strip().split(":", 1)[0]
-            if key == "status":
-                out.append(f"{indent}status: closed\n")
-                seen_status = True
-            elif key == "closed":
-                out.append(f'{indent}closed: "{closed}"\n')
-                seen_closed = True
+            if key in fields:
+                out.append(f"{indent}{key}: {fields[key]}\n")
+                seen.add(key)
             else:
                 out.append(lines[j])
             j += 1
-        if not seen_status:
-            out.append(f"{indent}status: closed\n")
-        if not seen_closed:
-            out.append(f'{indent}closed: "{closed}"\n')
-        return "".join(out + lines[j:])
-    raise JdexCmdError(3, f"ID {ident} not found as a '- id:' entry in the registry")
+        out.extend(f"{indent}{k}: {v}\n" for k, v in fields.items() if k not in seen)
+        out_texts.append("".join(out + lines[j:]))
+    return out_texts
+
+
+def _update_registry_entry(text: str, reg: jdex.Registry, target: jdex.JdexId, fields: dict[str, str], expect: dict[str, Any]) -> str:
+    """Rewrite exactly the registry entry for ``target`` (scoped by system and category).
+
+    A bare ``- id:`` line can repeat across systems, so each candidate rewrite is
+    re-parsed and accepted only when ``target`` alone changed as ``expect``s.
+    """
+    before = reg.ids()
+    pos = next((n for n, i in enumerate(before) if i is target), None)
+    if pos is None:
+        raise JdexCmdError(3, f"ID {target.id} is not registered")
+    for cand in _set_registry_fields(text, target.id, fields):
+        try:
+            after = jdex.parse_registry_text(cand).ids()
+        except jdex.JdexError:
+            continue
+        if len(after) != len(before):
+            continue
+        want = [vars(i) for i in before]
+        want[pos] = {**want[pos], **expect}
+        if [vars(i) for i in after] == want:
+            return cand
+    raise JdexCmdError(3, f"ID {target.id} not found as a '- id:' entry in the registry")
+
+
+def _set_registry_status(text: str, reg: jdex.Registry, target: jdex.JdexId, closed: str) -> str:
+    return _update_registry_entry(text, reg, target, {"status": "closed", "closed": f'"{closed}"'}, {"status": "closed", "closed": closed})
 
 
 def archive(target: str | None, root: str | None, close_id: str | None, year: str | None, now: str | None, no_commit: bool, dry_run: bool, as_json: bool) -> int:
@@ -1112,11 +1159,13 @@ def archive(target: str | None, root: str | None, close_id: str | None, year: st
             ident = reg.find(close_id)
             if ident is None:
                 raise JdexCmdError(3, f"ID {close_id} is not registered")
+            if sum(1 for i in reg.ids() if i.id == close_id) > 1:
+                raise JdexCmdError(3, f"ID {close_id} is registered in more than one system; pass <SYS>.{close_id}")
             if ident.status == "closed":
                 raise JdexCmdError(3, f"ID {close_id} is already closed")
             reg_rel = jdex.registry_rel(schema)
             text = (r / reg_rel).read_text(encoding="utf-8")
-            new_text = _set_registry_status(text, ident.id, _today(when))
+            new_text = _set_registry_status(text, reg, ident, _today(when))
             jdex.parse_registry_text(new_text)
             payload = {"ok": True, "scope": "whole_id_closure", "id": ident.id, "closed": _today(when), "path_churn": 0, "dry_run": dry_run, "commit": None}
             if not dry_run:

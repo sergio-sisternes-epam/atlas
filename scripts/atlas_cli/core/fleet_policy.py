@@ -7,6 +7,8 @@ configuration can make a store stricter, never exempt it.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import datetime as dt
 import hashlib
 import json
@@ -118,6 +120,11 @@ def resolve_binding(flag: str | None) -> Binding | None:
 
 
 def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, Any]]:
+    data, doc, _fmt = _load_source(source, project)
+    return data, doc
+
+
+def _load_source(source: str, project: Path | None) -> tuple[bytes, dict[str, Any], str]:
     if source.startswith("atlas://"):
         from .identity import IdentityError, parse_pointer
         from .mesh_scope import MeshScopeError, STATUS_OK, decode_path, discover, members
@@ -145,8 +152,17 @@ def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, 
         data = path.read_bytes()
     except OSError as e:
         raise PolicyError(f"policy source unreadable: {e}") from e
+    fmt = _document_format(path)
+    return data, _parse_document(data, fmt), fmt
+
+
+def _document_format(path: Path) -> str:
+    return "yaml" if path.suffix in (".yaml", ".yml") else "json"
+
+
+def _parse_document(data: bytes, fmt: str) -> dict[str, Any]:
     try:
-        if path.suffix in (".yaml", ".yml"):
+        if fmt == "yaml":
             doc = yaml.safe_load(data.decode("utf-8"))
         else:
             doc = json.loads(data.decode("utf-8"))
@@ -154,7 +170,11 @@ def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, 
         raise PolicyError(f"policy source unparseable: {e}") from e
     if not isinstance(doc, dict):
         raise PolicyError("policy document must be an object")
-    return data, _normalise(doc)
+    return _normalise(doc)
+
+
+def _digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 def _normalise(doc: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +187,20 @@ def validate_document(doc: dict[str, Any], require_header: bool = True) -> str |
     missing = [k for k in fields if k not in doc]
     if missing:
         return f"policy document missing {', '.join(missing)}"
+    namespaces = doc.get("namespaces")
+    if not isinstance(namespaces, list):
+        return "policy namespaces must be a list"
+    for i, ns in enumerate(namespaces):
+        if not isinstance(ns, dict) or not isinstance(ns.get("prefix"), str) or not isinstance(ns.get("complete", False), bool):
+            return f"namespaces[{i}] must be an object with a string prefix and a boolean complete"
+    rule = doc.get("new_store_rule")
+    if not isinstance(rule, dict):
+        return "policy new_store_rule must be an object"
+    if rule.get("effective_from") is not None:
+        try:
+            parse_instant(str(rule["effective_from"]))
+        except ValueError:
+            return "policy new_store_rule.effective_from is not a date"
     if not isinstance(doc.get("stores"), list):
         return "policy stores must be a list"
     for i, s in enumerate(doc["stores"]):
@@ -237,19 +271,70 @@ def _exclude_cache(project: Path) -> None:
         pass
 
 
-def _write_cache(project: Path, doc: dict[str, Any], digest: str, now: dt.datetime, source: str) -> None:
+def _write_cache(project: Path, doc: dict[str, Any], data: bytes, fmt: str, now: dt.datetime, source: str) -> None:
     path = _cache_path(project, str(doc.get("issuer") or "unknown"))
     if _cache_unsafe(project, path.parent.name, path.name):
         return
     _exclude_cache(project)
+    record = {
+        "cached_at": now.astimezone(dt.timezone.utc).isoformat(),
+        "digest": _digest(data),
+        "source": source,
+        "format": fmt,
+        "document": base64.b64encode(data).decode("ascii"),
+        "policy": doc,
+    }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"cached_at": now.astimezone(dt.timezone.utc).isoformat(), "digest": digest, "source": source, "policy": doc}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     except OSError:
         pass
+
+
+def _tracked_caches(project: Path) -> set[str] | None:
+    """Cache files committed to the checkout (never trusted), or None when that cannot be established."""
+    from . import gitcmd
+
+    try:
+        proc = gitcmd.git(project, "ls-files", "-z", "--full-name", "--", "/".join(CACHE_DIR), check=False)
+        top = gitcmd.git(project, "rev-parse", "--show-toplevel", check=False)
+    except gitcmd.GitError:
+        return None
+    if proc.returncode != 0 or top.returncode != 0:
+        # Not a git checkout: nothing can be committed.
+        return set()
+    base = Path(top.stdout.decode("utf-8", "surrogateescape").strip())
+    out = set()
+    for rel in proc.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if rel:
+            out.add(str((base / rel).resolve()))
+    return out
+
+
+def _verified_cache(cache: dict[str, Any], pinned: str | None, require_header: bool) -> dict[str, Any] | None:
+    """The cached policy re-derived from its stored bytes, or None when it cannot be authenticated.
+
+    The digest is recomputed exactly as on the live path and must equal both the
+    stored digest and any digest pinned by the binding; the ``policy`` field is
+    never trusted on its own. Caches without stored bytes (older format) fail.
+    """
+    encoded, stored, fmt = cache.get("document"), cache.get("digest"), cache.get("format")
+    if not isinstance(encoded, str) or not isinstance(stored, str) or fmt not in ("json", "yaml"):
+        return None
+    try:
+        data = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return None
+    recomputed = _digest(data)
+    if recomputed != stored or (pinned and recomputed != pinned):
+        return None
+    try:
+        doc = _parse_document(data, fmt)
+    except PolicyError:
+        return None
+    if validate_document(doc, require_header):
+        return None
+    return doc
 
 
 def _read_caches(project: Path) -> list[dict[str, Any]]:
@@ -257,8 +342,11 @@ def _read_caches(project: Path) -> list[dict[str, Any]]:
     out = []
     if _cache_unsafe(project) or not base.is_dir():
         return out
+    tracked = _tracked_caches(project)
+    if tracked is None:
+        return out
     for p in sorted(base.glob(f"*/{CACHE_FILE}")):
-        if _cache_unsafe(project, p.parent.name, p.name):
+        if _cache_unsafe(project, p.parent.name, p.name) or str(p.resolve()) in tracked:
             continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -270,7 +358,8 @@ def _read_caches(project: Path) -> list[dict[str, Any]]:
 
 
 def _namespace_complete(doc: dict[str, Any], store_key: str) -> bool:
-    for ns in doc.get("namespaces") or []:
+    namespaces = doc.get("namespaces")
+    for ns in namespaces if isinstance(namespaces, list) else []:
         if isinstance(ns, dict) and ns.get("complete") is True and store_key.startswith(str(ns.get("prefix") or "\0")):
             return True
     return False
@@ -309,15 +398,15 @@ def load_state(
         state.unknown_reason = "host policy binding file is unreadable"
     else:
         try:
-            data, doc = _load_document(binding.source, project)
-            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+            data, doc, fmt = _load_source(binding.source, project)
+            digest = _digest(data)
             problem = validate_document(doc, require_header)
             if problem:
                 raise PolicyError(problem)
             if binding.digest and binding.digest != digest:
                 raise PolicyError("policy digest does not match the binding")
             state.policy, state.digest, state.source = doc, digest, "live"
-            _write_cache(project, doc, digest, now, _cache_source(binding.source))
+            _write_cache(project, doc, data, fmt, now, _cache_source(binding.source))
         except PolicyError as e:
             state.notes.append(str(e))
             doc = None
@@ -329,10 +418,11 @@ def load_state(
                 except ValueError:
                     continue
                 if (now - cached_at).total_seconds() <= CACHE_MAX_AGE_DAYS * 86400:
-                    if binding.digest and cache.get("digest") != binding.digest:
+                    verified = _verified_cache(cache, binding.digest, require_header)
+                    if verified is None:
                         continue
-                    doc = cache["policy"]
-                    state.policy, state.digest, state.source = doc, cache.get("digest"), "cache"
+                    doc = verified
+                    state.policy, state.digest, state.source = doc, cache["digest"], "cache"
                     break
             if doc is None:
                 state.unknown_reason = f"policy unavailable ({e}) and no last-known-good cache within {CACHE_MAX_AGE_DAYS} days"

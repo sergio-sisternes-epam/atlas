@@ -536,6 +536,14 @@ def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> t
     return data, None
 
 
+def utf8_ok(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _stream_sha256(path: Path) -> tuple[str, int]:
     h = hashlib.sha256()
     size = 0
@@ -619,6 +627,8 @@ def check_envelope_fields(env: Envelope, limits: dict[str, Any]) -> list[tuple[s
             out.append(("RAW-HASH-MISMATCH", "critical", "sha256(inline body) != extraction.content_hash"))
     elif rep == "none" and env.body:
         out.append(("RAW-HASH-MISMATCH", "critical", "representation none requires an empty body"))
+    if not utf8_ok(env.body):
+        out.append(("frontmatter", "critical", "raw envelope body must be valid UTF-8 (bytes are stored exactly as admitted)"))
     return out
 
 
@@ -772,6 +782,9 @@ def validate_store(
     caps = effective(schema)["raw"]
     envelopes, payloads = iter_raw_files(root)
     if not envelopes and not payloads and not caps["enabled"]:
+        # Published raw history still binds: deleting every raw file must not hide RAW-MUTATED.
+        for path, msg in mutation_problems(root):
+            report.add(finding("RAW-MUTATED", "critical", path, msg, store_key))
         return report
 
     def add(code: str, severity: str, path: str, msg: str) -> None:
@@ -824,6 +837,8 @@ def validate_store(
                     ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
                 if ptr is None:
                     add("RAW-PAYLOAD-MISSING", "critical", p, "payload blob is not a Git LFS pointer")
+                elif ptr[1] > MAX_OBJECT_BYTES:
+                    add("RAW-OVERSIZE", "critical", p, f"payload pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap")
             add("RAW-ORPHAN", "warning", p, "payload blob is not referenced by any envelope in its folder")
     for path, msg in mutation_problems(root):
         add("RAW-MUTATED", "critical", path, msg)

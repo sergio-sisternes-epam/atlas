@@ -20,7 +20,7 @@ import yaml
 
 from ..core import eligibility, gitcmd, provenance, raw, receipts
 from ..core.capabilities import effective
-from ..core.paths import store_root
+from ..core.paths import regular_file, store_root
 from ..core.schema import load_schema
 
 HARD_MAX_ENV = "ATLAS_EVIDENCE_HARD_MAX_TOKENS"
@@ -158,9 +158,18 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
     if not e.target_hash or e.target_hash != env.content_hash:
         raise EvidenceError(4, "edge target_hash does not match the envelope content_hash")
     caps = effective(schema)["raw"]
-    integrity = [m for code, sev, m in raw.check_envelope_fields(env, caps) if code == "RAW-HASH-MISMATCH"]
+    integrity = [m for code, sev, m in raw.check_envelope_fields(env, caps) if code == "RAW-HASH-MISMATCH" or "UTF-8" in m]
     if integrity:
         raise EvidenceError(4, integrity[0])
+    if env.representation == "none":
+        # Extraction text is only evidence when the receipt itself approved it (role, path, size, hash).
+        extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else {}
+        rext = rec.data.get("extraction") if isinstance(rec.data.get("extraction"), dict) else {}
+        if not extraction.get("content_hash") or rext.get("content_hash") != extraction.get("content_hash"):
+            raise EvidenceError(4, "extraction is not bound by the target receipt")
+        bindings = [m for _c, sev, m in raw.check_payloads(r, env, False, raw.RawReport(), rec, caps) if sev == "critical"]
+        if bindings:
+            raise EvidenceError(4, f"payload binding: {bindings[0]}")
     text, why = raw.representation_text(r, env, verify_lfs=True)
     if text is None and why and "not hydrated" in why:
         if not fetch:
@@ -174,6 +183,8 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
         extraction = env.meta.get("extraction") or {}
         if raw.sha256_tag(text) != extraction.get("content_hash"):
             raise EvidenceError(4, "extraction payload hash does not match extraction.content_hash")
+    if not raw.utf8_ok(text):
+        raise EvidenceError(4, "evidence text is not valid UTF-8")
     sel = dict(e.selector or {})
     try:
         start, end, chosen = provenance.validate_selector(env, text, sel)
@@ -304,6 +315,12 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
     rec = recs.get(str(adm.get("receipt_id") or ""))
     findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_payloads(r, env, True, report, rec, caps)]
     findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_receipt(env, recs, schema)]
+    if rec is not None:
+        if not raw.receipt_location_matches(r, env, rec):
+            findings.append({"code": "RAW-RECEIPT-MISSING", "severity": "critical", "msg": "receipt artifact_path does not name this envelope directly or through a redirect"})
+        errs = receipts.schema_errors(rec.data)
+        if errs:
+            findings.append({"code": "RAW-RECEIPT-MISSING", "severity": "critical", "msg": "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3])})
     receipt_info: dict[str, Any] | None = None
     if rec is not None:
         receipt_info = {
@@ -323,7 +340,11 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
                 findings.append({"code": code, "severity": "critical", "msg": msg})
     payloads = []
     for prel in report.payload_paths:
-        ptr = raw.parse_lfs_pointer((r / prel).read_bytes()) if (r / prel).is_file() else None
+        if raw.unsafe_path(r, prel) or not regular_file(r / prel):
+            payloads.append({"path": prel, "oid": None, "size": None, "hydrated": False})
+            continue
+        with (r / prel).open("rb") as pointer_file:
+            ptr = raw.parse_lfs_pointer(pointer_file.read(raw.MAX_POINTER_BYTES))
         obj = gitcmd.lfs_object_path(r, ptr[0]) if ptr else None
         payloads.append({"path": prel, "oid": ptr[0] if ptr else None, "size": ptr[1] if ptr else None, "hydrated": bool(obj and obj.is_file())})
     critical = [f for f in findings if f["severity"] == "critical"]
