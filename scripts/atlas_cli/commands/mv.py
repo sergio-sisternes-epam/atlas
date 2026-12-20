@@ -22,7 +22,7 @@ from typing import Any
 
 from ..core import gitcmd, raw, redirects, xref
 from ..core.capabilities import effective
-from ..core.paths import store_root
+from ..core.paths import has_symlink_component, store_root
 from ..core.schema import load_schema
 
 RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json", ".gitattributes", ".gitignore"})
@@ -86,7 +86,7 @@ def _check_path(root: Path, p: str, label: str) -> None:
 
 def _store_files(root: Path) -> list[str]:
     files = gitcmd.tracked_files(root)
-    return sorted(f for f in files if (root / f).is_file() or (root / f).is_symlink())
+    return sorted(f for f in files if has_symlink_component(root, f) or (root / f).is_file())
 
 
 def _payload_owners(root: Path, files: list[str]) -> dict[str, list[str]]:
@@ -235,10 +235,14 @@ def plan_move(
             raise MvError(3, f"<src> {src} is not tracked; commit it first")
         moved = [src]
     mapping = {f: dst + f[len(src) :] for f in moved}
+    for f in moved:
+        _check_path(root, f, "<src>")
+    safe_files = [f for f in files if not has_symlink_component(root, f)]
     # Exclusive raw payloads travel with their envelope (same-folder rule).
-    owners = _payload_owners(root, files)
-    for f in list(moved):
-        if not f.endswith(".raw.md"):
+    owners = _payload_owners(root, safe_files)
+    for f in moved:
+        new_folder = posixpath.dirname(mapping[f])
+        if not f.endswith(".raw.md") or posixpath.dirname(f) == new_folder:
             continue
         env = raw.read_envelope(root, f)
         for value in (env.meta.get("payload"), (env.meta.get("extraction") or {}).get("payload") if isinstance(env.meta.get("extraction"), dict) else None):
@@ -248,13 +252,14 @@ def plan_move(
             others = [o for o in owners.get(prel, []) if o not in mapping]
             if others:
                 raise MvError(3, f"payload {prel} is shared with {others[0]}; shared raw stays at its canonical home")
-            new_folder = posixpath.dirname(mapping[f])
             mapping[prel] = posixpath.join(new_folder, posixpath.basename(prel)) if new_folder else posixpath.basename(prel)
     if not is_dir and src.endswith(".raw.blob"):
         own = owners.get(src, [])
         if own:
             raise MvError(3, f"payload {src} moves only with its envelope {own[0]}")
     for old, new in mapping.items():
+        _check_path(root, old, "<src>")
+        _check_path(root, new, "<dst>")
         if (root / new).exists():
             raise MvError(3, f"destination {new} already exists")
         plan.moves.append(
@@ -269,7 +274,7 @@ def plan_move(
     # Rewrites over every mutable, non-raw Markdown page.
     file_set = set(files)
     mapf = _mapper(mapping, src, dst)
-    for f in files:
+    for f in safe_files:
         if not f.endswith(".md") or f.endswith(".raw.md"):
             continue
         new_page = mapping.get(f, f)
@@ -283,7 +288,7 @@ def plan_move(
             plan.rewrite_counts[new_page] = n
     # Destination folders that gain concept pages get an index.md (index_md_present).
     new_indexes: dict[str, list[str]] = {}
-    for old_path, new_path in mapping.items():
+    for new_path in mapping.values():
         if not new_path.endswith(".md") or new_path.endswith(".raw.md") or posixpath.basename(new_path) == "index.md":
             continue
         folder = posixpath.dirname(new_path)
@@ -292,6 +297,8 @@ def plan_move(
             continue
         new_indexes.setdefault(idx, []).append(posixpath.basename(new_path))
     for idx, names in sorted(new_indexes.items()):
+        if has_symlink_component(root, idx):
+            raise MvError(3, f"index destination {idx} crosses a symlink", "REDIRECT-ESCAPE")
         title = posixpath.basename(posixpath.dirname(idx)) or "Index"
         lines = "".join(f"- [{posixpath.splitext(n)[0]}]({'<' + n + '>' if ' ' in n else n})\n" for n in sorted(names))
         plan.rewrites[idx] = f"# {title}\n\n{lines}"
@@ -348,7 +355,12 @@ def _restore_base(root: Path, base: str | None, created: list[str]) -> None:
 def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redirects, *, no_commit: bool, message: str, validate: bool = True, fleet_policy: str | None = None, now: str | None = None) -> str | None:
     """Apply a plan in the working tree; returns the commit or None (staged). Raises MvError(4)."""
     base = plan.base_revision
-    created: list[str] = [m["to"] for m in plan.moves] + [redirects.REDIRECTS_FILE]
+    if plan.redirect_appended and has_symlink_component(root, redirects.REDIRECTS_FILE):
+        raise MvError(3, f"{redirects.REDIRECTS_FILE} crosses a symlink", "REDIRECT-MALFORMED")
+    created = [m["to"] for m in plan.moves]
+    created.extend(page for page in plan.rewrites if not (root / page).exists())
+    if plan.redirect_appended and not (root / redirects.REDIRECTS_FILE).exists():
+        created.append(redirects.REDIRECTS_FILE)
     pre_code, _ = _compile_exit(root, fleet_policy, now) if validate else (0, [])
     try:
         for m in plan.moves:
@@ -367,7 +379,10 @@ def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redir
             (root / page).write_text(text, encoding="utf-8")
         staged = set(plan.rewrites)
         if plan.redirect_appended:
-            redirects.save(root, red)
+            try:
+                redirects.save(root, red)
+            except redirects.RedirectError as e:
+                raise MvError(4, str(e), "REDIRECT-MALFORMED") from e
             staged.add(redirects.REDIRECTS_FILE)
         if staged:
             gitcmd.git(root, "add", "--", *sorted(staged))

@@ -12,6 +12,7 @@ from typing import Any
 import yaml
 
 from .capabilities import finding
+from .paths import has_symlink_component
 
 REDIRECTS_FILE = ".atlas/redirects.yaml"
 REASONS = ("archived", "jdex-migration", "renamed", "restored", "migration-rollback")
@@ -57,6 +58,8 @@ def path_problem(value: Any) -> str | None:
 
 
 def load(root: Path) -> tuple[Redirects | None, str | None]:
+    if has_symlink_component(Path(root), REDIRECTS_FILE):
+        return None, f"{REDIRECTS_FILE} crosses a symlink"
     path = Path(root) / REDIRECTS_FILE
     if not path.is_file():
         return None, None
@@ -88,6 +91,8 @@ def dump(red: Redirects) -> str:
 
 
 def save(root: Path, red: Redirects) -> None:
+    if has_symlink_component(Path(root), REDIRECTS_FILE):
+        raise RedirectError(f"{REDIRECTS_FILE} crosses a symlink")
     path = Path(root) / REDIRECTS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dump(red), encoding="utf-8")
@@ -110,8 +115,6 @@ def _step(mapping: dict[str, str], path: str) -> str | None:
 
 
 def _safe_path(root: Path, path: str) -> bool:
-    from .paths import has_symlink_component
-
     return not path_problem(path) and not has_symlink_component(Path(root), path)
 
 

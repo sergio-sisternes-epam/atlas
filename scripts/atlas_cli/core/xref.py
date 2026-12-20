@@ -33,6 +33,8 @@ def members(root: Path) -> list[tuple[str, Path]]:
 
 
 def refs_in(store_root: Path, store_id: str) -> list[Ref]:
+    from .mesh_scope import decode_path
+
     out: list[Ref] = []
     base = Path(store_root)
     paths = []
@@ -54,7 +56,7 @@ def refs_in(store_root: Path, store_id: str) -> list[Ref]:
                 ptr = parse_pointer(raw)
             except IdentityError:
                 continue
-            out.append(Ref(store_id, path.relative_to(base).as_posix(), ptr.atlas_id, ptr.in_store))
+            out.append(Ref(store_id, path.relative_to(base).as_posix(), ptr.atlas_id, decode_path(ptr.in_store)))
     return out
 
 

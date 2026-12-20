@@ -31,7 +31,7 @@ import yaml
 from ..core import gitcmd, raw, receipts
 from ..core.capabilities import effective
 from ..core.paths import has_symlink_component, join_under, store_root
-from ..core.schema import load_schema
+from ..core.schema import load_schema, staging_dir_name
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 ADMISSION_ENV = "ATLAS_RAW_ADMISSION_CMD"
@@ -295,6 +295,7 @@ def run(
 def _run(r: Path, source: str | None, **o: Any) -> int:
     as_json = o["as_json"]
     schema = _preflight(r)
+    staging = Path(staging_dir_name(schema))
     caps = effective(schema)["raw"]
     domain = caps.get("security_domain")
     store_key = str(schema.get("atlas_id") or "")
@@ -334,6 +335,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             folder = o["folder"].strip("/")
             if ".." in folder.split("/") or folder.startswith((".", "staging")):
                 raise IngestError(2, "usage", "--folder must be a store-relative content folder")
+            if Path(folder).is_relative_to(staging):
+                raise IngestError(2, "usage", "--folder must not be inside the configured staging directory")
             cmd = admission_command(o["admission_cmd"])
             if cmd is None:
                 raise IngestError(5, "ADM-INTERNAL", f"no admission available: pass --admission-cmd, set {ADMISSION_ENV}, or install atlas-raw-admission (or use --bundle)")
@@ -377,6 +380,12 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             src_root = workspace
             extra_objects = None
 
+        destinations = [env_rel, rec_rel, *ptr_rels]
+        for dest_rel in destinations:
+            dest = join_under(r, dest_rel)
+            if dest is not None and dest.is_relative_to(r / staging):
+                raise IngestError(4, "usage", f"staging destination {dest_rel} is not allowed")
+
         env = raw.read_envelope(src_root, env_rel)
         if env.error:
             raise IngestError(4, "frontmatter", f"admitted envelope invalid: {env.error}")
@@ -395,7 +404,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         for code, sev, msg in raw.check_envelope_fields(env, caps):
             if sev == "critical":
                 problems.append(f"{code}: {msg}")
-        for dest_rel in [env_rel, rec_rel, *ptr_rels]:
+        for dest_rel in destinations:
             dest = join_under(r, dest_rel)
             if dest is None or has_symlink_component(r, dest_rel):
                 problems.append(f"unsafe destination {dest_rel}")

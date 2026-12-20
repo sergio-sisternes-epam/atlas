@@ -25,6 +25,7 @@ import yaml
 
 from . import gitcmd
 from .capabilities import effective, finding
+from .paths import has_symlink_component, join_under
 from .schema import skill_root
 
 JDEX_PROFILE = "0.1.1"
@@ -138,6 +139,8 @@ def parse_registry_text(text: str) -> Registry:
         if not isinstance(s, dict):
             raise JdexError("a system must be a mapping")
         code = s.get("sys")
+        if code is not None and (not isinstance(code, str) or not re.fullmatch(r"[A-Z][0-9]{2}", code)):
+            raise JdexError("system 'sys' must be an uppercase letter followed by two digits")
         for c in s.get("categories") or []:
             if not isinstance(c, dict) or "ac" not in c:
                 raise JdexError("a category must be a mapping with 'ac'")
@@ -164,16 +167,19 @@ def registry_rel(schema: dict[str, Any] | None) -> str:
     return str(effective(schema)["jdex"]["registry"])
 
 
-def load_registry(root: Path, schema: dict[str, Any] | None) -> tuple[Registry | None, str | None]:
-    from .paths import has_symlink_component, join_under
+def registry_path(root: Path, rel: str) -> Path:
+    path = join_under(root, rel)
+    if path is None or path == root or has_symlink_component(root, rel):
+        raise JdexError(f"JDex registry {rel} must be a non-symlink path inside the store")
+    return path
 
+
+def load_registry(root: Path, schema: dict[str, Any] | None) -> tuple[Registry | None, str | None]:
     rel = registry_rel(schema)
-    if join_under(Path(root), rel) is None or has_symlink_component(Path(root), rel):
-        return None, f"JDex registry {rel} must be a non-symlink path inside the store"
-    path = Path(root) / registry_rel(schema)
-    if not path.is_file():
-        return None, f"JDex registry {registry_rel(schema)} is missing"
     try:
+        path = registry_path(Path(root), rel)
+        if not path.is_file():
+            return None, f"JDex registry {rel} is missing"
         return parse_registry_text(path.read_text(encoding="utf-8")), None
     except (JdexError, OSError, UnicodeDecodeError) as e:
         return None, str(e)
@@ -181,23 +187,30 @@ def load_registry(root: Path, schema: dict[str, Any] | None) -> tuple[Registry |
 
 def _top_dirs(root: Path) -> list[str]:
     try:
-        return sorted(d for d in os.listdir(root) if (Path(root) / d).is_dir() and d not in RESERVED_DIRS)
+        return sorted(
+            d for d in os.listdir(root)
+            if d not in RESERVED_DIRS and not has_symlink_component(root, d) and (root / d).is_dir()
+        )
     except OSError:
         return []
 
 
-def system_root(root: Path, reg: Registry, sys_code: str | None) -> str:
-    if not sys_code:
+def system_root(root: Path, reg: Registry, sys_code: str | None) -> str | None:
+    if sys_code is None:
         return ""
+    if not re.fullmatch(r"[A-Z][0-9]{2}", sys_code):
+        return None
     for d in _top_dirs(root):
         m = SYS_RE.match(d)
         if m and m.group(1) == sys_code:
             return d
-    return sys_code
+    return None if has_symlink_component(root, sys_code) else sys_code
 
 
 def category_folder(root: Path, reg: Registry, cat: Category) -> str | None:
     base = system_root(root, reg, cat.sys)
+    if base is None:
+        return None
     where = Path(root) / base if base else Path(root)
     try:
         names = sorted(os.listdir(where))
@@ -205,8 +218,9 @@ def category_folder(root: Path, reg: Registry, cat: Category) -> str | None:
         return None
     for d in names:
         m = CAT_RE.match(d)
-        if m and m.group(1) == cat.ac and (where / d).is_dir():
-            return f"{base}/{d}" if base else d
+        rel = f"{base}/{d}" if base else d
+        if m and m.group(1) == cat.ac and not has_symlink_component(root, rel) and (where / d).is_dir():
+            return rel
     return None
 
 
@@ -223,8 +237,9 @@ def id_folder(root: Path, reg: Registry, ident: JdexId) -> str | None:
         return None
     for d in names:
         m = ID_RE.match(d)
-        if m and f"{m.group(1)}.{m.group(2)}" == ident.id and (Path(root) / cfolder / d).is_dir():
-            return f"{cfolder}/{d}"
+        rel = f"{cfolder}/{d}"
+        if m and f"{m.group(1)}.{m.group(2)}" == ident.id and not has_symlink_component(root, rel) and (root / rel).is_dir():
+            return rel
     return None
 
 
@@ -242,7 +257,7 @@ def expected_id_folder(reg: Registry, ident: JdexId, root: Path | None = None) -
             return f"{cfolder}/{ident.id} {ident.name}"
     base = ident.sys or ""
     if base and root is not None:
-        base = system_root(root, reg, ident.sys)
+        base = system_root(root, reg, ident.sys) or base
     return "/".join(p for p in (base, cname, f"{ident.id} {ident.name}") if p)
 
 
@@ -363,12 +378,29 @@ def find_checker() -> Path | None:
 
 
 def _run_checker(checker: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
-    proc = subprocess.run([sys.executable, str(checker), *args], capture_output=True, text=True, timeout=120)
+    command = args[0]
     try:
-        payload = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
-    except (json.JSONDecodeError, IndexError):
-        payload = {"error": (proc.stderr or proc.stdout)[:300]}
-    return proc.returncode, payload if isinstance(payload, dict) else {}
+        proc = subprocess.run([sys.executable, str(checker), *args], check=False, capture_output=True, text=True, timeout=120)
+        lines = proc.stdout.strip().splitlines()
+        payload = json.loads(lines[-1]) if lines else None
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, json.JSONDecodeError):
+        return 2, {"error": f"{command} checker could not run or returned invalid JSON"}
+    key = "stale" if command == "inbox-age" else "findings"
+    rows = payload.get(key) if isinstance(payload, dict) else None
+    if proc.returncode not in (0, 1) or not isinstance(rows, list) or (proc.returncode == 1 and not rows):
+        return 2, {"error": f"{command} checker returned exit {proc.returncode} without a valid {key} result"}
+    for row in rows:
+        if not isinstance(row, dict):
+            return 2, {"error": f"{command} checker returned a malformed {key} row"}
+        valid = isinstance(row.get("path"), str) and bool(row["path"]) if key == "stale" else (
+            isinstance(row.get("code"), str) and bool(row["code"])
+            and row.get("severity") in ("error", "warning", "warn", "info")
+            and isinstance(row.get("message"), str)
+            and (row.get("path") is None or isinstance(row["path"], str))
+        )
+        if not valid:
+            return 2, {"error": f"{command} checker returned a malformed {key} row"}
+    return proc.returncode, payload
 
 
 def _map_jd(rows: list[dict[str, Any]], store_key: str | None, default_path: str) -> list[dict[str, Any]]:
@@ -433,7 +465,9 @@ def run_rules(
                 else:
                     findings += _map_jd(payload.get("findings") or [], store_key, reg_rel)
                 code, payload = _run_checker(checker, ["inbox-age", str(lst), "--jdex", str(reg_path), "--days", str(days), "--now", now_s])
-                stale = payload.get("stale") or []
+                if code == 2:
+                    findings.append(finding("JDEX-RULE", "critical", reg_rel, f"JD018: {payload.get('error')}", store_key, jd_code="JD018"))
+                stale = payload.get("stale", [])
                 info["inbox_stale"] = len(stale)
                 for s in stale:
                     findings.append(

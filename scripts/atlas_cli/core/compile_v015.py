@@ -36,12 +36,15 @@ class V015Result:
             self.info.append(f)
 
 
-def link_findings(root: Path, schema: dict[str, Any], migration_check: bool) -> list[dict[str, Any]]:
+def link_findings(
+    root: Path, schema: dict[str, Any], migration_check: bool, *, mesh_root: Path | None = None
+) -> list[dict[str, Any]]:
     """LINK-INTO-INBOX (always) and JDEX-LINK-UNRESOLVED (``--migration-check`` only)."""
     store_key = str(schema.get("atlas_id") or "")
     out: list[dict[str, Any]] = []
-    for ref in xref.inbound(root, store_key):
-        target = ref.target_path.split("#", 1)[0]
+    mesh_root = root if mesh_root is None else mesh_root
+    for ref in xref.inbound(mesh_root, store_key):
+        target = ref.target_path
         live = redirects.resolve_path(root, target)
         if jdex.is_inbox_path(target) or (live and jdex.is_inbox_path(live)):
             out.append(
@@ -77,8 +80,8 @@ def link_findings(root: Path, schema: dict[str, Any], migration_check: bool) -> 
                 )
             )
         if migration_check:
-            mroot = xref.member_root(root, ref.target_id)
-            if mroot is not None and redirects.resolve_path(mroot, ref.target_path.split("#", 1)[0]) is None:
+            mroot = xref.member_root(mesh_root, ref.target_id)
+            if mroot is not None and redirects.resolve_path(mroot, ref.target_path) is None:
                 out.append(
                     caps_core.finding(
                         "JDEX-LINK-UNRESOLVED",

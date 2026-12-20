@@ -777,6 +777,8 @@ def validate_store(
             add(code, sev, rel, msg)
         adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
         rec = receipts.get(str(adm.get("receipt_id") or ""))
+        if rec is not None and not receipt_location_matches(root, env, rec):
+            add("RAW-RECEIPT-MISSING", "critical", rel, "receipt artifact_path does not name this envelope directly or through a redirect")
         for code, sev, msg in check_payloads(root, env, verify_payloads, report, rec, caps):
             add(code, sev, rel, msg)
         for code, sev, msg in check_receipt(env, receipts, schema):

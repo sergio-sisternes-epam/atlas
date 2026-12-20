@@ -11,9 +11,29 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from atlas_cli.commands import evidence, ingest, jdex_cmd, validate
-from atlas_cli.core import eligibility, fleet_policy, gitcmd, jdex, raw, receipts, redirects, xref
-from v015_testlib import JDEX_CAP, NOW, TmpCase, atlas_json, commit_all, contract, derived_page, git, jdex_tree, make_store, page, set_contract, synthetic_capture, write
+from atlas_cli.commands import evidence, ingest, jdex_cmd, mv, validate
+from atlas_cli.core import eligibility, fleet_policy, gitcmd, jdex, provenance, raw, receipts, redirects, xref
+from atlas_cli.core.compile_v015 import link_findings
+from atlas_cli.core.mesh_scope import node_id
+from v015_testlib import (
+    JDEX_CAP,
+    NOW,
+    STORE_ID,
+    TmpCase,
+    atlas_json,
+    commit_all,
+    contract,
+    derived_page,
+    git,
+    jdex_tree,
+    make_store,
+    page,
+    registry_text,
+    set_contract,
+    status,
+    synthetic_capture,
+    write,
+)
 
 
 class ReviewRegressions(TmpCase):
@@ -132,6 +152,166 @@ class ReviewRegressions(TmpCase):
             self.assertIsNone(jdex.load_registry(root, schema)[0])
             findings, _ = jdex.run_rules(root, schema, now=dt.datetime.now(dt.timezone.utc))
             self.assertEqual(findings[0]["severity"], "critical")
+
+    def test_planner_guards_store_registry_even_with_external_draft(self):
+        root = make_store(self.tmp)
+        draft = write(self.tmp, "draft.md", registry_text())
+        (root / "registry.md").symlink_to(draft)
+        for path in ("../draft.md", str(draft), "registry.md"):
+            schema = contract(root)
+            schema["capabilities"]["jdex"] = {"registry": path}
+            for source in (None, str(draft)):
+                with self.subTest(path=path, draft=source), self.assertRaisesRegex(jdex_cmd.JdexCmdError, "non-symlink"):
+                    jdex_cmd.build_plan(root, schema, draft=source, mapping_path=None,
+                                        now=fleet_policy.parse_now(NOW), local_only=True, fleet_policy_src=None)
+
+    def test_apply_refuses_unsafe_registry_and_generated_index_paths(self):
+        root = make_store(self.tmp)
+        (root / "registry.md").symlink_to("missing.md")
+        for path in ("../draft.md", str(self.tmp / "draft.md"), "registry.md"):
+            with self.subTest(path=path), self.assertRaisesRegex(jdex_cmd.JdexCmdError, "non-symlink"):
+                jdex_cmd._stage_migration(root, {"migration_id": "test", "registry_path": path},
+                                          "steward", fleet_policy.parse_now(NOW), [], "tag", "branch")
+
+        (root / "registry.md").unlink()
+        reg = write(root, "registry.md", registry_text().replace("name: Projects", "name: Linked"))
+        write(root, "00 System/00.00 JDex/index.md", "# JDex\n")
+        write(root, "00 System/index.md", "# System\n")
+        linked = self.tmp / "linked"
+        linked.mkdir()
+        (root / "10 Linked").symlink_to(linked, target_is_directory=True)
+        with self.assertRaisesRegex(jdex_cmd.JdexCmdError, "JDex ID index.*symlink"):
+            jdex_cmd._stage_migration(root, {"migration_id": "test", "registry_path": reg.name},
+                                      "steward", fleet_policy.parse_now(NOW), [], "tag", "branch")
+        self.assertEqual(list(linked.iterdir()), [])
+
+    def test_id_discovery_does_not_enumerate_linked_systems_or_categories(self):
+        root = make_store(self.tmp)
+        text = registry_text().replace("- name: Store", '- name: Store\n    sys: A01')
+        reg = jdex.parse_registry_text(text)
+        ident = reg.find("10.11")
+        outside = self.tmp / "outside"
+        (outside / "10 Projects/10.11 Alpha").mkdir(parents=True)
+        (root / "A01").symlink_to(outside, target_is_directory=True)
+        self.assertIsNone(jdex.id_folder(root, reg, ident))
+        (root / "A01").unlink()
+        (root / "A01").mkdir()
+        (root / "A01/10 Projects").symlink_to(outside / "10 Projects", target_is_directory=True)
+        self.assertIsNone(jdex.id_folder(root, reg, ident))
+        with self.assertRaisesRegex(jdex.JdexError, "system 'sys'"):
+            jdex.parse_registry_text(text.replace("A01", "../outside"))
+
+    def test_checker_failures_are_critical_for_each_command(self):
+        root = make_store(self.tmp, jdex=dict(JDEX_CAP))
+        jdex_tree(root)
+        for command, output, exit_code in (
+            ("check-index", "", 1), ("check-index", "{}", 0),
+            ("check-tree", "not-json", 0), ("check-tree", '{"findings":[null]}', 0),
+            ("inbox-age", "", 2), ("inbox-age", '{"stale":"invalid"}', 0),
+        ):
+            with self.subTest(command=command, output=output):
+                checker = write(self.tmp, "checker.py", "import sys\n"
+                                f"if sys.argv[1] == {command!r}:\n"
+                                f"    print({output!r})\n    sys.exit({exit_code})\n"
+                                "print('{\"stale\":[]}' if sys.argv[1] == 'inbox-age' else '{\"findings\":[]}')\n")
+                with patch.object(jdex, "find_checker", return_value=checker):
+                    findings, _ = jdex.run_rules(root, contract(root), now=fleet_policy.parse_now(NOW))
+                self.assertEqual([(f["code"], f["severity"]) for f in findings], [("JDEX-RULE", "critical")])
+                self.assertIn(command, findings[0]["msg"])
+
+    def test_page_only_selector_refuses_invalid_page_maps(self):
+        root = make_store(self.tmp, raw=True)
+        capture = synthetic_capture(root, "notes", "pages", b"", representation="extracted", payload=b"pdf", extraction=b"one\ntwo\n")
+        env = raw.read_envelope(root, capture["envelope"])
+        selector = {"representation": "extracted", "page_start": 1, "page_end": 1}
+        row = {"page": 1, "line_start": 1, "line_end": 1}
+        for rows in ([dict(row, page=True)], [dict(row, line_start=-1)], [dict(row, line_end=3)],
+                     [dict(row, line_start=2)], [dict(row, line_end="1")], [row, row]):
+            with self.subTest(rows=rows), self.assertRaises(provenance.SelectorError):
+                env.meta["extraction"]["page_map"] = rows
+                provenance.line_range(env, b"one\ntwo\n", selector)
+
+    def test_compile_rejects_receipt_bound_to_a_different_artifact(self):
+        root = make_store(self.tmp, raw=True)
+        capture = synthetic_capture(root, "notes", "binding", b"body\n",
+                                    extra_receipt={"artifact_path": "notes/unrelated.raw.md"})
+        commit_all(root, "capture with mismatched receipt")
+        code, result = atlas_json("compile", "--root", str(root))
+        self.assertEqual(code, 2, result)
+        self.assertTrue(any(f["path"] == capture["envelope"] and "artifact_path" in f["msg"] for f in result["critical"]))
+
+    def test_ingest_refuses_configured_staging_in_both_modes(self):
+        root = make_store(self.tmp, raw=True)
+        schema = contract(root)
+        schema.setdefault("structure", {})["staging_dir"] = "pending"
+        set_contract(root, schema)
+        commit_all(root, "configure staging")
+        bundle = self.tmp / "bundle"
+        capture = synthetic_capture(bundle, "pending/nested", "capture", b"body\n")
+        code, result = atlas_json("ingest", "--root", str(root), "--bundle", str(bundle))
+        self.assertEqual(code, 4, result)
+        self.assertIn("staging destination", result["error"])
+        source = write(self.tmp, "source.txt", "body\n")
+        code, result = atlas_json("ingest", str(source), "--root", str(root), "--dir", "pending/nested", "--slug", "capture")
+        self.assertEqual(code, 2, result)
+        self.assertIn("configured staging directory", result["error"])
+        self.assertFalse((root / capture["envelope"]).exists())
+        self.assertEqual(status(root), "")
+
+    def test_move_excludes_linked_rewrite_inputs(self):
+        root = make_store(self.tmp)
+        original = "See [Alpha](alpha.md) for a local reference.\n"
+        linked = write(self.tmp, "link.md", original)
+        (root / "notes/link.md").symlink_to(linked)
+        commit_all(root, "tracked link")
+        plan, red = mv.plan_move(root, contract(root), "notes/alpha.md", "notes/moved.md", restore=False, reason="renamed", moved_at="2026-12-20")
+        self.assertNotIn("notes/link.md", plan.rewrites)
+        mv.execute(root, contract(root), plan, red, no_commit=False, message="move page", validate=False)
+        self.assertEqual(linked.read_text(), original)
+        self.assertTrue((root / "notes/link.md").is_symlink())
+
+    def test_move_refuses_linked_redirect_metadata(self):
+        root = make_store(self.tmp)
+        target = write(self.tmp, "redirects.yaml", "version: 1\nentries: []\n")
+        path = root / redirects.REDIRECTS_FILE
+        path.parent.mkdir(exist_ok=True)
+        path.symlink_to(target)
+        commit_all(root, "linked metadata")
+        self.assertIn("symlink", redirects.load(root)[1])
+        with self.assertRaisesRegex(redirects.RedirectError, "symlink"):
+            redirects.save(root, redirects.Redirects(1, []))
+        code, result = atlas_json("mv", "notes/alpha.md", "notes/moved.md", "--root", str(root))
+        self.assertEqual(code, 3, result)
+        self.assertEqual(result["code"], "REDIRECT-MALFORMED")
+        self.assertEqual(target.read_text(), "version: 1\nentries: []\n")
+        self.assertEqual(status(root), "")
+
+    def test_failed_move_removes_generated_index(self):
+        root = make_store(self.tmp)
+        plan, red = mv.plan_move(root, contract(root), "notes/alpha.md", "new/alpha.md", restore=False, reason="renamed", moved_at="2026-12-20")
+
+        def refuse_save(*args):
+            self.assertTrue((root / "new/index.md").is_file())
+            raise redirects.RedirectError("simulated metadata refusal")
+
+        with patch.object(redirects, "save", side_effect=refuse_save), self.assertRaisesRegex(mv.MvError, "simulated"):
+            mv.execute(root, contract(root), plan, red, no_commit=False, message="move page", validate=False)
+        self.assertFalse((root / "new").exists())
+        self.assertEqual(status(root), "")
+
+    def test_xref_decodes_paths_once_before_inbox_and_resolution_checks(self):
+        root = make_store(self.tmp)
+        other = make_store(self.tmp, "other", atlas_id="example.org/test-owner/other")
+        dest = "10 Projects/100%23 Plan.md"
+        write(other, dest, page("Plan"))
+        write(root, "notes/alpha.md", page("Links", body="\n".join((
+            node_id("example.org/test-owner/other", dest) + "#heading",
+            node_id("example.org/test-owner/other", "10 Projects/10.01 Inbox/item.md"),
+        ))))
+        with patch.object(xref, "members", return_value=[("example.org/test-owner/other", other)]):
+            findings = link_findings(root, {"atlas_id": STORE_ID}, migration_check=True)
+        self.assertEqual([f["code"] for f in findings], ["LINK-INTO-INBOX", "JDEX-LINK-UNRESOLVED"])
+        self.assertIn("Inbox/item.md", findings[1]["msg"])
 
     def test_unrelated_policy_cache_is_not_used(self):
         root = make_store(self.tmp)

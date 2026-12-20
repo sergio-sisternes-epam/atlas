@@ -8,6 +8,7 @@ Selectors address 1-based inclusive line ranges of the declared representation
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -152,17 +153,22 @@ def line_range(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, in
         for row in page_map:
             if not isinstance(row, dict):
                 raise SelectorError("extraction.page_map rows must be mappings")
-            try:
-                pages[int(row["page"])] = (int(row["line_start"]), int(row["line_end"]))
-            except (KeyError, TypeError, ValueError) as e:
-                raise SelectorError("extraction.page_map rows need page, line_start, line_end") from e
+            page, start, end = (row.get(key) for key in ("page", "line_start", "line_end"))
+            if any(type(value) is not int or value < 1 for value in (page, start, end)):
+                raise SelectorError("extraction.page_map needs positive integer page, line_start and line_end")
+            if page in pages or not start <= end <= total:
+                raise SelectorError("extraction.page_map needs unique pages and ordered, in-bounds line ranges")
+            pages[page] = (start, end)
+        ranges = [pages[page] for page in sorted(pages)]
+        if any(left[1] > right[0] for left, right in pairwise(ranges)):
+            raise SelectorError("extraction.page_map line ranges must follow page order")
         if pe > max(pages):
             raise SelectorError(f"page_end {pe} > page count {max(pages)}")
-        if ps not in pages or pe not in pages:
+        if sum(ps <= page <= pe for page in pages) != pe - ps + 1:
             raise SelectorError("page range not covered by extraction.page_map")
         lo, hi = pages[ps][0], pages[pe][1]
         if ls is None:
-            ls, le = lo, min(hi, total)
+            ls, le = lo, hi
         elif ls < lo or (le or 0) > hi:
             raise SelectorError(f"line range {ls}-{le} lies outside pages {ps}-{pe} (lines {lo}-{hi})")
     if ls is None:

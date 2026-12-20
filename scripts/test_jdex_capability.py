@@ -315,6 +315,18 @@ class AtlasMv(PolicyCase):
         code, out = atlas_json("compile", "--root", str(self.root), "--verify-payloads", "--now", NOW)
         self.assertEqual(code, 0, out["critical"])
 
+    def test_raw_rename_in_same_folder_leaves_payload_in_place(self) -> None:
+        src = self.rels["envelope"]
+        dst = src.replace("-cap-", "-renamed-")
+        payload = self.rels["payload"]
+        oid = git(self.root, "rev-parse", f"HEAD:{payload}")
+        code, data = self.mv(src, dst)
+        self.assertEqual(code, 0, data)
+        self.assertEqual([(m["from"], m["to"]) for m in data["moves"]], [(src, dst)])
+        self.assertEqual(git(self.root, "rev-parse", f"HEAD:{payload}"), oid)
+        code, result = atlas_json("compile", "--root", str(self.root), "--verify-payloads")
+        self.assertEqual(code, 0, result["critical"])
+
     def test_refusals(self) -> None:
         cases = [
             (("notes/alpha.md", "../escape.md"), 3),
@@ -497,6 +509,76 @@ class Migration(PolicyCase):
         self.assertEqual(code, 3)
         self.assertIn("base_revision", out["error"])
         self.assertEqual(git(self.root, "tag", "-l"), "")
+
+    def test_publish_refuses_edited_revision_without_redirects(self) -> None:
+        _, plan = self.plan()
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, applied)
+        base = git(self.root, "rev-parse", "HEAD")
+        staging = self.tmp / "edit-migration"
+        git(self.root, "worktree", "add", "-q", str(staging), applied["branch"])
+        git(staging, "rm", ".atlas/redirects.yaml")
+        commit_all(staging, "remove migration redirects")
+        git(self.root, "worktree", "remove", str(staging))
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))
+        self.assertEqual(code, 4, result)
+        self.assertIn("former address notes", result["error"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+        self.assertEqual(status(self.root), "")
+
+    def test_publish_checks_current_mesh_consumers_before_fast_forward(self) -> None:
+        _, plan = self.plan()
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, applied)
+        base = git(self.root, "rev-parse", "HEAD")
+        consumer_id = "example.org/test-owner/consumer"
+        consumer = make_store(self.tmp, "consumer", atlas_id=consumer_id)
+        write(consumer, "notes/alpha.md", page("Consumer", body=f"See atlas://{STORE_ID}/notes/missing.md for the newly referenced item."))
+        commit_all(consumer, "new consumer")
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": STORE_ID, "path": "store", "ref": "atlas"},
+            {"id": consumer_id, "path": "consumer", "ref": "atlas"},
+        ]}))
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))
+        self.assertEqual(code, 4, result)
+        self.assertIn("JDEX-LINK-UNRESOLVED", result["error"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
+        self.assertEqual(status(self.root), "")
+
+    def test_verify_requires_redirects_for_concept_only_migration(self) -> None:
+        self.root = make_store(self.tmp, "concept-store")
+        self.mapping.write_text(json.dumps({"src": "notes", "id": "10.11", "legacy": True}) + "\n")
+        _, plan = self.plan()
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, applied)
+        mid = plan["migration_id"]
+        code, pub = atlas_json("jdex", "migrate", "--publish", mid, "--root", str(self.root))
+        self.assertEqual(code, 0, pub)
+        git(self.root, "rm", ".atlas/redirects.yaml")
+        commit_all(self.root, "remove redirect metadata")
+        code, result = atlas_json("jdex", "verify", mid, "--root", str(self.root))
+        self.assertEqual(code, 4, result)
+        self.assertIn("former address notes cannot resolve without .atlas/redirects.yaml", result["problems"])
+
+    def test_rollback_restores_previous_migration_capability(self) -> None:
+        for _ in range(2):
+            code, plan = self.plan()
+            self.assertEqual(code, 0, plan)
+            code, applied = self.apply(plan["plan_path"])
+            self.assertEqual(code, 0, applied)
+            mid = plan["migration_id"]
+            code, pub = atlas_json("jdex", "migrate", "--publish", mid, "--root", str(self.root))
+            self.assertEqual(code, 0, pub)
+            if plan["moves"]:
+                original_jdex = contract(self.root)["capabilities"]["jdex"]
+        changed = contract(self.root)
+        changed["description"] = "A later unrelated store description"
+        set_contract(self.root, changed)
+        commit_all(self.root, "update description")
+        code, rb = atlas_json("jdex", "migrate", "--rollback", mid, "--root", str(self.root))
+        self.assertEqual(code, 0, rb)
+        self.assertEqual(contract(self.root)["capabilities"]["jdex"], original_jdex)
+        self.assertEqual(contract(self.root)["description"], changed["description"])
 
     def test_rollback_before_and_after_publication(self) -> None:
         code, plan = self.plan()
