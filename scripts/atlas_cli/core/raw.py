@@ -25,6 +25,7 @@ from .capabilities import (
     effective,
     finding,
 )
+from .paths import has_symlink_component, join_under, regular_file
 
 ENVELOPE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]{0,79}-[0-9a-f]{8}\.raw\.md$")
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -36,6 +37,8 @@ MAX_POINTER_BYTES = 200
 MAX_RECEIPT_BYTES = 8192
 MAX_OBJECT_BYTES = 2 * 1024**3
 RECEIPTS_DIR = ".atlas/receipts"
+UNSAFE_PATH = "must be a non-symlink path inside the store"
+DEFERRED = "deferred until payload verification"
 
 REQUIRED_FIELDS = (
     "type",
@@ -175,8 +178,15 @@ def parse_envelope(rel_path: str, data: bytes) -> Envelope:
     return env
 
 
+def unsafe_path(root: Path, rel_path: str) -> bool:
+    """True for an absolute/``..`` path or one crossing a symlink under ``root`` (``lstat`` only)."""
+    return join_under(Path(root), rel_path) is None or has_symlink_component(Path(root), rel_path)
+
+
 def read_envelope(root: Path, rel_path: str) -> Envelope:
-    return parse_envelope(rel_path, (root / rel_path).read_bytes())
+    if unsafe_path(root, rel_path):
+        return Envelope(path=rel_path, data=b"", error=f"raw envelope {UNSAFE_PATH}")
+    return parse_envelope(rel_path, (Path(root) / rel_path).read_bytes())
 
 
 def parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
@@ -274,12 +284,18 @@ def load_receipts(root: Path) -> tuple[dict[str, Receipt], list[dict[str, Any]]]
     base = Path(root) / RECEIPTS_DIR
     receipts: dict[str, Receipt] = {}
     problems: list[dict[str, Any]] = []
+    if has_symlink_component(Path(root), RECEIPTS_DIR):
+        problems.append({"path": RECEIPTS_DIR, "msg": f"receipts directory {UNSAFE_PATH}"})
+        return receipts, problems
     if not base.is_dir():
         return receipts, problems
     for path in sorted(base.rglob("*")):
-        if not path.is_file():
-            continue
         rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            problems.append({"path": rel, "msg": f"receipt path {UNSAFE_PATH}"})
+            continue
+        if not regular_file(path):
+            continue
         if path.name.endswith(".receipt.json.sig"):
             problems.append({"path": rel, "msg": "detached receipt signature sidecars are invalid in receipt_version 1"})
             continue
@@ -488,7 +504,8 @@ def _payload_rel(envelope_rel: str, value: Any) -> str | None:
 def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> tuple[bytes | None, str | None]:
     """Bytes of the declared representation (inline body or local extraction object).
 
-    Returns (bytes, None) or (None, reason). Never downloads.
+    Returns (bytes, None) or (None, reason). Never downloads. With ``verify_lfs``
+    false the extraction object is never opened: the reason names ``DEFERRED``.
     """
     rep = env.representation
     if rep in ("verbatim", "extracted"):
@@ -499,17 +516,22 @@ def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> t
     rel = _payload_rel(env.path, extraction.get("payload"))
     if rel is None:
         return None, "extraction.payload path is invalid"
+    if unsafe_path(root, rel):
+        return None, f"extraction payload {rel} {UNSAFE_PATH}"
     try:
-        ptr = parse_lfs_pointer((Path(root) / rel).read_bytes())
+        with (Path(root) / rel).open("rb") as pointer_file:
+            ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
     except OSError:
         return None, f"extraction payload {rel} missing"
     if ptr is None:
         return None, f"extraction payload {rel} is not an LFS pointer"
+    if not verify_lfs:
+        return None, f"extraction payload {rel} object check {DEFERRED}"
     obj = gitcmd.lfs_object_path(Path(root), ptr[0])
     if obj is None or not obj.is_file():
         return None, f"extraction payload {rel} is not hydrated"
     data = obj.read_bytes()
-    if verify_lfs and sha256_hex(data) != ptr[0]:
+    if sha256_hex(data) != ptr[0]:
         return None, f"extraction payload {rel} object is corrupt"
     return data, None
 
@@ -622,7 +644,10 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
             continue
         report.payload_paths.append(rel)
         p = Path(root) / rel
-        if not p.is_file():
+        if unsafe_path(root, rel):
+            out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel} {UNSAFE_PATH}"))
+            continue
+        if not regular_file(p):
             out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel} is absent"))
             continue
         with p.open("rb") as pointer_file:
@@ -636,7 +661,7 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
             role = "original" if label == "payload" else "extraction"
             name = Path(rel).name
             original_path = str(Path(str(receipt.data.get("artifact_path") or "")).parent / name)
-            items = [item for item in receipt.data.get("payloads") or [] if isinstance(item, dict) and item.get("role") == role and item.get("path") in (name, original_path)]
+            items = [item for item in _receipt_payloads(receipt.data) if item.get("role") == role and item.get("path") in (name, original_path)]
             if len(items) != 1 or items[0].get("byte_size") != size:
                 out.append(("RAW-HASH-MISMATCH", "critical", f"{label} pointer size or path does not match receipt payload"))
             ext = receipt.data.get("extraction")
@@ -663,6 +688,12 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
                 continue
             report.verified_payloads += 1
     return out
+
+
+def _receipt_payloads(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Mapping items of ``data["payloads"]``; empty for any malformed collection."""
+    items = data.get("payloads")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
 def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -698,10 +729,10 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     rext = r.get("extraction") if isinstance(r.get("extraction"), dict) else None
     if extraction and rext and rext.get("content_hash") != extraction.get("content_hash"):
         mismatches.append("extraction.content_hash")
-    for item in r.get("payloads") or []:
-        if not isinstance(item, dict):
-            mismatches.append("payloads")
-            continue
+    raw_payloads = r.get("payloads")
+    if raw_payloads is not None and not (isinstance(raw_payloads, list) and all(isinstance(item, dict) for item in raw_payloads)):
+        mismatches.append("payloads")
+    for item in _receipt_payloads(r):
         if item.get("role") == "original" and item.get("lfs_oid") != str(env.meta.get("content_hash") or "")[7:]:
             mismatches.append("payloads[original].lfs_oid")
         if item.get("role") == "extraction" and (not extraction or item.get("lfs_oid") != str(extraction.get("content_hash") or "")[7:]):
@@ -716,7 +747,7 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     if r.get("verdict") == "transformed" and env.meta.get("redaction") != "transformed":
         out.append(("RAW-REDACTION-UNDISCLOSED", "critical", f"receipt {rid} verdict transformed but envelope redaction is {env.meta.get('redaction')!r}"))
     threshold = int(raw_cap.get("approval_threshold_bytes") or 104857600)
-    sizes = [env.meta.get("content_bytes")] + [p.get("byte_size") for p in r.get("payloads") or [] if isinstance(p, dict)]
+    sizes = [env.meta.get("content_bytes")] + [p.get("byte_size") for p in _receipt_payloads(r)]
     biggest = max((s for s in sizes if isinstance(s, int) and not isinstance(s, bool)), default=0)
     approval = r.get("large_object_approval") if isinstance(r.get("large_object_approval"), dict) else {}
     if biggest > MAX_OBJECT_BYTES:
@@ -786,10 +817,13 @@ def validate_store(
     referenced = set(report.payload_paths)
     for p in payloads:
         if p not in referenced:
-            with (root / p).open("rb") as pointer_file:
-                ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
-            if ptr is None:
-                add("RAW-PAYLOAD-MISSING", "critical", p, "payload blob is not a Git LFS pointer")
+            if unsafe_path(root, p):
+                add("RAW-PAYLOAD-MISSING", "critical", p, f"payload blob {UNSAFE_PATH}")
+            else:
+                with (root / p).open("rb") as pointer_file:
+                    ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
+                if ptr is None:
+                    add("RAW-PAYLOAD-MISSING", "critical", p, "payload blob is not a Git LFS pointer")
             add("RAW-ORPHAN", "warning", p, "payload blob is not referenced by any envelope in its folder")
     for path, msg in mutation_problems(root):
         add("RAW-MUTATED", "critical", path, msg)

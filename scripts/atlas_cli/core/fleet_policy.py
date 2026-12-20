@@ -120,7 +120,7 @@ def resolve_binding(flag: str | None) -> Binding | None:
 def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, Any]]:
     if source.startswith("atlas://"):
         from .identity import IdentityError, parse_pointer
-        from .mesh_scope import MeshScopeError, STATUS_OK, discover, members
+        from .mesh_scope import MeshScopeError, STATUS_OK, decode_path, discover, members
         from .paths import has_symlink_component, join_under
 
         try:
@@ -128,11 +128,12 @@ def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, 
             mesh = discover(project or Path.cwd())
         except (IdentityError, MeshScopeError, OSError) as e:
             raise PolicyError(f"cannot resolve {source}: {e}") from e
+        in_store = decode_path(ptr.in_store)
         target = None
         for member in members(mesh):
             if member.atlas_id == ptr.atlas_id and member.status == STATUS_OK:
-                target = join_under(member.root, ptr.in_store)
-                if not ptr.in_store or has_symlink_component(member.root, ptr.in_store):
+                target = join_under(member.root, in_store)
+                if not in_store or has_symlink_component(member.root, in_store):
                     target = None
                 break
         if target is None:
@@ -186,9 +187,33 @@ def validate_document(doc: dict[str, Any], require_header: bool = True) -> str |
     return None
 
 
+CACHE_DIR = (".atlas", "policy")
+CACHE_FILE = "fleet-policy.json"
+
+
 def _cache_path(project: Path, issuer: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", issuer or "unknown")
-    return project / ".atlas" / "policy" / safe / "fleet-policy.json"
+    if safe in (".", ".."):
+        safe = safe.replace(".", "_")
+    return project.joinpath(*CACHE_DIR, safe, CACHE_FILE)
+
+
+def _cache_unsafe(project: Path, *parts: str) -> bool:
+    """True when a cache path under ``project`` crosses a symlink or leaves the project.
+
+    Checked with ``lstat`` before any directory is created, enumerated or read,
+    so a checkout-controlled link cannot redirect the cache elsewhere.
+    """
+    from .paths import has_symlink_component, join_under
+
+    path = join_under(project, *CACHE_DIR, *parts)
+    if path is None or has_symlink_component(project, *CACHE_DIR, *parts):
+        return True
+    try:
+        path.resolve().relative_to(project.resolve())
+    except (OSError, ValueError):
+        return True
+    return False
 
 
 def _cache_source(source: str) -> str:
@@ -214,6 +239,8 @@ def _exclude_cache(project: Path) -> None:
 
 def _write_cache(project: Path, doc: dict[str, Any], digest: str, now: dt.datetime, source: str) -> None:
     path = _cache_path(project, str(doc.get("issuer") or "unknown"))
+    if _cache_unsafe(project, path.parent.name, path.name):
+        return
     _exclude_cache(project)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,11 +253,13 @@ def _write_cache(project: Path, doc: dict[str, Any], digest: str, now: dt.dateti
 
 
 def _read_caches(project: Path) -> list[dict[str, Any]]:
-    base = project / ".atlas" / "policy"
+    base = project.joinpath(*CACHE_DIR)
     out = []
-    if not base.is_dir():
+    if _cache_unsafe(project) or not base.is_dir():
         return out
-    for p in sorted(base.glob("*/fleet-policy.json")):
+    for p in sorted(base.glob(f"*/{CACHE_FILE}")):
+        if _cache_unsafe(project, p.parent.name, p.name):
+            continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):

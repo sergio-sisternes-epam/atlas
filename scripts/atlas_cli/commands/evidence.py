@@ -371,7 +371,7 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
     report = raw.validate_store(r, schema, verify_payloads=verify_payloads, store_key=store_key)
     from ..core.paths import iter_concept_md
 
-    crit, warn, _ = provenance.check_store(r, list(iter_concept_md(r)), report.envelopes, store_key)
+    crit, warn, _ = provenance.check_store(r, list(iter_concept_md(r)), report.envelopes, store_key, verify_payloads=verify_payloads)
     critical = list(report.critical) + crit
     warnings = list(report.warnings) + warn
     signatures: dict[str, Any] = {"checked": 0, "verified": 0}

@@ -24,6 +24,7 @@ import yaml
 from .. import __version__
 from ..core import fleet_policy, gitcmd, jdex, raw, redirects, xref
 from ..core.capabilities import CAPABILITY_RELEASE, WAVE3_ENFORCEMENT_AT, effective
+from ..core.compile_v015 import mesh_context
 from ..core.paths import has_symlink_component, store_root
 from ..core.schema import CONTRACT_NAME, SCHEMA_NAME, find_contract_path, load_schema
 from . import mv as mvcmd
@@ -430,7 +431,7 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
             gitcmd.git(r, "tag", "-d", tag, check=False)
             raise JdexCmdError(4, f"cannot create staging worktree: {e}") from e
         try:
-            commit = _stage_migration(worktree, plan, approved_by, when, raw_before, tag, branch, local_only)
+            commit = _stage_migration(worktree, plan, approved_by, when, raw_before, tag, branch, local_only, mesh_root=r)
         except BaseException:
             gitcmd.git(r, "worktree", "remove", "--force", str(worktree), check=False)
             gitcmd.git(r, "branch", "-D", branch, check=False)
@@ -469,7 +470,10 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
     return 0
 
 
-def _stage_migration(wt: Path, plan: dict[str, Any], approved_by: str, when: dt.datetime, raw_before: list[str], tag: str, branch: str, local_only: bool = False) -> str:
+def _stage_migration(
+    wt: Path, plan: dict[str, Any], approved_by: str, when: dt.datetime, raw_before: list[str], tag: str, branch: str, local_only: bool = False,
+    mesh_root: Path | None = None,
+) -> str:
     mid = str(plan["migration_id"])
     day = _today(when)
     reg_rel = str(plan.get("registry_path") or "00 System/00.00 JDex/jdex.md")
@@ -565,9 +569,10 @@ def _stage_migration(wt: Path, plan: dict[str, Any], approved_by: str, when: dt.
     gitcmd.git(wt, "add", "--", rp.relative_to(wt).as_posix())
     if _staged_raw_oids(wt) != raw_before:
         raise JdexCmdError(4, "raw blob oids changed during staging")
-    code, critical = mvcmd._compile_exit(wt)
+    with mesh_context(wt, mesh_root or wt):
+        code, critical = mvcmd._compile_exit(wt)
     if code == 2:
-        detail = "; ".join(f"{c.get('id')} {c.get('path')}: {c.get('msg')}" for c in critical[:3])
+        detail = "; ".join(f"{c.get('id') or c.get('code')} {c.get('path')}: {c.get('msg')}" for c in critical[:3])
         raise JdexCmdError(4, f"compile --migration-check failed in staging: {detail}")
     gitcmd.git(wt, "commit", "-q", "-m", f"atlas jdex migrate: {mid} (approved by {approved_by})")
     return gitcmd.head_commit(wt) or ""
@@ -646,7 +651,13 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
                 gitcmd.git(r, "worktree", "remove", "--force", str(wt))
         pushed = False
         if destination is not None:
-            gitcmd.git(r, "push", "-q", "origin", f"{publication}:{destination}")
+            try:
+                gitcmd.git(r, "push", "-q", "origin", f"{publication}:{destination}")
+            except gitcmd.GitError as e:
+                # Nothing was published: restore the pre-publication branch so --publish can be retried.
+                restored = gitcmd.git(r, "reset", "-q", "--keep", base, check=False).returncode == 0
+                state = f"local store restored to {base}" if restored else f"local store left at {publication}; reset it to {base} before retrying"
+                raise JdexCmdError(4, f"push failed ({state}): {e}") from e
             gitcmd.git(r, "fetch", "-q", "origin")
             pushed = True
         payload.update({"ok": True, "migration_id": mid, "published_revision": data["published_revision"], "commit": gitcmd.head_commit(r), "pushed": pushed, "compliance_state": "validated" if pushed else "migrated"})
@@ -889,7 +900,14 @@ def compliance(root: str | None, fleet: str | None, checkouts: str | None, fleet
         except (OSError, yaml.YAMLError) as e:
             _emit({"ok": False, "error": f"inventory unreadable: {e}"}, as_json, "compliance")
             return 3
-        stores = [s for s in (inv or {}).get("stores") or [] if isinstance(s, dict) and s.get("store_key")]
+        stores = inv.get("stores") if isinstance(inv, dict) else None
+        if not isinstance(stores, list):
+            _emit({"ok": False, "error": "inventory must be a mapping with a 'stores' list"}, as_json, "compliance")
+            return 3
+        bad = [i for i, s in enumerate(stores) if not isinstance(s, dict) or not isinstance(s.get("store_key"), str) or not s["store_key"].strip()]
+        if bad:
+            _emit({"ok": False, "error": f"inventory stores[{bad[0]}] has no store_key", "invalid_rows": bad}, as_json, "compliance")
+            return 3
         found = _find_checkouts(Path(checkouts))
         policy_src = fleet_policy_src or str(Path(fleet).resolve())
         reports = []
@@ -1023,19 +1041,13 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
     if tag and gitcmd.git(r, "rev-parse", "-q", "--verify", f"refs/tags/{tag}", check=False).returncode == 0:
         if Counter(_raw_oids(r, tag)) - Counter(_raw_oids(r)):
             problems.append("raw blobs present at the baseline are missing at HEAD")
-    code, critical = mvcmd._compile_exit(r)
+    # A detached worktree is not listed as a member of the live mesh: validate it in that mesh.
+    with mesh_context(r, mesh_root or r):
+        code, critical = mvcmd._compile_exit(r)
     if code not in (0, 1):
         problems.extend(
             [f"{c.get('id') or c.get('code')} {c.get('path')}: {c.get('msg')}" for c in critical[:5]]
             or [f"compile --migration-check exited {code}"]
-        )
-    if mesh_root is not None and schema is not None:
-        from ..core.compile_v015 import link_findings
-
-        # A detached worktree is not listed as a member of the live mesh.
-        problems.extend(
-            f"{f['code']} {f['path']}: {f['msg']}"
-            for f in link_findings(r, schema, migration_check=True, mesh_root=mesh_root)
         )
     return {"ok": not problems, "migration_id": mid, "rolled_back": rolled_back, "compile_exit": code, "problems": problems}
 
@@ -1075,9 +1087,17 @@ def _set_registry_status(text: str, ident: str, closed: str) -> str:
 
 def archive(target: str | None, root: str | None, close_id: str | None, year: str | None, now: str | None, no_commit: bool, dry_run: bool, as_json: bool) -> int:
     """Two archival scopes: whole-ID closure (registry only) or partial archival into XX.09 Archive/YYYY/."""
+    from ..core.schema_upgrade import acquire_store_lock, release_store_lock
+
     r = store_root(root)
+    lock = None
     try:
         when = fleet_policy.parse_now(now)
+        if close_id and target is None and not dry_run:
+            try:
+                lock = acquire_store_lock(r, "jdex-archive")
+            except FileExistsError as e:
+                raise JdexCmdError(5, "store writer lock is busy") from e
         schema, err = load_schema(r)
         if schema is None:
             raise JdexCmdError(2, err or "missing contract")
@@ -1135,5 +1155,8 @@ def archive(target: str | None, root: str | None, close_id: str | None, year: st
     except (fleet_policy.PolicyError, jdex.JdexError, gitcmd.GitError, OSError) as e:
         _emit({"ok": False, "error": str(e)}, as_json, "archive")
         return 3
+    finally:
+        if lock is not None:
+            release_store_lock(lock)
     return mvcmd.run(src, dst, str(r), dry_run=dry_run, reason="archived", restore=False, no_commit=no_commit, fleet_policy=None, now=now, as_json=as_json)
 

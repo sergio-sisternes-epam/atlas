@@ -194,6 +194,8 @@ def fuse(lists: list[RankedList], k: int, limit: int) -> list[dict[str, Any]]:
                 entry["member_rank"] = min(entry["member_rank"], rank)
                 entry["tier"] = min(entry["tier"], ranked.tier)
                 entry["_row"] = min(entry["_row"], ranked.row)
+            if hit.get("historical"):
+                entry["historical"] = True
             entry["rrf_score"] += 1.0 / (k + rank)
     ordered = sorted(fused.values(), key=lambda h: (h["tier"], -h["rrf_score"], h["_row"], h["path"]))
     if limit and limit > 0:

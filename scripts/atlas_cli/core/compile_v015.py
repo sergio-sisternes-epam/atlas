@@ -7,7 +7,9 @@ no new findings (AC01/B01).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,13 +38,40 @@ class V015Result:
             self.info.append(f)
 
 
+_MESH_ROOTS: dict[Path, Path] = {}
+
+
+@contextlib.contextmanager
+def mesh_context(root: Path, mesh_root: Path) -> Iterator[None]:
+    """Validate the detached checkout ``root`` against the live mesh at ``mesh_root``."""
+    key = Path(root).resolve()
+    prev = _MESH_ROOTS.get(key)
+    _MESH_ROOTS[key] = Path(mesh_root)
+    try:
+        yield
+    finally:
+        if prev is None:
+            _MESH_ROOTS.pop(key, None)
+        else:
+            _MESH_ROOTS[key] = prev
+
+
+def _moved(path: str, targets: set[str]) -> bool:
+    return any(path == t or path.startswith(t + "/") for t in targets)
+
+
 def link_findings(
     root: Path, schema: dict[str, Any], migration_check: bool, *, mesh_root: Path | None = None
 ) -> list[dict[str, Any]]:
     """LINK-INTO-INBOX (always) and JDEX-LINK-UNRESOLVED (``--migration-check`` only)."""
     store_key = str(schema.get("atlas_id") or "")
     out: list[dict[str, Any]] = []
-    mesh_root = root if mesh_root is None else mesh_root
+    if mesh_root is None:
+        mesh_root = _MESH_ROOTS.get(Path(root).resolve(), root)
+    moved: set[str] = set()
+    if migration_check:
+        red, _ = redirects.load(root)
+        moved = {str(e.get("to")) for e in (red.entries if red else []) if isinstance(e, dict) and e.get("to")}
     for ref in xref.inbound(mesh_root, store_key):
         target = ref.target_path
         live = redirects.resolve_path(root, target)
@@ -81,7 +110,17 @@ def link_findings(
             )
         if migration_check:
             mroot = xref.member_root(mesh_root, ref.target_id)
-            if mroot is not None and redirects.resolve_path(mroot, ref.target_path) is None:
+            if mroot is None and _moved(ref.page, moved):
+                out.append(
+                    caps_core.finding(
+                        "JDEX-LINK-UNRESOLVED",
+                        "critical",
+                        ref.page,
+                        f"outbound reference to {ref.target_id}/{ref.target_path} cannot be verified: store {ref.target_id} is unavailable",
+                        store_key,
+                    )
+                )
+            elif mroot is not None and redirects.resolve_path(mroot, ref.target_path) is None:
                 out.append(
                     caps_core.finding(
                         "JDEX-LINK-UNRESOLVED",
@@ -118,6 +157,16 @@ def run(
                     continue
             f.setdefault("severity", "critical")
             res.critical.append(f)
+    if schema is not None and contract is not None and schema.get("capabilities") != contract.get("capabilities"):
+        # Overlays can change capabilities: dependent checks consume the merged schema.
+        seen = {(f.get("id"), f.get("msg")) for f in res.critical}
+        for f in caps_core.validate(schema, contract_name):
+            if f.get("id") != "schema_v2":
+                continue
+            invalid_capabilities = True
+            if (schema_v2_validated and schema_version(schema) == "2.0") or (f["id"], f["msg"]) in seen:
+                continue
+            res.critical.append({**f, "severity": "critical"})
     if schema is None or invalid_capabilities:
         return res
     store_key = str(schema.get("atlas_id") or "") or None
@@ -134,7 +183,7 @@ def run(
     # Provenance selectors (step 4) + orphans
     if report.envelopes or eff["raw"]["enabled"]:
         pages = list(iter_concept_md(root, staging))
-        crit, warn, referenced = provenance.check_store(root, pages, report.envelopes, store_key)
+        crit, warn, referenced = provenance.check_store(root, pages, report.envelopes, store_key, verify_payloads=verify_payloads)
         res.critical.extend(crit)
         res.warnings.extend(warn)
         for rel in sorted(report.envelopes):
@@ -173,7 +222,6 @@ def run(
         res.add(decision)
     res.extras["policy"] = state.block()
     res.extras["_policy_digest"] = state.digest
-    _ = schema_version
     return res
 
 

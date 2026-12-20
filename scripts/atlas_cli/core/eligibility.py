@@ -55,6 +55,8 @@ def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None
     from .paths import rel
 
     root = Path(root)
+    # Archive folders are JDex semantics: a store that has not opted in keeps 0.14.x recall.
+    jdex_on = effective(schema)["jdex"]["enabled"]
     try:
         closed, registry_digest = _historical_prefixes(root, schema)
         paths = eligible_paths(root, schema)
@@ -80,7 +82,7 @@ def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None
         if any(r == c or r.startswith(c + "/") for c in closed):
             counts["closed_id"] += 1
             is_hist = True
-        elif is_archive_path(r):
+        elif jdex_on and is_archive_path(r):
             counts["archive"] += 1
             is_hist = True
         try:

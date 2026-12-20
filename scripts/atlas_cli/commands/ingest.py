@@ -307,6 +307,12 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             raise IngestError(2, "usage", "--link must be a page inside the store") from e
         if not link_path.is_file() or link_path.name.endswith(".raw.md"):
             raise IngestError(2, "usage", f"--link page {o['link']} does not exist")
+        # Snapshot, edit, stage and commit one path: refuse links, use the canonical relative path.
+        canonical = link_path.relative_to(r.resolve()).as_posix()
+        lexical = os.path.normpath(os.path.join(r, o["link"]))
+        if has_symlink_component(r, canonical) or lexical not in (os.path.normpath(r / canonical), str(r.resolve() / canonical)):
+            raise IngestError(2, "usage", f"--link page {o['link']} must not be or cross a symlink")
+        o["link"] = canonical
     if gitcmd.is_repo(r) and gitcmd.head_commit(r) is not None:
         dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(".atlas/indexes") and not p.startswith(".atlas/policy")]
         if dirty and not o["no_commit"]:

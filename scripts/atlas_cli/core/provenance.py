@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 from .capabilities import finding
-from .raw import HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_text, sha256_tag
+from .raw import DEFERRED, HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_text, sha256_tag
 
 
 class SelectorError(ValueError):
@@ -203,8 +203,13 @@ def check_store(
     pages: list[Path],
     envelopes: dict[str, Envelope],
     store_key: str | None = None,
+    verify_payloads: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
-    """(critical, warnings, referenced envelope paths) for every raw edge in the store."""
+    """(critical, warnings, referenced envelope paths) for every raw edge in the store.
+
+    Extraction-object selectors are only checked when ``verify_payloads`` is set;
+    pointer-only runs never open LFS objects.
+    """
     critical: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     referenced: set[str] = set()
@@ -244,10 +249,10 @@ def check_store(
             sel = edge.selector or {}
             if not sel:
                 continue
-            text, why = representation_text(root, env)
+            text, why = representation_text(root, env, verify_lfs=verify_payloads)
             if text is None:
-                # Un-hydrated extraction payloads can only be checked by --verify-payloads / evidence.
-                if "not hydrated" in str(why):
+                # Un-hydrated or unverified extraction payloads are checked by --verify-payloads / evidence.
+                if "not hydrated" in str(why) or DEFERRED in str(why):
                     continue
                 bad(str(why))
                 continue
