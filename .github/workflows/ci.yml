@@ -104,6 +104,12 @@ jobs:
             echo "::error title=site/ installed into consumer::The installed Atlas package contains site/; it belongs only on the orphan docs branch."
             exit 1
           fi
+          leaked_evals="$(find . -path ./apm_modules -prune -o \( -name '*.eval.yaml' -o -name evals \) -print)"
+          if [ -n "$leaked_evals" ]; then
+            echo "$leaked_evals"
+            echo "::error title=Vally evals installed into consumer::Eval specs live under .apm/evals (linked from evals/) and must not ship to consumers."
+            exit 1
+          fi
           apm audit --ci --no-policy --no-fail-fast
 
   no-site-guard:

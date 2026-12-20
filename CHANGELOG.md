@@ -15,6 +15,9 @@
   enforcement at 2027-06-01T00:00:00+02:00, and new-store B18 from 2027-02-12.
 - Added transactional `atlas mv` with `.atlas/redirects.yaml`.
 - Added `atlas jdex migrate|compliance|check|verify|archive`.
+- Added Vally eval specs for Atlas skill routing and behaviour, including raw
+  and JDex contracts, under `.apm/evals/` (linked as `evals/`) so they are not
+  installed into consumers; CI fails if a consumer install contains them.
 - Store outputs are unchanged for stores that do not opt into
   `capabilities.raw` or `capabilities.jdex`.
 
