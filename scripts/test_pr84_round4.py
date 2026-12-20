@@ -11,7 +11,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 from atlas_cli.commands import evidence, ingest, jdex_cmd, mv
-from atlas_cli.core import eligibility, fleet_policy, gitcmd, index_location, jdex, mesh_scope, provenance, raw, redirects, schema_upgrade
+from atlas_cli.core import (
+    eligibility,
+    fleet_policy,
+    gitcmd,
+    index_location,
+    jdex,
+    mesh_scope,
+    projection,
+    provenance,
+    raw,
+    redirects,
+    schema_upgrade,
+)
 from atlas_cli.core.schema_upgrade import acquire_store_lock, release_store_lock
 from test_pr84_round3_jdex import _two_system_registry
 from v015_testlib import (
@@ -439,6 +451,108 @@ def test_rollback_preserves_commit_made_before_lock(tmp_path):
         assert jdex_cmd.migrate_rollback(mid, str(root), False, False, NOW, True) == 4
     assert git(root, "rev-parse", "HEAD") == latest[0]
     assert (root / "concurrent.txt").read_text() == "survives\n"
+
+
+def test_migration_plan_does_not_read_tracked_symlink(tmp_path):
+    root = make_store(tmp_path)
+    outside = write(tmp_path, "outside.md", "notes/alpha.md\n")
+    link = root / "notes/alias.md"
+    link.symlink_to(outside)
+    commit_all(root, "tracked symlink")
+    draft = write(tmp_path, "draft.md", _two_system_registry())
+    mapping = write(tmp_path, "mapping.jsonl", json.dumps({"src": "notes/alpha.md", "id": "A01.10.11"}) + "\n")
+    original = Path.read_text
+
+    def guarded(path, *args, **kwargs):
+        assert path != link, "migration read a tracked symlink"
+        return original(path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", guarded):
+        plan = jdex_cmd.build_plan(root, contract(root), draft=str(draft), mapping_path=str(mapping),
+                                   now=fleet_policy.parse_now(NOW), local_only=False, fleet_policy_src=None)
+    assert not plan["blockers"]
+
+
+def test_migration_apply_rechecks_state_under_lock(tmp_path):
+    for kind in ("head", "dirty", "identity"):
+        root = make_store(tmp_path, "store-" + kind)
+        draft = write(tmp_path, "draft-" + kind + ".md", _two_system_registry())
+        plan = jdex_cmd.build_plan(root, contract(root), draft=str(draft), mapping_path=None,
+                                   now=fleet_policy.parse_now(NOW), local_only=False, fleet_policy_src=None)
+        plan_file = write(tmp_path, "plan-" + kind + ".json", json.dumps(plan))
+        acquire = schema_upgrade.acquire_store_lock
+
+        def competing_writer(path, purpose, *, kind=kind, root=root, acquire=acquire):
+            if kind == "identity":
+                schema = contract(root)
+                schema["atlas_id"] = "example.org/test-owner/other"
+                set_contract(root, schema)
+            else:
+                write(root, "concurrent.txt", "keep\n")
+                if kind == "head":
+                    commit_all(root, "concurrent commit")
+            return acquire(path, purpose)
+
+        with patch.object(schema_upgrade, "acquire_store_lock", side_effect=competing_writer):
+            code = jdex_cmd.migrate_apply(str(plan_file), str(root), "test-steward", None, False, NOW, True)
+        assert code == (5 if kind == "dirty" else 3)
+        assert not git(root, "tag", "--list", "atlas-migration/*")
+        assert not git(root, "branch", "--list", "atlas-migration/*")
+        assert not (root / ".atlas-upgrade.lock").exists()
+
+
+def test_policy_rejects_malformed_confidentiality_before_publication(tmp_path):
+    from test_jdex_capability import entry, policy_doc
+
+    root = make_store(tmp_path)
+    for value in (None, "unknown", [], {}):
+        doc = policy_doc([entry(confidentiality_boundary=value)])
+        assert "confidentiality_boundary" in fleet_policy.validate_document(doc)
+        policy = write(tmp_path, "bad-policy.json", json.dumps(doc))
+        state = fleet_policy.load_state(contract(root)["atlas_id"], str(policy), root, fleet_policy.parse_now(NOW))
+        assert state.policy is None and state.unknown_reason
+        with unittest.TestCase().assertRaises(jdex_cmd.JdexCmdError):
+            jdex_cmd._check_publish_boundary(root, str(policy), NOW)
+        assert not (root / ".atlas/policy").exists()
+
+
+def test_registry_rejects_collection_inbox_age():
+    for value in ("[]", "{}"):
+        text = _two_system_registry().replace("inbox_stale_days: 7", "inbox_stale_days: " + value)
+        with unittest.TestCase().assertRaisesRegex(jdex.JdexError, "must be an integer"):
+            jdex.parse_registry_text(text)
+
+
+def test_projection_excludes_aliases_to_raw_and_reserved_targets(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    raw_blob = write(root, "notes/capture.raw.blob", page("Not a concept"))
+    receipt = write(root, ".atlas/receipts/record.receipt.json", page("Not a concept"))
+    nested_receipt = write(root, "notes/.atlas/receipts/record.receipt.json", page("Not a concept"))
+    raw_envelope = write(root, "notes/capture.raw.md", page("Not a concept"))
+    for name, target in (("blob", raw_blob), ("receipt", receipt), ("nested", nested_receipt), ("envelope", raw_envelope)):
+        (root / f"notes/{name}.md").symlink_to(target)
+    paths = projection.eligible_paths(root, contract(root))
+    assert all(path.name not in {"blob.md", "receipt.md", "nested.md", "envelope.md"} for path in paths)
+    allowed, _ = eligibility.allowed_paths(eligibility.compute(root, contract(root)))
+    assert not {"notes/blob.md", "notes/receipt.md", "notes/nested.md", "notes/envelope.md"} & set(allowed)
+
+
+def test_evidence_rejects_extraction_object_with_wrong_pointer_size(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    cap = synthetic_capture(root, "notes", "scan", b"", representation="none", payload=b"source", extraction=b"approved\n")
+    derived_page(root, "notes/derived.md", cap["envelope"], cap["content_hash"])
+    assert atlas_json("evidence", "notes/derived.md", "--edge", "1", "--max-tokens", "10", "--root", str(root))[0] == 0
+    pointer = root / cap["extraction"]
+    pointer.write_bytes(pointer.read_bytes().replace(b"size 9\n", b"size 10\n"))
+    receipt = root / cap["receipt"]
+    data = json.loads(receipt.read_text())
+    data["payloads"][1]["byte_size"] = 10
+    data["extraction"]["byte_size"] = 10
+    receipt.write_text(json.dumps(data))
+    code, result = atlas_json("evidence", "notes/derived.md", "--edge", "1", "--max-tokens", "10", "--root", str(root))
+    assert code == 4 and "text" not in result, result
+    code, result = atlas_json("evidence", "selector", cap["envelope"], "--lines", "1", "--root", str(root))
+    assert code == 4 and "edge" not in result, result
 
 
 if __name__ == "__main__":

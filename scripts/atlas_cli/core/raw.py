@@ -531,7 +531,7 @@ def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> t
     if obj is None or not obj.is_file():
         return None, f"extraction payload {rel} is not hydrated"
     data = obj.read_bytes()
-    if sha256_hex(data) != ptr[0]:
+    if len(data) != ptr[1] or sha256_hex(data) != ptr[0]:
         return None, f"extraction payload {rel} object is corrupt"
     return data, None
 

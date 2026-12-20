@@ -132,7 +132,7 @@ def parse_registry_text(text: str) -> Registry:
         raise JdexError("'systems' is required and must be a non-empty list")
     try:
         days = int(data.get("inbox_stale_days", 7))
-    except ValueError as e:
+    except (TypeError, ValueError) as e:
         raise JdexError("'inbox_stale_days' must be an integer") from e
     cats: list[Category] = []
     for s in systems:

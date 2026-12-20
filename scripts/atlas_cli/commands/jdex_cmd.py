@@ -285,7 +285,7 @@ def build_plan(
     outbound = 0
     moved_prefixes = [m["from"] for m in moves]
     for f in files:
-        if not f.endswith(".md") or f.endswith(".raw.md"):
+        if not f.endswith(".md") or f.endswith(".raw.md") or has_symlink_component(root, f):
             continue
         try:
             text = (root / f).read_text(encoding="utf-8")
@@ -422,6 +422,16 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
             lock = acquire_store_lock(r, "jdex-migrate")
         except FileExistsError as e:
             raise JdexCmdError(5, "store writer lock is busy") from e
+        schema, err = load_schema(r)
+        if schema is None:
+            raise JdexCmdError(2, err or "missing contract")
+        if str(schema.get("atlas_id") or "") != plan.get("store_key"):
+            raise JdexCmdError(3, "plan store_key does not match this store", "PLAN-STALE")
+        if gitcmd.head_commit(r) != plan.get("base_revision"):
+            raise JdexCmdError(3, "HEAD is not the plan base_revision", "PLAN-STALE")
+        dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]
+        if dirty:
+            raise JdexCmdError(5, "working tree is not clean")
         mid = str(plan["migration_id"])
         branch = f"atlas-migration/{mid}"
         tag = f"atlas-migration/pre-jdex-{mid}"

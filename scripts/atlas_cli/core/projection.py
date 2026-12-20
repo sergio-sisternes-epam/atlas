@@ -41,7 +41,7 @@ SKIP_TOP = frozenset({"templates", ".atlas-index", ".atlas", "mesh", "schema.d",
 OVERLAY_DIR = "schema.d"
 # Bump whenever projection logic (parsing, roles, edges, eligibility) changes:
 # it is part of the corpus digest, so every existing generation rebuilds once.
-PROJECTION_VERSION = 2
+PROJECTION_VERSION = 3
 
 
 class ProjectionError(ValueError):
@@ -107,8 +107,13 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
             path = here / name
             if mesh and is_symlink_entry(path):
                 continue
-            if path.resolve().is_relative_to(staging_r):
+            target = path.resolve()
+            if target.name.endswith((".raw.md", ".raw.blob")) or target.is_relative_to(staging_r):
                 continue
+            if target.is_relative_to(root_r):
+                target_parts = target.relative_to(root_r).parts
+                if any(part in skip for part in target_parts[:-1]):
+                    continue
             if path.is_file():
                 out.append(path)
     return sorted(out)

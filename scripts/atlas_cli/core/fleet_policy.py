@@ -35,6 +35,7 @@ STORE_REQUIRED = (
     "compliance_state",
 )
 CLASSIFICATIONS = ("managed", "unmanaged", "retired", "archived")
+CONFIDENTIALITY_BOUNDARIES = ("standard", "internal", "epam", "confidential_local_only")
 COMPLIANCE_STATES = ("inventoried", "planned", "backed-up", "migrated", "validated", "steward-approved", "enforced")
 MIGRATION_RECEIPT_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}\.json$")
 
@@ -211,6 +212,8 @@ def validate_document(doc: dict[str, Any], require_header: bool = True) -> str |
             return f"stores[{i}] missing {', '.join(miss)}"
         if s.get("management_classification") not in CLASSIFICATIONS:
             return f"stores[{i}] management_classification is invalid"
+        if s.get("confidentiality_boundary") not in CONFIDENTIALITY_BOUNDARIES:
+            return f"stores[{i}] confidentiality_boundary is invalid"
     enforcement = doc.get("enforcement")
     if not isinstance(enforcement, dict) or "enforcement_at" not in enforcement:
         return "policy enforcement.enforcement_at is required"
