@@ -5,6 +5,9 @@ writes the manifest to ``<project>/.atlas/indexes/eligibility/<atlas_id>/eligibi
 (derived, never committed); every recall backend (fts5, tgrep, scan, nanograph)
 filters its candidates through :func:`allowed_paths` before ranking or opening
 document bodies. Raw envelopes/payloads and staging are never eligible.
+Per-page frontmatter classification is cached beside the manifest
+(``page-cache.json``) under a stat freshness key, so unchanged pages are not
+re-read on every recall.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +30,11 @@ from .schema import find_contract_path, staging_dir_name
 
 EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
 MANIFEST_VERSION = 1
+PAGE_CACHE_VERSION = 1
+PAGE_CACHE_NAME = "page-cache.json"
+# Entries touched this close to computation time are not cached (racy-git rule):
+# a same-tick rewrite could otherwise keep an unchanged freshness key.
+RACY_WINDOW_NS = 2_000_000_000
 
 
 class EligibilityError(RuntimeError):
@@ -51,7 +60,79 @@ def _historical_prefixes(root: Path, schema: dict[str, Any] | None) -> tuple[lis
     return closed_folders(root, reg), file_digest(Path(root) / effective(schema)["jdex"]["registry"])
 
 
-def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None = None) -> dict[str, Any]:
+def _freshness_key(path: Path) -> list[int]:
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _cache_header(schema: dict[str, Any] | None, version: str) -> dict[str, Any]:
+    return {
+        "version": PAGE_CACHE_VERSION,
+        "rules_version": RULES_VERSION,
+        "frontmatter_version": version,
+        "atlas_id": str((schema or {}).get("atlas_id") or ""),
+    }
+
+
+def _cache_path(root: Path) -> Path:
+    return manifest_path(root).with_name(PAGE_CACHE_NAME)
+
+
+def _load_page_cache(root: Path, header: dict[str, Any]) -> dict[str, Any]:
+    try:
+        path = _cache_path(root)
+        if path.is_symlink():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - an absent or unreadable cache only costs a re-read
+        return {}
+    if not isinstance(data, dict) or data.get("header") != header or not isinstance(data.get("entries"), dict):
+        return {}
+    return data["entries"]
+
+
+def _save_page_cache(root: Path, header: dict[str, Any], entries: dict[str, Any]) -> None:
+    try:
+        path = _cache_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".page-cache-", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"header": header, "entries": entries}, stream, sort_keys=True, separators=(",", ":"))
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 - the cache is an optimisation; recall must not fail on it
+        return
+
+
+def _classify(path: Path, version: str) -> str:
+    """'raw', 'exit' or 'page' from the page frontmatter (the expensive step)."""
+    try:
+        meta, _ = read_page(path, version)
+    except (FrontmatterError, OSError):
+        meta = {}
+    if isinstance(meta, dict) and str(meta.get("type") or "").strip().lower() == "raw":
+        return "raw"
+    if isinstance(meta, dict) and _is_exit(meta):
+        return "exit"
+    return "page"
+
+
+def compute(
+    root: Path,
+    schema: dict[str, Any] | None,
+    policy_digest: str | None = None,
+    *,
+    cache: bool = False,
+    save_cache: bool = False,
+) -> dict[str, Any]:
+    """Fresh eligibility. With ``cache``, per-page frontmatter classification is
+    reused when the file's freshness key (device, inode, size, mtime_ns,
+    ctime_ns) is unchanged; path-based raw/staging/log/historical exclusion is
+    always re-evaluated, so a cache entry can never make such a path eligible.
+    ``save_cache`` (compile) persists the refreshed entries; recall only reads."""
     from .jdex import is_archive_path
     from .projection import eligible_paths
     from .paths import rel
@@ -73,6 +154,10 @@ def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None
     historical: list[str] = []
     exits: list[dict[str, Any]] = []
     counts = {"raw": len(envelopes) + len(payloads), "staging": staging_count, "closed_id": 0, "archive": 0, "exits": 0, "log": 0}
+    header = _cache_header(schema, version)
+    cached = _load_page_cache(root, header) if cache else {}
+    entries: dict[str, Any] = {}
+    racy_after = time.time_ns() - RACY_WINDOW_NS
     for path in paths:
         r = rel(root, path)
         if path.resolve().is_relative_to(staging_dir.resolve()):
@@ -90,17 +175,26 @@ def compute(root: Path, schema: dict[str, Any] | None, policy_digest: str | None
             counts["archive"] += 1
             is_hist = True
         try:
-            meta, _ = read_page(path, version)
-        except (FrontmatterError, OSError):
-            meta = {}
-        if isinstance(meta, dict) and str(meta.get("type") or "").strip().lower() == "raw":
+            key = _freshness_key(path) if cache else None
+        except OSError:
+            key = None
+        hit = cached.get(r) if key is not None else None
+        if isinstance(hit, dict) and hit.get("key") == key and hit.get("class") in ("raw", "exit", "page"):
+            kind = hit["class"]
+        else:
+            kind = _classify(path, version)
+        if key is not None and max(key[3], key[4]) < racy_after:
+            entries[r] = {"key": key, "class": kind}
+        if kind == "raw":
             counts["raw"] += 1
             continue
-        if isinstance(meta, dict) and _is_exit(meta):
+        if kind == "exit":
             counts["exits"] += 1
             exits.append({"path": r, "historical": is_hist})
             continue
         (historical if is_hist else default).append(r)
+    if cache and save_cache and entries != cached:
+        _save_page_cache(root, header, entries)
     contract_path, _ = find_contract_path(root)
     manifest = {
         "version": MANIFEST_VERSION,
@@ -182,7 +276,7 @@ def for_recall(root: Path, schema: dict[str, Any] | None) -> tuple[dict[str, Any
     """Eligibility for one recall: the compile manifest when it is bound to the
     current revision and its lists equal a fresh computation, else the fresh
     computation. Raises EligibilityError (recall exits 2, never unfiltered)."""
-    fresh = compute(root, schema)
+    fresh = compute(root, schema, cache=True)
     stored = read(root)
     if (
         stored is not None

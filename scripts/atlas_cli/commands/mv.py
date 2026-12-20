@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from ..core import gitcmd, markdown_links, raw, redirects, xref
 from ..core.capabilities import effective
 from ..core.paths import has_symlink_component, store_root
@@ -29,7 +31,7 @@ RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atl
 RESERVED_DIRS = frozenset({".git", ".atlas", "staging", "schema.d", "tasks", "templates", ".atlas-index", "mesh"})
 IGNORED_DIRTY = (".atlas/indexes/", ".atlas/policy/", ".atlas-upgrade.lock", ".atlas-index/")
 LINK_RE = re.compile(r"(\]\()(<[^>\n]+>|[^)\s<]+)((?:\s+\"[^\"]*\")?\))")
-REL_PATH_RE = re.compile(r"^(\s*-?\s*path:\s*)(['\"]?)([^'\"\n#]+?)(#[^'\"\n]*)?(['\"]?)\s*$")
+PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./+@~-]*(?: [A-Za-z0-9_./+@~-]+)*$")
 
 
 class MvError(Exception):
@@ -116,6 +118,40 @@ def _mapper(mapping: dict[str, str], src: str, dst: str):
     return mapf
 
 
+def _path_scalars(frontmatter: str) -> list[yaml.ScalarNode]:
+    """Scalar ``path`` values in any mapping, whatever the YAML presentation style."""
+    try:
+        root = yaml.compose(frontmatter, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return []
+    found: list[yaml.ScalarNode] = []
+    seen: set[int] = set()
+    stack = [root] if root is not None else []
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode) and key.value == "path" and isinstance(value, yaml.ScalarNode) and value.tag == "tag:yaml.org,2002:str":
+                    found.append(value)
+                stack.append(value)
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+    return found
+
+
+def _yaml_scalar(value: str, style: str | None, original: str) -> str:
+    """Render ``value`` in the original scalar style when that is safe."""
+    if style == "'":
+        return "'" + value.replace("'", "''") + "'"
+    if style is None and PLAIN_PATH_RE.match(value) and yaml.safe_load(value) == value:
+        return value
+    rendered = json.dumps(value, ensure_ascii=False)
+    return rendered + original[len(original.rstrip()) :] if style in ("|", ">") else rendered
+
+
 def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]) -> tuple[str, int]:
     """Rewrite Markdown links and ``relates_to`` paths in one non-raw page."""
     count = 0
@@ -145,28 +181,38 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
         out = posixpath.relpath(new_target, new_dir or ".") + trailing + (f"#{frag}" if frag else "")
         return out if out != target else None
 
+    def rewrite_rel(value: str) -> str | None:
+        path, hashmark, frag = value.partition("#")
+        norm = _norm(path.strip())
+        if not norm:
+            return None
+        replacement = None
+        if norm in files or mapf(norm) != norm:
+            # Store-relative (the 0.14.x relates_to convention).
+            replacement = mapf(norm)
+        else:
+            pr = resolve_rel(norm, old_dir)
+            if mapf(pr) != pr or (old_dir != new_dir and pr in files):
+                replacement = posixpath.relpath(mapf(pr), new_dir or ".")
+        if replacement is None:
+            return None
+        replacement += hashmark + frag
+        return replacement if replacement != value else None
+
     if text.startswith("---\n"):
         end = text.find("\n---", 3)
         if end > 0:
-            new_lines = []
-            for line in text[4 : end + 1].splitlines(keepends=True):
-                m = REL_PATH_RE.match(line.rstrip("\n"))
-                if m:
-                    value = m.group(3).strip()
-                    norm = _norm(value)
-                    replacement = None
-                    if norm in files or mapf(norm) != norm:
-                        # Store-relative (the 0.14.x relates_to convention).
-                        replacement = mapf(norm)
-                    else:
-                        pr = resolve_rel(norm, old_dir)
-                        if mapf(pr) != pr or (old_dir != new_dir and pr in files):
-                            replacement = posixpath.relpath(mapf(pr), new_dir or ".")
-                    if replacement and replacement != value:
-                        line = f"{m.group(1)}{m.group(2)}{replacement}{m.group(4) or ''}{m.group(5)}" + ("\n" if line.endswith("\n") else "")
-                        count += 1
-                new_lines.append(line)
-            text = "---\n" + "".join(new_lines) + text[end + 1 :]
+            fm = text[4 : end + 1]
+            edits = []
+            for node in _path_scalars(fm):
+                replacement = rewrite_rel(node.value)
+                if replacement is not None:
+                    span = fm[node.start_mark.index : node.end_mark.index]
+                    edits.append((node.start_mark.index, node.end_mark.index, _yaml_scalar(replacement, node.style, span)))
+            for start, stop, value in sorted(edits, reverse=True):
+                fm = fm[:start] + value + fm[stop:]
+                count += 1
+            text = "---\n" + fm + text[end + 1 :]
 
     def sub(m: re.Match[str]) -> str:
         nonlocal count

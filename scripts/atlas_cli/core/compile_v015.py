@@ -226,7 +226,7 @@ def run(
 
 
 def write_eligibility(root: Path, schema: dict[str, Any], policy_digest: str | None) -> dict[str, Any]:
-    manifest = eligibility.compute(root, schema, policy_digest)
+    manifest = eligibility.compute(root, schema, policy_digest, cache=True, save_cache=True)
     path = eligibility.write(root, manifest)
     return {
         "path": str(path),

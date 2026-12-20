@@ -447,9 +447,6 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         env = raw.read_envelope(src_root, env_rel)
         if env.error:
             raise IngestError(4, "frontmatter", f"admitted envelope invalid: {env.error}")
-        dup = _find_duplicate(r, env.content_hash, domain, str(staging))
-        if dup:
-            return _dedup(r, schema, dup, env.content_hash, o, as_json)
         overrides = {"title": o["title"], "origin": o["origin"], "description": o["description"]}
         rewritten = _safe_bundle_file(src_root, env_rel).read_bytes()
         if any(v is not None for v in overrides.values()):
@@ -457,17 +454,13 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         env = raw.parse_envelope(env_rel, rewritten)
         receipt_data = json.loads(_safe_bundle_file(src_root, rec_rel).read_text(encoding="utf-8"))
 
-        # Verification in the private workspace (fail closed).
+        # Verification in the private workspace (fail closed). The incoming
+        # bundle (bytes, receipt, payloads, signature) is verified before any
+        # dedup decision so a forged envelope cannot borrow an existing hash.
         problems: list[str] = []
         for code, sev, msg in raw.check_envelope_fields(env, caps):
             if sev == "critical":
                 problems.append(f"{code}: {msg}")
-        for dest_rel in destinations:
-            dest = join_under(r, dest_rel)
-            if dest is None or has_symlink_component(r, dest_rel):
-                problems.append(f"unsafe destination {dest_rel}")
-            elif dest.exists() or gitcmd.git(r, "ls-files", "--error-unmatch", "--", dest_rel, check=False).returncode == 0:
-                problems.append(f"{dest_rel} already exists in the store or index")
         schema_errs = receipts.schema_errors(receipt_data)
         if schema_errs:
             problems.append("ADM-RECEIPT-INVALID: " + "; ".join(schema_errs[:3]))
@@ -513,6 +506,19 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             problems.append(f"RAW-PAYLOAD-MISSING: declared payloads {sorted(p for p in declared if p)} != bundle pointers {ptr_rels}")
         if problems:
             raise IngestError(4, problems[0].split(":", 1)[0], "admitted bundle failed verification: " + " | ".join(problems))
+
+        dup = _find_duplicate(r, env.content_hash, domain, str(staging))
+        if dup:
+            return _dedup(r, schema, dup, env.content_hash, o, as_json)
+
+        for dest_rel in destinations:
+            dest = join_under(r, dest_rel)
+            if dest is None or has_symlink_component(r, dest_rel):
+                problems.append(f"unsafe destination {dest_rel}")
+            elif dest.exists() or gitcmd.git(r, "ls-files", "--error-unmatch", "--", dest_rel, check=False).returncode == 0:
+                problems.append(f"{dest_rel} already exists in the store or index")
+        if problems:
+            raise IngestError(4, "destination", "admitted bundle cannot be published: " + " | ".join(problems))
 
         # Publish into the store (envelope, pointers, receipt, local LFS objects).
         written: list[Path] = []
