@@ -65,7 +65,7 @@ class CacheAuthentication(PolicyCase):
         self.source = Path(self.policy(policy_doc([entry("managed")])))
         self.digest = "sha256:" + hashlib.sha256(self.source.read_bytes()).hexdigest()
         self.xdg = self.tmp / "xdg"
-        self._env = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.xdg)})
+        self._env = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.xdg), "XDG_STATE_HOME": str(self.tmp / "state")})
         self._env.start()
         os.environ.pop(fleet_policy.ENV_VAR, None)
 
@@ -100,6 +100,38 @@ class CacheAuthentication(PolicyCase):
         self._prime_then_outage()
         state = fleet_policy.load_state(STORE_ID, None, self.root, LATER_DT)
         self.assertEqual((state.source, state.digest, state.classification), ("cache", self.digest, "managed"))
+
+    def test_checkout_timestamp_cannot_extend_host_freshness(self):
+        self._bind(self.digest)
+        cache = self._prime_then_outage()
+        self._edit(cache, cached_at=(NOW_DT + dt.timedelta(days=15)).isoformat())
+        state = fleet_policy.load_state(STORE_ID, None, self.root, NOW_DT + dt.timedelta(days=15))
+        self.assertIsNone(state.policy)
+        self.assertIsNotNone(state.unknown_reason)
+
+    def test_future_checkout_timestamp_is_rejected(self):
+        self._bind(self.digest)
+        cache = self._prime_then_outage()
+        self._edit(cache, cached_at=(LATER_DT + dt.timedelta(days=1)).isoformat())
+        state = fleet_policy.load_state(STORE_ID, None, self.root, LATER_DT)
+        self.assertIsNone(state.policy)
+
+    def test_future_or_missing_host_freshness_fails_closed(self):
+        self._bind(self.digest)
+        self._prime_then_outage()
+        state = fleet_policy.load_state(STORE_ID, None, self.root, NOW_DT - dt.timedelta(seconds=1))
+        self.assertIsNone(state.policy)
+        freshness = fleet_policy._freshness_path(self.root, fleet_policy._cache_source(str(self.source)), self.digest)
+        freshness.unlink()
+        state = fleet_policy.load_state(STORE_ID, None, self.root, LATER_DT)
+        self.assertIsNone(state.policy)
+
+    def test_checkout_cannot_supply_freshness_state(self):
+        self._bind(self.digest)
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / ".atlas" / "state")}):
+            self._prime_then_outage()
+            state = fleet_policy.load_state(STORE_ID, None, self.root, LATER_DT)
+            self.assertIsNone(state.policy)
 
     def test_tampered_policy_field_cannot_exempt_pinned_store(self):
         self._bind(self.digest)

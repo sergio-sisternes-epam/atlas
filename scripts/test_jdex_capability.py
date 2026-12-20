@@ -148,7 +148,7 @@ class DecisionTable(PolicyCase):
         xdg = self.tmp / "xdg"
         digest = "sha256:" + hashlib.sha256(Path(pol).read_bytes()).hexdigest()
         write(xdg, "atlas/fleet-policy.binding.json", json.dumps({"source": pol, "digest": digest}))
-        env = {"XDG_CONFIG_HOME": str(xdg)}
+        env = {"XDG_CONFIG_HOME": str(xdg), "XDG_STATE_HOME": str(self.tmp / "state")}
         self.decide(self.root, None, "2027-01-01T00:00:00Z", env=env)
         Path(pol).unlink()
         self.assertEqual(self.decide(self.root, None, "2027-01-14T00:00:00Z", env=env)[1], ["JDEX-MIGRATION-PENDING"])

@@ -210,10 +210,13 @@ def _ignores_in(text: str) -> set[str]:
 
 
 def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
+    from ..core.markdown_links import reference_destinations
+
     issues: list[dict] = []
     parent = path.parent
-    for m in MD_LINK.finditer(body):
-        target = m.group(2).strip()
+    targets = [m.group(2).strip() for m in MD_LINK.finditer(body)]
+    targets.extend(destination for _, _, destination in reference_destinations(body))
+    for target in targets:
         if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
             continue
         if target.startswith("<") and ">" in target:
@@ -224,6 +227,9 @@ def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
         else:
             # strip optional title
             target = target.split()[0].strip("\"'")
+            target = target.split("#", 1)[0]
+            if not target:
+                continue
         if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
             continue
         cand = (parent / target).resolve()

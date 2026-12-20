@@ -191,6 +191,23 @@ def test_move_rewrites_root_relative_links():
     assert count == 1 and text == "[alpha](beta.md)\n"
 
 
+def test_move_rewrites_reference_definitions_and_validate_checks_them(tmp_path):
+    from atlas_cli.commands.validate import _check_internal_links
+
+    root = tmp_path
+    (root / "notes").mkdir()
+    (root / "notes" / "beta.md").write_text("ok", encoding="utf-8")
+    page = root / "notes" / "consumer.md"
+    text = '[a]: alpha.md#part "Title"\n[b]: <alpha.md#part> \'Title\'\n[c]:\n  alpha.md\n```\n[d]: alpha.md\n```\n'
+    files = {"notes/alpha.md", "notes/consumer.md"}
+    mapping = mv._mapper({"notes/alpha.md": "notes/beta.md"}, "notes/alpha.md", "notes/beta.md")
+    rewritten, count = mv._rewrite_text(text, "notes/consumer.md", "notes/consumer.md", mapping, files)
+    assert count == 3
+    assert rewritten == '[a]: beta.md#part "Title"\n[b]: <beta.md#part> \'Title\'\n[c]:\n  beta.md\n```\n[d]: alpha.md\n```\n'
+    assert _check_internal_links(root, page, rewritten) == []
+    assert len(_check_internal_links(root, page, text)) == 3
+
+
 def test_ingest_respects_and_releases_writer_lock(tmp_path):
     root = make_store(tmp_path, raw=True)
     lock = acquire_store_lock(root, "test")

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..core import gitcmd, raw, redirects, xref
+from ..core import gitcmd, markdown_links, raw, redirects, xref
 from ..core.capabilities import effective
 from ..core.paths import has_symlink_component, store_root
 from ..core.schema import load_schema
@@ -180,7 +180,16 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
             new = f"<{new}>"
         return f"{m.group(1)}{new}{m.group(3)}"
 
-    return LINK_RE.sub(sub, text), count
+    text = LINK_RE.sub(sub, text)
+    for start, end, dest in reversed(list(markdown_links.reference_destinations(text))):
+        angled = dest.startswith("<")
+        new = relink(dest[1:-1] if angled else dest)
+        if new is not None:
+            if angled or " " in new:
+                new = f"<{new}>"
+            text = text[:start] + new + text[end:]
+            count += 1
+    return text, count
 
 
 def plan_move(

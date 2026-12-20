@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -274,10 +275,47 @@ def _exclude_cache(project: Path) -> None:
         pass
 
 
-def _write_cache(project: Path, doc: dict[str, Any], data: bytes, fmt: str, now: dt.datetime, source: str) -> None:
+def _freshness_path(project: Path, source: str, digest: str) -> Path:
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    if not state_home.is_absolute():
+        raise PolicyError("XDG_STATE_HOME must be absolute")
+    key = hashlib.sha256(json.dumps([str(project.resolve()), source, digest]).encode()).hexdigest()
+    path = state_home / "atlas" / "fleet-policy-freshness" / f"{key}.json"
+    try:
+        path.resolve().relative_to(project.resolve())
+    except ValueError:
+        return path
+    raise PolicyError("policy freshness state must be outside the checkout")
+
+
+def _write_freshness(project: Path, source: str, digest: str, now: dt.datetime) -> None:
+    path = _freshness_path(project, source, digest)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            tmp = Path(handle.name)
+            json.dump({"cached_at": now.astimezone(dt.timezone.utc).isoformat()}, handle)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _read_freshness(project: Path, source: str, digest: str) -> dt.datetime | None:
+    try:
+        data = json.loads(_freshness_path(project, source, digest).read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("cached_at"), str):
+            return None
+        return parse_instant(data["cached_at"])
+    except (OSError, ValueError, PolicyError):
+        return None
+
+
+def _write_cache(project: Path, doc: dict[str, Any], data: bytes, fmt: str, now: dt.datetime, source: str, *, pinned: bool) -> str | None:
     path = _cache_path(project, str(doc.get("issuer") or "unknown"))
     if _cache_unsafe(project, path.parent.name, path.name):
-        return
+        return "policy cache path is unsafe"
     _exclude_cache(project)
     record = {
         "cached_at": now.astimezone(dt.timezone.utc).isoformat(),
@@ -290,8 +328,11 @@ def _write_cache(project: Path, doc: dict[str, Any], data: bytes, fmt: str, now:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    except OSError:
-        pass
+        if pinned:
+            _write_freshness(project, source, record["digest"], now)
+    except (OSError, PolicyError) as e:
+        return f"policy cache could not be saved: {e}"
+    return None
 
 
 def _tracked_caches(project: Path) -> set[str] | None:
@@ -410,18 +451,23 @@ def load_state(
             if binding.digest and binding.digest != digest:
                 raise PolicyError("policy digest does not match the binding")
             state.policy, state.digest, state.source = doc, digest, "live"
-            _write_cache(project, doc, data, fmt, now, _cache_source(binding.source))
+            cache_note = _write_cache(project, doc, data, fmt, now, _cache_source(binding.source), pinned=bool(binding.digest))
+            if cache_note:
+                state.notes.append(cache_note)
         except PolicyError as e:
             state.notes.append(str(e))
             doc = None
             for cache in _read_caches(project):
                 if cache.get("source") != _cache_source(binding.source):
                     continue
+                if not binding.digest:
+                    continue
+                cached_at = _read_freshness(project, _cache_source(binding.source), binding.digest)
                 try:
-                    cached_at = parse_instant(str(cache.get("cached_at")))
+                    checkout_time = parse_instant(str(cache.get("cached_at")))
                 except ValueError:
                     continue
-                if (now - cached_at).total_seconds() <= CACHE_MAX_AGE_DAYS * 86400:
+                if cached_at is not None and cached_at == checkout_time and 0 <= (now - cached_at).total_seconds() <= CACHE_MAX_AGE_DAYS * 86400:
                     verified = _verified_cache(cache, binding.digest, require_header)
                     if verified is None:
                         continue
