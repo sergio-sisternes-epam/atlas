@@ -56,6 +56,43 @@
 	--sl-shadow-sm: var(--shadow-sm);
 	--sl-shadow-md: var(--shadow-md);
 	--sl-shadow-lg: var(--shadow-lg);
+
+	/* Lock Starlight's hue palette to atlas-style semantic pairs, so cards,
+	   badges and asides never fall back to off-brand rainbow colours. */
+	--sl-color-blue-low: var(--color-info-muted);
+	--sl-color-blue: var(--color-info);
+	--sl-color-blue-high: var(--color-text);
+	--sl-color-green-low: var(--color-success-muted);
+	--sl-color-green: var(--color-success);
+	--sl-color-green-high: var(--color-text);
+	--sl-color-red-low: var(--color-danger-muted);
+	--sl-color-red: var(--color-danger);
+	--sl-color-red-high: var(--color-text);
+	--sl-color-orange-low: var(--color-accent-muted);
+	--sl-color-orange: var(--color-accent);
+	--sl-color-orange-high: var(--color-text);
+	--sl-color-purple-low: var(--color-accent-muted);
+	--sl-color-purple: var(--color-accent);
+	--sl-color-purple-high: var(--color-text);
+
+	--sl-badge-default-bg: var(--color-accent-muted);
+	--sl-badge-default-border: var(--color-accent);
+	--sl-badge-default-text: var(--color-text);
+	--sl-badge-note-bg: var(--color-info-muted);
+	--sl-badge-note-border: var(--color-info);
+	--sl-badge-note-text: var(--color-text);
+	--sl-badge-tip-bg: var(--color-accent-muted);
+	--sl-badge-tip-border: var(--color-accent);
+	--sl-badge-tip-text: var(--color-text);
+	--sl-badge-caution-bg: var(--color-accent-muted);
+	--sl-badge-caution-border: var(--color-accent);
+	--sl-badge-caution-text: var(--color-text);
+	--sl-badge-success-bg: var(--color-success-muted);
+	--sl-badge-success-border: var(--color-success);
+	--sl-badge-success-text: var(--color-text);
+	--sl-badge-danger-bg: var(--color-danger-muted);
+	--sl-badge-danger-border: var(--color-danger);
+	--sl-badge-danger-text: var(--color-text);
 }
 
 /* gray-7 exists only in Starlight's light palette. */
@@ -68,65 +105,81 @@
 	--sl-content-width: var(--content-wide);
 }
 
-/* Asides: note -> info, tip -> success, caution and danger -> danger. */
-.starlight-aside--note {
-	--sl-color-asides-text-accent: var(--color-text);
-	--sl-color-asides-border: var(--color-info);
-	background-color: var(--color-info-muted);
+/* ---- Browser surfaces: selection, caret, focus, scrollbars ---- */
+
+::selection {
+	color: var(--color-text);
+	background-color: color-mix(in srgb, var(--color-accent) 28%, transparent);
 }
 
-.starlight-aside--tip {
-	--sl-color-asides-text-accent: var(--color-text);
-	--sl-color-asides-border: var(--color-success);
-	background-color: var(--color-success-muted);
-}
-
-.starlight-aside--caution,
-.starlight-aside--danger {
-	--sl-color-asides-text-accent: var(--color-text);
-	--sl-color-asides-border: var(--color-danger);
-	background-color: var(--color-danger-muted);
-}
-
-.starlight-aside--note .starlight-aside__icon {
-	color: var(--color-info);
-}
-
-.starlight-aside--tip .starlight-aside__icon {
-	color: var(--color-success);
-}
-
-.starlight-aside--caution .starlight-aside__icon,
-.starlight-aside--danger .starlight-aside__icon {
-	color: var(--color-danger);
-}
-
-.starlight-aside .starlight-aside__content a {
-	color: var(--color-accent);
+:root {
+	caret-color: var(--color-accent);
+	accent-color: var(--color-accent);
+	scrollbar-color: var(--color-border) transparent;
 }
 
 :focus-visible {
-	outline-color: var(--color-focus-ring);
+	outline: calc(var(--border-width) * 2) solid var(--color-focus-ring);
+	outline-offset: calc(var(--border-width) * 2);
 }
+
+/* ---- Typography and vertical rhythm ---- */
 
 h1#_top,
 .hero h1 {
 	font-weight: var(--weight-bold);
+	letter-spacing: -0.02em;
 }
 
 .sl-markdown-content :is(h2, h3) {
 	line-height: var(--leading-snug);
+	font-weight: var(--weight-semibold);
+	letter-spacing: -0.01em;
+}
+
+/* More air above a heading than below it. */
+.sl-markdown-content h2:not(:first-child) {
+	margin-top: var(--space-7);
+}
+
+.sl-markdown-content h3:not(:first-child) {
+	margin-top: var(--space-6);
+}
+
+.sl-markdown-content :is(h2, h3) + * {
+	margin-top: var(--space-3);
+}
+
+/* Block components breathe evenly in the reading column. */
+.sl-markdown-content
+	> :is(table, .starlight-aside, .expressive-code, blockquote, .card-grid, .atlas-layers):not(:first-child) {
+	margin-top: var(--space-5);
+}
+
+.sl-markdown-content
+	> :is(table, .starlight-aside, .expressive-code, blockquote, .card-grid, .atlas-layers)
+	+ * {
+	margin-top: var(--space-5);
 }
 
 /* Links read as accent; underline on hover for clarity in Read mode. */
 .sl-markdown-content a:not(:where(.not-content *)) {
 	color: var(--color-accent);
 	text-decoration-thickness: var(--border-width);
+	text-decoration-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
 	text-underline-offset: var(--space-1);
+	transition: color var(--ease), text-decoration-color var(--ease);
 }
 
 .sl-markdown-content a:not(:where(.not-content *)):hover {
 	color: var(--color-accent-hover);
+	text-decoration-color: currentColor;
+}
+
+/* ---- Chrome: header, sidebar, table of contents ---- */
+
+.header {
+	box-shadow: var(--shadow-sm);
 }
 
 /* Header: the wordmark is text, not accent. */
@@ -144,11 +197,17 @@ h1#_top,
 	color: var(--color-accent);
 }
 
+.sidebar-content a:not([aria-current='page']):hover {
+	color: var(--color-text);
+	background-color: color-mix(in srgb, var(--color-accent-muted) 60%, transparent);
+}
+
 /* Active sidebar item: accent text on the accent-muted selection fill. */
 .sidebar-content a[aria-current='page'],
 .sidebar-content a[aria-current='page']:hover,
 .sidebar-content a[aria-current='page']:focus {
 	color: var(--color-accent);
+	font-weight: var(--weight-medium);
 	background-color: var(--color-accent-muted);
 }
 
@@ -156,38 +215,327 @@ h1#_top,
 	font-size: var(--text-body);
 }
 
-/* Inline code in light: the white chip needs an edge on the light canvas. */
-:root[data-theme='light'] .sl-markdown-content code:not(:where(.not-content *)) {
+starlight-toc nav a {
+	color: var(--color-text-muted);
+	transition: color var(--ease), background-color var(--ease);
+}
+
+starlight-toc nav a:hover {
+	color: var(--color-text);
+}
+
+/* Active TOC entry mirrors the active sidebar item. */
+starlight-toc nav a[aria-current='true'],
+starlight-toc nav a[aria-current='true']:hover {
+	color: var(--color-accent);
+	font-weight: var(--weight-medium);
+	background-color: var(--color-accent-muted);
+}
+
+/* ---- Asides: 1px semantic frame, tinted fill, high-contrast text ---- */
+
+.starlight-aside {
+	--atlas-aside: var(--color-info);
+	padding: var(--space-4) var(--space-5);
+	border: var(--border-width) solid color-mix(in srgb, var(--atlas-aside) 40%, var(--color-border));
+	border-radius: var(--radius-md);
+	color: var(--color-text);
+	--sl-color-asides-text-accent: var(--color-text);
+	--sl-color-asides-border: var(--atlas-aside);
+}
+
+.starlight-aside--note {
+	--atlas-aside: var(--color-info);
+	background-color: var(--color-info-muted);
+}
+
+.starlight-aside--tip {
+	--atlas-aside: var(--color-success);
+	background-color: var(--color-success-muted);
+}
+
+.starlight-aside--caution {
+	--atlas-aside: var(--color-accent);
+	background-color: var(--color-accent-muted);
+}
+
+.starlight-aside--danger {
+	--atlas-aside: var(--color-danger);
+	background-color: var(--color-danger-muted);
+}
+
+.starlight-aside__title {
+	font-size: var(--text-body);
+	font-weight: var(--weight-semibold);
+}
+
+.starlight-aside__icon {
+	color: var(--atlas-aside);
+}
+
+.starlight-aside .starlight-aside__content a {
+	color: var(--color-accent);
+}
+
+.sl-markdown-content .starlight-aside code:not(:where(.not-content *)) {
+	border-color: color-mix(in srgb, var(--atlas-aside) 30%, var(--color-border));
+	background-color: color-mix(in srgb, var(--color-surface) 55%, transparent);
+}
+
+/* ---- Inline code: one quiet pill in both themes ---- */
+
+.sl-markdown-content code:not(:where(.not-content *)) {
+	padding: 0.0625rem var(--space-1);
 	border: var(--border);
 	border-radius: var(--radius-sm);
-}
-
-/* Tables: quiet rules, muted header fill. */
-.sl-markdown-content table {
-	font-size: var(--text-small);
-	line-height: var(--leading-small);
-}
-
-.sl-markdown-content th {
 	background-color: var(--color-surface-raised);
 }
 
-/* Search matches get a soft selection fill; text stays in the text colour. */
+/* Light canvas and the white chip need the border to read; dark gets a softer edge. */
+:root[data-theme='dark'] .sl-markdown-content code:not(:where(.not-content *)) {
+	border-color: color-mix(in srgb, var(--color-border) 70%, transparent);
+}
+
+/* ---- Blockquotes ---- */
+
+.sl-markdown-content blockquote:not(:where(.not-content *)) {
+	padding: var(--space-3) var(--space-4);
+	border: var(--border);
+	border-radius: var(--radius-md);
+	color: var(--color-text);
+	background-color: var(--color-surface);
+}
+
+/* ---- Tables: surface card, tinted header, quiet rules ---- */
+
+.sl-markdown-content table:not(:where(.not-content *)) {
+	width: fit-content;
+	max-width: 100%;
+	border: var(--border);
+	border-radius: var(--radius-md);
+	background-color: var(--color-surface);
+	box-shadow: var(--shadow-sm);
+	font-size: var(--text-small);
+	line-height: var(--leading-small);
+	font-variant-numeric: tabular-nums;
+	overscroll-behavior-x: contain;
+	scrollbar-width: thin;
+}
+
+.sl-markdown-content :is(th, td):not(:where(.not-content *)),
+.sl-markdown-content :is(th:first-child, td:first-child):not(:where(.not-content *)),
+.sl-markdown-content :is(th:last-child, td:last-child):not(:where(.not-content *)) {
+	padding: calc(var(--space-2) + var(--space-1) / 2) var(--space-4);
+	border-bottom: var(--border);
+}
+
+/* :is() matches Starlight's first/last-child specificity so the header rule wins. */
+.sl-markdown-content :is(th, th:first-child, th:last-child):not(:where(.not-content *)) {
+	color: var(--color-text);
+	font-weight: var(--weight-semibold);
+	white-space: nowrap;
+	vertical-align: bottom;
+	background-color: color-mix(in srgb, var(--color-accent-muted) 55%, var(--color-surface));
+	border-bottom-color: color-mix(in srgb, var(--color-accent) 22%, var(--color-border));
+}
+
+.sl-markdown-content td:not(:where(.not-content *)) {
+	color: var(--color-text);
+	transition: background-color var(--ease);
+}
+
+.sl-markdown-content tbody tr:nth-child(even) > td:not(:where(.not-content *)) {
+	background-color: color-mix(in srgb, var(--color-bg) 40%, var(--color-surface));
+}
+
+.sl-markdown-content tbody tr:hover > td:not(:where(.not-content *)) {
+	background-color: color-mix(in srgb, var(--color-accent-muted) 65%, var(--color-surface));
+}
+
+.sl-markdown-content tbody tr:last-child > td:not(:where(.not-content *)) {
+	border-bottom: 0;
+}
+
+/* Value columns may wrap long code; the key column keeps identifiers whole.
+   The minimum keeps columns legible, so narrow screens scroll instead of crushing. */
+.sl-markdown-content td:not(:first-child):not(:where(.not-content *)) {
+	min-width: calc(var(--space-8) * 1.5);
+}
+
+.sl-markdown-content td:not(:first-child) code:not(:where(.not-content *)) {
+	overflow-wrap: anywhere;
+}
+
+/* Narrow screens: give columns room and let the table scroll inside its frame. */
+@media (max-width: 50rem) {
+	.sl-markdown-content td:not(:first-child):not(:where(.not-content *)) {
+		min-width: calc(var(--space-8) * 2);
+	}
+
+	.sl-markdown-content td:last-child:not(:first-child):not(:where(.not-content *)) {
+		min-width: calc(var(--space-8) * 3.5);
+	}
+}
+
+.sl-markdown-content code:not(:where(.not-content *)) {
+	-webkit-box-decoration-break: clone;
+	box-decoration-break: clone;
+}
+
+:root[data-theme='light'] .sl-markdown-content :is(th, td) code:not(:where(.not-content *)) {
+	background-color: var(--color-bg);
+}
+
+/* ---- Code blocks: Expressive Code frames on Atlas surfaces ---- */
+
+html:root[data-theme] .sl-markdown-content .expressive-code,
+html:root[data-theme] .expressive-code {
+	--ec-brdCol: var(--color-border);
+	--ec-brdRad: var(--radius-md);
+	--ec-codeBg: var(--color-surface);
+	--ec-codeSelBg: color-mix(in srgb, var(--color-accent) 28%, transparent);
+	--ec-focusBrd: var(--color-focus-ring);
+	--ec-frm-edBg: var(--color-surface);
+	--ec-frm-trmBg: var(--color-surface);
+	--ec-frm-edTabBarBg: color-mix(in srgb, var(--color-bg) 55%, var(--color-surface));
+	--ec-frm-edTabBarBrdCol: var(--color-border);
+	--ec-frm-edTabBarBrdBtmCol: var(--color-border);
+	--ec-frm-edActTabBg: var(--color-surface);
+	--ec-frm-edActTabFg: var(--color-text);
+	--ec-frm-edActTabIndTopCol: var(--color-accent);
+	--ec-frm-edActTabIndBtmCol: var(--color-surface);
+	--ec-frm-trmTtbBg: color-mix(in srgb, var(--color-bg) 55%, var(--color-surface));
+	--ec-frm-trmTtbFg: var(--color-text-muted);
+	--ec-frm-trmTtbBrdBtmCol: var(--color-border);
+	--ec-frm-inlBtnFg: var(--color-text-muted);
+	--ec-frm-inlBtnBg: var(--color-text-muted);
+	--ec-frm-inlBtnBrd: var(--color-border);
+	--ec-frm-inlBtnBrdOpa: 1;
+	--ec-frm-tooltipSuccessBg: var(--color-success);
+	--ec-frm-tooltipSuccessFg: var(--color-surface);
+}
+
+.expressive-code .frame {
+	box-shadow: var(--shadow-sm);
+	border-radius: var(--radius-md);
+}
+
+.expressive-code .frame pre {
+	scrollbar-width: thin;
+}
+
+.expressive-code .copy button {
+	border-radius: var(--radius-sm);
+	background-color: var(--color-surface-raised);
+}
+
+/* ---- Search ---- */
+
 #starlight__search mark {
 	color: var(--color-text);
 	background-color: var(--color-accent-muted);
 }
 
-/* Cards: surface with a hairline border, no neon. */
+/* ---- Cards, link cards and pagination ---- */
+
 .card {
+	--sl-card-border: color-mix(in srgb, var(--color-accent) 35%, var(--color-border));
+	--sl-card-bg: var(--color-accent-muted);
 	border: var(--border);
 	border-radius: var(--radius-lg);
 	background-color: var(--color-surface);
 	box-shadow: var(--shadow-sm);
 }
 
+.card .icon {
+	color: var(--color-accent);
+	border-radius: var(--radius-sm);
+}
+
+.card .title {
+	color: var(--color-text);
+}
+
+.card .body {
+	color: var(--color-text);
+	line-height: var(--leading-body);
+}
+
+.sl-link-card,
+.pagination-links a {
+	border: var(--border);
+	border-radius: var(--radius-md);
+	background-color: var(--color-surface);
+	box-shadow: var(--shadow-sm);
+	transition: border-color var(--ease), box-shadow var(--ease), transform var(--ease);
+}
+
+.sl-link-card:hover,
+.pagination-links a:hover {
+	border-color: var(--color-accent);
+	background-color: var(--color-surface);
+	box-shadow: var(--shadow-md);
+}
+
+.sl-link-card .title,
+.pagination-links .link-title {
+	color: var(--color-text);
+	font-weight: var(--weight-semibold);
+}
+
+.pagination-links .link-title {
+	font-size: var(--text-h3);
+}
+
+.sl-link-card .description,
+.pagination-links a {
+	color: var(--color-text-muted);
+}
+
+.sl-link-card:hover .icon,
+.pagination-links a:hover svg {
+	color: var(--color-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sl-link-card,
+	.pagination-links a,
+	.sl-markdown-content a,
+	.sl-markdown-content td {
+		transition: none;
+	}
+}
+
+/* ---- Hero ---- */
+
+.hero {
+	padding-bottom: var(--space-7);
+	border-bottom: var(--border);
+}
+
 .hero > img {
 	width: calc(var(--space-8) * 2);
+}
+
+.hero .tagline {
+	max-width: var(--content-max);
+	color: var(--color-text-muted);
+	line-height: var(--leading-body);
+}
+
+.hero .actions {
+	gap: var(--space-4) var(--space-5);
+}
+
+.sl-link-button.primary {
+	box-shadow: var(--shadow-sm);
+	transition: background-color var(--ease), box-shadow var(--ease);
+}
+
+.sl-link-button.primary:hover {
+	color: var(--color-surface);
+	background-color: var(--color-accent-hover);
+	box-shadow: var(--shadow-md);
 }
 
 /* ---- Atlas components ---- */
