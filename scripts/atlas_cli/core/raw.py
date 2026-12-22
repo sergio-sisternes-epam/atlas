@@ -217,6 +217,53 @@ def parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
     return oid[7:].decode("ascii"), int(size)
 
 
+def _index_pointer(root: Path, rel_path: str) -> tuple[str, int] | None:
+    """Pointer recorded for ``rel_path`` in the Git index (what ``git lfs`` cleaned), if any."""
+    try:
+        proc = gitcmd.git(Path(root), "--literal-pathspecs", "ls-files", "-s", "-z", "--", rel_path, check=False)
+    except gitcmd.GitError:
+        return None
+    entries = [e for e in proc.stdout.split(b"\0") if e] if proc.returncode == 0 else []
+    if len(entries) != 1:
+        return None
+    head, _, name = entries[0].partition(b"\t")
+    fields = head.split()
+    if len(fields) != 3 or fields[2] != b"0" or name.decode("utf-8", "surrogateescape") != rel_path:
+        return None
+    blob = fields[1].decode("ascii", "replace")
+    try:
+        size = gitcmd.git(Path(root), "cat-file", "-s", blob, check=False)
+        if size.returncode != 0 or int(size.stdout.strip() or b"0") >= MAX_POINTER_BYTES:
+            return None
+        data = gitcmd.git(Path(root), "cat-file", "blob", blob, check=False)
+    except (gitcmd.GitError, ValueError):
+        return None
+    return parse_lfs_pointer(data.stdout) if data.returncode == 0 else None
+
+
+def read_payload_pointer(root: Path, rel_path: str) -> tuple[tuple[str, int] | None, bool]:
+    """``((oid, size) | None, hydrated)`` for a ``.raw.blob`` in the working tree.
+
+    A worktree pointer is used as-is. A normal ``git lfs`` checkout replaces the
+    pointer with payload bytes: those are accepted only when the file is tracked
+    with a valid index pointer *and* the bytes hash to that pointer's oid and size
+    (``hydrated`` is then true). Modified hydrated files and untracked non-pointer
+    blobs yield ``None``.
+    """
+    path = Path(root) / rel_path
+    with path.open("rb") as fh:
+        ptr = parse_lfs_pointer(fh.read(MAX_POINTER_BYTES))
+    if ptr is not None:
+        return ptr, False
+    tracked = _index_pointer(root, rel_path)
+    if tracked is None or path.stat().st_size != tracked[1]:
+        return None, False
+    got, got_size = _stream_sha256(path)
+    if got != tracked[0] or got_size != tracked[1]:
+        return None, False
+    return tracked, True
+
+
 def make_lfs_pointer(oid: str, size: int) -> bytes:
     return LFS_VERSION_LINE + f"\noid sha256:{oid}\nsize {size}\n".encode("ascii")
 
@@ -519,8 +566,7 @@ def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> t
     if unsafe_path(root, rel):
         return None, f"extraction payload {rel} {UNSAFE_PATH}"
     try:
-        with (Path(root) / rel).open("rb") as pointer_file:
-            ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
+        ptr, hydrated = read_payload_pointer(root, rel)
     except OSError:
         return None, f"extraction payload {rel} missing"
     if ptr is None:
@@ -529,7 +575,9 @@ def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> t
         return None, f"extraction payload {rel} object check {DEFERRED}"
     obj = gitcmd.lfs_object_path(Path(root), ptr[0])
     if obj is None or not obj.is_file():
-        return None, f"extraction payload {rel} is not hydrated"
+        if not hydrated:
+            return None, f"extraction payload {rel} is not hydrated"
+        obj = Path(root) / rel
     data = obj.read_bytes()
     if len(data) != ptr[1] or sha256_hex(data) != ptr[0]:
         return None, f"extraction payload {rel} object is corrupt"
@@ -660,8 +708,7 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
         if not regular_file(p):
             out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel} is absent"))
             continue
-        with p.open("rb") as pointer_file:
-            ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
+        ptr, hydrated = read_payload_pointer(root, rel)
         if ptr is None:
             out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel} is not a Git LFS pointer"))
             continue
@@ -689,6 +736,8 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
             out.append(("RAW-HASH-MISMATCH", "critical", f"{label} pointer size {size} != content_bytes {want_size}"))
         if verify:
             obj = gitcmd.lfs_object_path(Path(root), oid)
+            if (obj is None or not obj.is_file()) and hydrated:
+                obj = p
             if obj is None or not obj.is_file():
                 out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel}: LFS object {oid[:12]} is missing"))
                 continue
@@ -835,8 +884,7 @@ def validate_store(
             if unsafe_path(root, p):
                 add("RAW-PAYLOAD-MISSING", "critical", p, f"payload blob {UNSAFE_PATH}")
             else:
-                with (root / p).open("rb") as pointer_file:
-                    ptr = parse_lfs_pointer(pointer_file.read(MAX_POINTER_BYTES))
+                ptr, _ = read_payload_pointer(root, p)
                 if ptr is None:
                     add("RAW-PAYLOAD-MISSING", "critical", p, "payload blob is not a Git LFS pointer")
                 elif ptr[1] > MAX_OBJECT_BYTES:

@@ -25,6 +25,7 @@ from ..core.schema import load_schema, staging_dir_name
 
 HARD_MAX_ENV = "ATLAS_EVIDENCE_HARD_MAX_TOKENS"
 RESTRICTED_ENV = "ATLAS_EVIDENCE_AUTHORISED"
+SIGNERS_ENV = "ATLAS_ADMISSION_ALLOWED_SIGNERS"
 DEFAULT_HARD_MAX_TOKENS = 8000
 DEFAULT_MAX_EVIDENCE_BYTES = 65536
 
@@ -94,6 +95,16 @@ def _truncate(text: bytes, budget_tokens: int) -> tuple[bytes, bool]:
     return out, True
 
 
+def _require_signature(rec: raw.Receipt) -> None:
+    """Configured admission signers bind the receipt before its sensitivity or payloads are trusted."""
+    signers = os.environ.get(SIGNERS_ENV)
+    if not signers:
+        return
+    ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
+    if not ok:
+        raise EvidenceError(4, f"target receipt signature is not trusted ({code}: {msg})")
+
+
 def _hydrate(root: Path, env: raw.Envelope) -> None:
     """Fetch only the single extraction object this edge needs (``--fetch``)."""
     extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else {}
@@ -155,6 +166,7 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
     rec = recs.get(str(adm.get("receipt_id") or ""))
     if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
         raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
+    _require_signature(rec)
     if env.meta.get("sensitivity") == "restricted" and os.environ.get(RESTRICTED_ENV) != "1":
         raise EvidenceError(3, f"restricted evidence requires store evidence authorisation ({RESTRICTED_ENV}=1)")
     if not e.target_hash or e.target_hash != env.content_hash:
@@ -262,6 +274,7 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
         rec = recs.get(str(adm.get("receipt_id") or ""))
         if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
             raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
+        _require_signature(rec)
         caps = effective(schema)["raw"]
         checks = raw.check_envelope_fields(env, caps) + raw.check_payloads(r, env, False, raw.RawReport(), rec, caps)
         integrity = [msg for _, severity, msg in checks if severity == "critical"]
@@ -359,7 +372,7 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
             "security_domain": rec.data.get("security_domain"),
             "schema_errors": receipts.schema_errors(rec.data),
         }
-        signers = allowed_signers or os.environ.get("ATLAS_ADMISSION_ALLOWED_SIGNERS")
+        signers = allowed_signers or os.environ.get(SIGNERS_ENV)
         if signers:
             ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
             receipt_info["signature"] = {"verified": ok, "code": code or None, "message": msg}
@@ -370,10 +383,9 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
         if raw.unsafe_path(r, prel) or not regular_file(r / prel):
             payloads.append({"path": prel, "oid": None, "size": None, "hydrated": False})
             continue
-        with (r / prel).open("rb") as pointer_file:
-            ptr = raw.parse_lfs_pointer(pointer_file.read(raw.MAX_POINTER_BYTES))
+        ptr, worktree_hydrated = raw.read_payload_pointer(r, prel)
         obj = gitcmd.lfs_object_path(r, ptr[0]) if ptr else None
-        payloads.append({"path": prel, "oid": ptr[0] if ptr else None, "size": ptr[1] if ptr else None, "hydrated": bool(obj and obj.is_file())})
+        payloads.append({"path": prel, "oid": ptr[0] if ptr else None, "size": ptr[1] if ptr else None, "hydrated": worktree_hydrated or bool(obj and obj.is_file())})
     critical = [f for f in findings if f["severity"] == "critical"]
     payload = {
         "ok": not critical,
@@ -423,7 +435,7 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
     critical = list(report.critical) + crit
     warnings = list(report.warnings) + warn
     signatures: dict[str, Any] = {"checked": 0, "verified": 0}
-    signers = allowed_signers or os.environ.get("ATLAS_ADMISSION_ALLOWED_SIGNERS")
+    signers = allowed_signers or os.environ.get(SIGNERS_ENV)
     if signers:
         recs, _ = raw.load_receipts(r)
         for rec in recs.values():

@@ -665,7 +665,12 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
         tip = gitcmd.out(r, "rev-parse", f"refs/heads/{branch}^{{commit}}")
         rp_rel = f"{MIGRATION_DIR}/{mid}.json"
         data = json.loads(gitcmd.out(r, "show", f"{tip}:{rp_rel}"))
-        if data.get("local_only") or (load_schema(r)[0] or {}).get("confidentiality_boundary") == "confidential_local_only":
+        current_schema = load_schema(r)[0] or {}
+        store_key = str(current_schema.get("atlas_id") or "")
+        binding = _receipt_binding_problems(data, mid, store_key)
+        if binding:
+            raise JdexCmdError(4, "migration receipt is not bound to this store: " + "; ".join(binding))
+        if data.get("local_only") or current_schema.get("confidentiality_boundary") == "confidential_local_only":
             raise JdexCmdError(6, "confidential_local_only stores are never published by the tool")
         try:
             lock = acquire_store_lock(r, "jdex-publish")
@@ -685,7 +690,11 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
             try:
                 if has_symlink_component(wt, rp_rel):
                     raise JdexCmdError(4, "migration receipt crosses a symlink")
-                if (load_schema(wt)[0] or {}).get("confidentiality_boundary") == "confidential_local_only":
+                candidate = load_schema(wt)[0] or {}
+                if str(candidate.get("atlas_id") or "") != store_key:
+                    # Fleet policy is checked against the current identity; a candidate may not change it.
+                    raise JdexCmdError(4, "migration changes the store atlas_id; publication refused")
+                if candidate.get("confidentiality_boundary") == "confidential_local_only":
                     raise JdexCmdError(6, "confidential_local_only stores are never published by the tool")
                 data["published_revision"] = tip
                 (wt / rp_rel).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -767,13 +776,20 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
         if dirty:
             raise JdexCmdError(5, "working tree is not clean")
         data = json.loads((r / rp_rel).read_text(encoding="utf-8"))
-        baseline = f"refs/tags/{data.get('baseline_tag')}"
+        current_schema, err = load_schema(r)
+        if current_schema is None:
+            raise JdexCmdError(4, err or "missing contract")
+        binding = _receipt_binding_problems(data, mid, str(current_schema.get("atlas_id") or ""))
+        if binding:
+            raise JdexCmdError(4, "migration receipt is not bound to this store: " + "; ".join(binding))
+        baseline_tag, receipt_moves = _rollback_inputs(r, data)
+        baseline = f"refs/tags/{baseline_tag}"
         baseline_files = gitcmd.out(r, "ls-tree", "--name-only", baseline, "--", CONTRACT_NAME, SCHEMA_NAME).splitlines()
         if len(baseline_files) != 1:
             raise JdexCmdError(4, "pre-migration tag must contain exactly one store contract")
         baseline_contract = json.loads(gitcmd.out(r, "show", f"{baseline}:{baseline_files[0]}"))
         baseline_caps = baseline_contract.get("capabilities") or {}
-        moves = list(reversed(data.get("moves") or []))
+        moves = list(reversed(receipt_moves))
         for m in moves:
             if not (r / m["to"]).exists():
                 raise JdexCmdError(3, f"{m['to']} no longer exists; steward resolution required")
@@ -1100,18 +1116,44 @@ def verify(receipt: str, root: str | None, as_json: bool) -> int:
     return 0 if payload["ok"] else 4
 
 
-def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Path | None = None) -> dict[str, Any]:
-    problems: list[str] = []
-    schema, _ = load_schema(r)
+def _receipt_binding_problems(data: Any, mid: str, store_key: str) -> list[str]:
+    """Problems binding a migration receipt to the requested migration id and this store."""
     if not isinstance(data, dict):
-        return {"ok": False, "migration_id": mid, "rolled_back": False, "problems": ["migration receipt must be an object"]}
-    store_key = str((schema or {}).get("atlas_id") or "")
+        return ["migration receipt must be an object"]
+    problems: list[str] = []
     if type(data.get("receipt_version")) is not int or data.get("receipt_version") != 1:
         problems.append("migration receipt_version is missing or unsupported")
     if data.get("migration_id") != mid:
         problems.append("migration migration_id does not match the receipt filename")
     if not store_key or data.get("store_key") != store_key:
         problems.append("migration store_key does not match this store")
+    return problems
+
+
+def _rollback_inputs(r: Path, data: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
+    """Validated ``baseline_tag`` and ``moves`` of a bound migration receipt."""
+    tag = data.get("baseline_tag")
+    if not isinstance(tag, str) or not tag or tag.startswith("-"):
+        raise JdexCmdError(4, "migration receipt baseline_tag is missing or invalid")
+    if gitcmd.git(r, "check-ref-format", f"refs/tags/{tag}", check=False).returncode != 0:
+        raise JdexCmdError(4, "migration receipt baseline_tag is missing or invalid")
+    moves = data.get("moves")
+    if moves is None:
+        moves = []
+    if not isinstance(moves, list):
+        raise JdexCmdError(4, "migration receipt moves must be a list")
+    out: list[dict[str, str]] = []
+    for m in moves:
+        if not isinstance(m, dict) or not all(isinstance(m.get(k), str) and m[k] and not redirects.path_problem(m[k]) for k in ("from", "to")):
+            raise JdexCmdError(4, "migration receipt moves must name store-relative from/to paths")
+        out.append({"from": m["from"], "to": m["to"]})
+    return tag, out
+
+
+def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Path | None = None) -> dict[str, Any]:
+    schema, _ = load_schema(r)
+    store_key = str((schema or {}).get("atlas_id") or "")
+    problems = _receipt_binding_problems(data, mid, store_key)
     if problems:
         return {"ok": False, "migration_id": mid, "rolled_back": False, "problems": problems}
     eff = effective(schema)["jdex"]

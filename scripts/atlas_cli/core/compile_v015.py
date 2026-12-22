@@ -81,7 +81,7 @@ def link_findings(
                     "LINK-INTO-INBOX",
                     "critical",
                     target,
-                    f"atlas:// reference from {ref.store}:{ref.page} targets a .01 Inbox path",
+                    f"atlas:// reference from {ref.source()} targets a .01 Inbox path",
                     store_key,
                 )
             )
@@ -91,7 +91,7 @@ def link_findings(
                     "JDEX-LINK-UNRESOLVED",
                     "critical",
                     target,
-                    f"inbound reference from {ref.store}:{ref.page} cannot be verified after the moves",
+                    f"inbound reference from {ref.source()} cannot be verified after the moves",
                     store_key,
                 )
             )

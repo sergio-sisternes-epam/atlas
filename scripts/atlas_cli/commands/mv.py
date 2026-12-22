@@ -379,7 +379,7 @@ def plan_move(
         target = ref.target_path.strip("/")
         nxt = redirects._step(mapping_red, target)
         if nxt is None or (nxt not in mapping.values() and not any(v.startswith(nxt + "/") or v == nxt for v in mapping.values())):
-            plan.unresolved.append({"consumer": ref.store, "page": ref.page, "target": target})
+            plan.unresolved.append({"consumer": None if ref.withheld else ref.store, "page": ref.page, "target": target})
     return plan, red
 
 

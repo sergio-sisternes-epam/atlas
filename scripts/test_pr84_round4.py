@@ -453,7 +453,10 @@ def test_rollback_preserves_commit_made_before_lock(tmp_path):
     root = make_store(tmp_path)
     git(root, "tag", "baseline")
     mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"
-    write(root, f".atlas/jdex-migration/{mid}.json", json.dumps({"baseline_tag": "baseline", "moves": []}))
+    write(root, f".atlas/jdex-migration/{mid}.json", json.dumps({
+        "receipt_version": 1, "migration_id": mid, "store_key": contract(root)["atlas_id"],
+        "baseline_tag": "baseline", "moves": [],
+    }))
     commit_all(root, "migration receipt")
     real_acquire = schema_upgrade.acquire_store_lock
     latest = []
