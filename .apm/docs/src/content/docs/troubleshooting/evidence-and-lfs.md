@@ -172,7 +172,7 @@ Signatures are verified with `ssh-keygen -Y verify -I kings-guard-admission -n a
 **Severity:** critical.
 
 ```text
-[SELECTOR-INVALID] notes/decision.md: relates_to[0] -> notes/2026-12-01-meeting-87ec10d2.raw.md: quote_hash does not match the selected lines
+[SELECTOR-INVALID] notes/decision.memory.md: relates_to[0] -> notes/2026-12-01-meeting-87ec10d2.raw.md: quote_hash does not match the selected lines
 ```
 
 **Cause.** A `derived_from` edge to a `.raw.md` envelope is a provenance claim. Compile checks it in this order. The message after the colon tells you which check failed:

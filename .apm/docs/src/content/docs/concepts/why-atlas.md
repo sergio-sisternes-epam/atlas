@@ -13,6 +13,25 @@ Atlas is a storage and knowledge-organisation substrate. It is **not** a
 system of record, a closed ontology, or an automatic author of claims. Agents
 create and maintain content; Atlas checks it against the store's contract.
 
+## The invisible network
+
+A requirement in SharePoint, a ticket in Jira, a decision in Confluence, a
+spreadsheet in OneDrive and a pull request on GitHub are the leaves of the
+same tree. The branches are often invisible. Only the people involved,
+collectively, know which decision changed the requirement and which pull
+request implemented it.
+
+Adding retrieval-augmented generation (RAG) to disconnected systems leaves
+the model to reconstruct those links on every query. Vector similarity can
+find tickets that resemble each other in meaning or shape. It cannot, by
+itself, tell you which change shipped a particular fix.
+
+The fastest route is often to follow what is **semantically next**. Start
+with the ticket, follow an explicit `implements` relation back to the change,
+then follow its links to the decision and the evidence. Recording those
+connections once makes the path visible to the next person or agent, even
+when the records use different words.
+
 ## The principles
 
 ### LLM-native durability

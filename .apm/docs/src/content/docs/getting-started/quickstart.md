@@ -1,82 +1,67 @@
 ---
 title: Quickstart
-description: Initialise a store, write a memory, a gist and a schema, compile green and recall what you wrote.
+description: Create a dedicated Atlas repository, mount it in your project, write a memory, a gist and a schema, then compile and recall what you wrote.
 ---
 
-This walkthrough creates a throwaway store inside a git repository, writes the
-three SGM layers for one piece of knowledge, compiles the store green and
-recalls it. Every command and output below comes from a real run of the Atlas
-CLI (version 0.14.2 with the v0.15.0 draft surfaces); only the temporary path
-has been replaced with `<project>`.
+Start at the root of an existing Git project with [Atlas installed](/atlas/getting-started/install/).
+You'll keep the knowledge in a **separate Git repository** and mount it in
+the project as a submodule. Other projects can then use the same store
+without copying its pages.
 
 :::note
 In an agent session you would not run these commands by hand: the agent
-follows the `init`, `remember` and `recall` paths from `SKILL.md`. Doing it
+follows the `init`, `mount`, `remember` and `recall` paths from `SKILL.md`. Doing it
 once manually is the quickest way to see what those paths guarantee. See
 [Use Atlas from an agent](/atlas/getting-started/agent-sessions/).
 :::
 
-## Step 1: Create a store
+## Step 1: Create and mount a dedicated store
 
-`atlas init` writes a first `CONTRACT.json`, `index.md`, `log.md` and the
-default templates. It needs a git repository.
+Create an **empty** repository called `example-atlas` on GitHub, without a
+README, licence or `.gitignore`. Atlas does not create the remote. Replace
+`example-org` with your account or organisation throughout.
+
+Run these commands from the project root. `../example-atlas` is a sibling
+repository, not a folder in the project. `atlas init` writes `CONTRACT.json`,
+`index.md`, `log.md` and the default templates at the root of that repository.
 
 ```bash
-git init project && cd project
-atlas init --root knowledge
+git init -b main ../example-atlas
+atlas init --root ../example-atlas
+atlas compile --root ../example-atlas
+git -C ../example-atlas add CONTRACT.json index.md log.md templates
+git -C ../example-atlas commit -m "Initialise Atlas store"
+git -C ../example-atlas remote add origin https://github.com/example-org/example-atlas.git
+git -C ../example-atlas push -u origin main
+```
+
+Now mount the published branch in your project and resolve the store root:
+
+```bash
+atlas mount github.com/example-org/example-atlas --ref main
+store=$(atlas resolve github.com/example-org/example-atlas)
+printf '%s\n' "$store"
 ```
 
 ```text
-atlas init — root=<project>/knowledge
-wrote CONTRACT.json and 11 templates
+<project>/.atlas/github.com/example-org/example-atlas
 ```
 
-```text
-knowledge/
-├── CONTRACT.json
-├── index.md
-├── log.md
-└── templates/   decision, document, experience, frame, gist, lesson,
-                 memory, protostar, recipe, schema, work (.md)
-```
-
-The generated contract starts like this (`atlas_id` defaults to the directory
-name; mounted stores use a `host/org/repo` id):
-
-```json
-{
-  "schema_version": "1.0",
-  "atlas_id": "knowledge",
-  "title": "New Atlas",
-  "atlas_release": "0.13.0",
-  "structure": {
-    "free_layout": true,
-    "staging_dir": "staging",
-    "require_index_in_folders": true,
-    "reserved_names": ["index.md", "log.md", "staging", "schema.d"]
-  },
-  "compile": {
-    "hard_fail": true,
-    "allow_inline_ignores": true,
-    "min_body_chars": 40,
-    "structure": { "mode": "off" },
-    "core_checks": [
-      "okf_compliance", "frontmatter", "internal_links", "not_just_links",
-      "schema_present", "no_answerable_in_staging", "index_md_present",
-      "index_md_listing"
-    ]
-  }
-}
-```
-
-The full file also carries `templates`, `types`, `memory` (`"layers":
-["schema", "gist", "memory"]`) and `query` (`"search_engine": "grep"`). See
-[CONTRACT.json](/atlas/reference/contract/).
+`atlas mount` registers the submodule in `.gitmodules` and the store in
+`atlas-mesh.json`. Keep running commands from the project root in this shell.
+From now on, edit the **mounted checkout** (`$store`), not the sibling
+checkout you used to initialise it. All page paths below are relative to
+`$store`.
 
 ## Step 2: Write a memory
 
-A memory is the durable, human-readable record. Create
-`knowledge/release/pin-cli-version.md`:
+A memory is the durable, human-readable record. Create its folder:
+
+```bash
+mkdir -p "$store/release"
+```
+
+Write `release/pin-cli-version.memory.md`:
 
 ```markdown
 ---
@@ -101,7 +86,7 @@ without any commit in that store.
 A gist is a short claim derived from one or more same-folder parents. Its
 `description` must appear (after whitespace normalisation) in a parent, so a
 gist can never drift away from its evidence. Create
-`knowledge/release/pin-cli-version.gist.md`:
+`release/pin-cli-version.gist.md`:
 
 ```markdown
 ---
@@ -110,7 +95,7 @@ title: CLI pinning gist
 created: 2026-12-20
 description: CI pins the Atlas CLI to an immutable tag so compile results are reproducible.
 relates_to:
-  - path: release/pin-cli-version.md
+  - path: release/pin-cli-version.memory.md
     kind: derived_from
 ---
 
@@ -120,7 +105,7 @@ The compile gate stays reproducible because the CLI version is pinned.
 ```
 
 Every gist must be covered by a same-folder schema that lists it with
-`kind: related`. Create `knowledge/release/release.schema.md`:
+`kind: related`. Create `release/release.schema.md`:
 
 ```markdown
 ---
@@ -139,27 +124,25 @@ Cue for release-gate knowledge: pinning, tagging and verification.
 ```
 
 :::tip[Suffixes are search handles]
-`.gist.md` and `.schema.md` make files easy to find, but the frontmatter
+`.memory.md`, `.gist.md` and `.schema.md` make files easy to find, but the frontmatter
 `type` is authoritative. `relates_to` paths are store-root-relative.
 :::
 
 ## Step 4: Cue the folder in an index
 
-The folder's `index.md` must list its concept pages, and must cue the schema.
-Create `knowledge/release/index.md`:
+Point readers to the schema rather than listing every gist and memory.
+Create `release/index.md`:
 
 ```markdown
 # Release
 
 - [Release engineering](release.schema.md)
-- [Pin the Atlas CLI in CI](pin-cli-version.md)
-- [CLI pinning gist](pin-cli-version.gist.md)
 ```
 
-and add the folder to the root `knowledge/index.md`:
+Add the folder to the store's root `index.md`:
 
 ```markdown
-# knowledge
+# example-atlas
 
 Initialised by atlas init.
 
@@ -169,25 +152,27 @@ Initialised by atlas init.
 ## Step 5: Compile green
 
 ```bash
-atlas compile --root knowledge
+atlas compile --root "$store"
 ```
 
-```text
-atlas validate — root=<project>/knowledge
-INFO (2):
-  [atlas_indexes_ignored] <project>/.git/info/exclude: added '/.atlas/indexes/' to git info/exclude so derived indexes stay untracked
-  [atlas_index_ignored] <project>/.git/info/exclude: added '/knowledge/.atlas-index/' to git info/exclude so the recall index stays untracked
-mesh: no mesh fragments found — mesh step skipped
-ok — informational findings only
-```
+Exit code `0` means green. On the first run, compile may report that it
+added Git exclude rules to keep derived recall indexes out of commits.
 
-Exit code `0` means green. The two `info` findings record that compile added
-ignore rules to `.git/info/exclude` so derived recall indexes are never
-committed; later runs print `ok — no issues`.
+Commit and push the pages **in the store first**. Then commit the mount
+in the project so that it points to the published store commit:
+
+```bash
+git -C "$store" add release index.md
+git -C "$store" commit -m "Record the CLI pinning decision"
+git -C "$store" push origin main
+git add .gitmodules atlas-mesh.json "$store"
+git commit -m "Mount the Atlas store"
+```
 
 ## Step 6: See what compile protects
 
-Break one rule at a time and compile again.
+Break one rule at a time in the mounted checkout, run `atlas compile --root "$store"`
+and undo each experiment before trying the next. Do not commit these changes.
 
 **Remove the schema cue** from `release/index.md`:
 
@@ -201,7 +186,7 @@ FAIL — critical issues present
 
 ```text
 CRITICAL (1):
-  [stale_upper_page] release/pin-cli-version.gist.md: gist description is not present in its memory parent release/pin-cli-version.md
+  [stale_upper_page] release/pin-cli-version.gist.md: gist description is not present in its memory parent release/pin-cli-version.memory.md
 FAIL — critical issues present
 ```
 
@@ -216,7 +201,7 @@ FAIL — critical issues present
 **Write a page that is only links**, one of them broken, and ask for JSON:
 
 ```bash
-atlas compile --root knowledge --json
+atlas compile --root "$store" --json
 ```
 
 ```json
@@ -225,12 +210,12 @@ atlas compile --root knowledge --json
   "critical": [
     {
       "id": "not_just_links",
-      "path": "release/links-only.md",
+      "path": "release/links-only.memory.md",
       "msg": "body has < 40 non-link prose chars (thin / link-list page)"
     },
     {
       "id": "internal_links",
-      "path": "release/links-only.md",
+      "path": "release/links-only.memory.md",
       "msg": "broken link: missing.md"
     }
   ],
@@ -247,24 +232,21 @@ covers every finding.
 Recall uses `grep` until you opt into a ranked engine:
 
 ```bash
-atlas recall run "pin CLI" --root knowledge
+atlas recall run "pin CLI" --root "$store"
 ```
 
 ```text
-atlas recall run — root=<project>/knowledge
+atlas recall run — root=<project>/.atlas/github.com/example-org/example-atlas
 query: pin CLI
 engine: requested=grep (default) used=grep
 1. release/pin-cli-version.gist.md  score=22 [gist]
    title: CLI pinning gist
-   relates_to: derived_from:release/pin-cli-version.md
+   relates_to: derived_from:release/pin-cli-version.memory.md
    # CLI pinning gist The compile gate stays reproducible because the CLI version is pinned.
-2. release/pin-cli-version.md  score=22 [memory]
+2. release/pin-cli-version.memory.md  score=22 [memory]
    title: Pin the Atlas CLI in CI
    # Pin the Atlas CLI in CI CI pins the Atlas CLI to an immutable tag so compile results are reproduci
-3. release/index.md  score=8
-   title: index
-   ease engineering](release.schema.md) - [Pin the Atlas CLI in CI](pin-cli-version.md) - [CLI pinning 
-4. release/release.schema.md  score=1 [schema]
+3. release/release.schema.md  score=1 [schema]
    title: Release engineering
    relates_to: related:release/pin-cli-version.gist.md
    eering Cue for release-gate knowledge: pinning, tagging and verification.
@@ -277,20 +259,20 @@ follow (use the hits as a candidate map, read one to three pages, expand via
 Filter with query tokens (`type:`, `kva:`, `status:`, `work_id:`, `path:`):
 
 ```bash
-atlas recall run "type:gist pinned" --root knowledge
+atlas recall run "type:gist pinned" --root "$store"
 ```
 
 ```text
 1. release/pin-cli-version.gist.md  score=1 [gist]
    title: CLI pinning gist
-   relates_to: derived_from:release/pin-cli-version.md
+   relates_to: derived_from:release/pin-cli-version.memory.md
    reproducible because the CLI version is pinned.
 ```
 
 Or rank with SQLite FTS5 and machine-readable output:
 
 ```bash
-atlas recall run "reproducible tag" --root knowledge --engine bm25 --json
+atlas recall run "reproducible tag" --root "$store" --engine bm25 --json
 ```
 
 ```json
@@ -303,17 +285,17 @@ atlas recall run "reproducible tag" --root knowledge --engine bm25 --json
   "hits": [
     {
       "path": "release/pin-cli-version.gist.md",
-      "score": -0.44822207298155425,
+      "score": -0.43415922127117224,
       "score_orientation": "lower_better",
       "title": "CLI pinning gist",
       "type": "gist",
       "driver": "sqlite-fts5",
-      "relates_to": [{ "path": "release/pin-cli-version.md", "kind": "derived_from" }]
+      "relates_to": [{ "path": "release/pin-cli-version.memory.md", "kind": "derived_from" }]
     }
   ],
   "fast_path": true,
   "match": "all",
-  "index_dir": ".atlas/indexes/fts5/local/knowledge-8afca13a",
+  "index_dir": ".atlas/indexes/fts5/github.com/example-org/example-atlas",
   "index_rebuilt": true
 }
 ```
@@ -324,23 +306,22 @@ location details.) The FTS5 index is derived data under
 
 ## Step 8: Walk the graph
 
-Structural questions use `atlas graph`, which reads `relates_to` without any
-index:
+Use `atlas graph` to find the gist that cites the memory through `relates_to`:
 
 ```bash
-atlas graph neighbours release/pin-cli-version.md --root knowledge --direction both
+atlas graph neighbours release/pin-cli-version.memory.md --root "$store" --direction both
 ```
 
 ```text
-seed release/pin-cli-version.md
+seed release/pin-cli-version.memory.md
 hop=1 release/pin-cli-version.gist.md	gist	CLI pinning gist
-hop=1 release/pin-cli-version.gist.md -[derived_from]-> release/pin-cli-version.md (in)
-# count=1 fast_path=false
+hop=1 release/pin-cli-version.gist.md -[derived_from]-> release/pin-cli-version.memory.md (in)
+# count=1 fast_path=true
 ```
 
 ## What you have now
 
-- A store whose rules live in one versioned file, `CONTRACT.json`.
+- A dedicated repository with a versioned [store contract](/atlas/reference/contract/), mounted in your project.
 - Three layers of the SGM model, mechanically tied together by `relates_to`.
 - A compile gate that exits `0`, `1` or `2`, ready for
   [CI](/atlas/guides/ci-compile-gate/).
@@ -351,6 +332,8 @@ Continue with [How Atlas works](/atlas/concepts/how-atlas-works/) or
 
 ## Sources
 
-`scripts/atlas_cli/commands/init.py`, `scripts/atlas_cli/commands/validate.py`,
+`references/paths/init.md`, `references/paths/mount.md`,
+`scripts/atlas_cli/commands/init.py`, `scripts/atlas_cli/commands/mount.py`,
+`scripts/atlas_cli/commands/resolve.py`, `scripts/atlas_cli/commands/validate.py`,
 `scripts/atlas_cli/commands/search.py`, `scripts/atlas_cli/commands/graph.py`,
 `references/templates/`, `SKILL.md`

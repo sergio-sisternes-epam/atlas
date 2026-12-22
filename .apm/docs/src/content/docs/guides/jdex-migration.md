@@ -254,9 +254,9 @@ entries:
 From now on, move content with `atlas mv` so that links and redirects stay correct:
 
 ```text
-$ atlas mv "10 Projects/10.11 Alpha/alpha.md" "10 Projects/10.11 Alpha/alpha-renamed.md" --dry-run --root <tmp>/store
+$ atlas mv "10 Projects/10.11 Alpha/alpha.memory.md" "10 Projects/10.11 Alpha/alpha-renamed.memory.md" --dry-run --root <tmp>/store
 atlas mv — plan: 1 file(s), 1 link rewrite(s)
-  10 Projects/10.11 Alpha/alpha.md -> 10 Projects/10.11 Alpha/alpha-renamed.md
+  10 Projects/10.11 Alpha/alpha.memory.md -> 10 Projects/10.11 Alpha/alpha-renamed.memory.md
 ```
 
 ## Step 7: Roll back if needed
@@ -311,7 +311,7 @@ Never move content into `.09` by hand. Use `atlas jdex archive`:
 atlas jdex archive --close 10.12 --root <tmp>/store --dry-run
 
 # partial archival: move one path into 10.09 Archive/<year>/
-atlas jdex archive "10 Projects/10.11 Alpha/old-notes.md" --year 2026 --root <tmp>/store --dry-run
+atlas jdex archive "10 Projects/10.11 Alpha/old-notes.memory.md" --year 2026 --root <tmp>/store --dry-run
 ```
 
 Partial archival runs a transactional `atlas mv` with `reason: archived`. Archived and closed content is left out of recall unless you pass `atlas recall run --include-archived`.

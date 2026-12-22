@@ -110,15 +110,15 @@ On failure the JSON also carries `error`, `code` (the finding id, or `null`) and
 Dry run in a JDex store (real output):
 
 ```text
-$ atlas mv "10 Projects/10.11 Alpha/alpha.md" "10 Projects/10.11 Alpha/alpha-renamed.md" --dry-run
+$ atlas mv "10 Projects/10.11 Alpha/alpha.memory.md" "10 Projects/10.11 Alpha/alpha-renamed.memory.md" --dry-run
 atlas mv — plan: 1 file(s), 1 link rewrite(s)
-  10 Projects/10.11 Alpha/alpha.md -> 10 Projects/10.11 Alpha/alpha-renamed.md
+  10 Projects/10.11 Alpha/alpha.memory.md -> 10 Projects/10.11 Alpha/alpha-renamed.memory.md
 ```
 
 Refusal in a store with no commits (real output):
 
 ```text
-$ atlas mv notes/alpha.md notes/beta.md --json
+$ atlas mv notes/alpha.memory.md notes/beta.memory.md --json
 {
   "ok": false,
   "dry_run": false,
@@ -132,7 +132,7 @@ $ atlas mv notes/alpha.md notes/beta.md --json
 Archive a decision, keeping the change staged for review:
 
 ```bash
-atlas mv decisions/cache-policy.md archive/cache-policy.md --reason archived --no-commit
+atlas mv decisions/cache-policy.memory.md archive/cache-policy.memory.md --reason archived --no-commit
 ```
 
 See also [Moves and JDex](/atlas/troubleshooting/moves-and-jdex/) and [Organise stores](/atlas/guides/organise-stores/).

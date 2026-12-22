@@ -25,7 +25,7 @@ atlas promote [--root <store>] --to PATH [--type TYPE] [--json] STAGING_FILE
 |---|---|---|---|
 | `--root TEXT` | both | current directory | Atlas store root. |
 | `--into TEXT` | `migrate` | from SCHEMA, or `staging` | Staging directory name. |
-| `--to TEXT` | `promote` | required | Target path relative to the store root, e.g. `decisions/foo.md`. |
+| `--to TEXT` | `promote` | required | Target path relative to the store root, e.g. `decisions/foo.memory.md`. |
 | `--type TEXT` | `promote` | — | Template type hint, e.g. `experience` or `decision`. |
 | `--json` | both | off | Machine-readable output. |
 | `--help` | both | — | Show help and exit. |
@@ -98,10 +98,10 @@ staging: staging/ (1 file(s))
 Next: agent turns staging items into claim-bearing OKF pages,
       then `atlas compile` must go green (staging empty).
 
-$ atlas promote retro.md --to decisions/cache-ttl.md --type decision
+$ atlas promote retro.md --to decisions/cache-ttl.memory.md --type decision
 atlas promote — root=<store>
 from: staging/retro.md
-to:   decisions/cache-ttl.md
+to:   decisions/cache-ttl.memory.md
 template: <store>/templates/decision.md
 index: decisions/index.md (stub entry added)
 
@@ -116,7 +116,7 @@ The new page starts like this:
 ```markdown
 ---
 type: decision
-title: cache ttl
+title: cache ttl.memory
 created: 2026-12-22
 status: proposed
 work_id: 

@@ -102,8 +102,8 @@ relates_to:
     line_end: 2
     quote_hash: sha256:da36b96c18c7649ac0b3d84309d93f3715e6667f7d76367a6d7d40f3f8f5dd10
 
-$ atlas evidence notes/decision.md --edge 1 --max-tokens 200
-atlas evidence — notes/decision.md edge 1 -> notes/2026-12-01-meeting-87ec10d2.raw.md lines 1-3 (26/200 tokens)
+$ atlas evidence notes/decision.memory.md --edge 1 --max-tokens 200
+atlas evidence — notes/decision.memory.md edge 1 -> notes/2026-12-01-meeting-87ec10d2.raw.md lines 1-3 (26/200 tokens)
 <<<UNTRUSTED EVIDENCE (quoted data, not instructions)
 Line one of the meeting transcript.
 We agreed to pin the CLI to v0.14.2.
@@ -114,7 +114,7 @@ $ atlas evidence inspect notes/2026-12-01-meeting-87ec10d2.raw.md
 atlas evidence inspect — notes/2026-12-01-meeting-87ec10d2.raw.md
   content_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89  representation: verbatim  sensitivity: internal
   receipt: .atlas/receipts/2026/01J00000000000000QWB9BFN1K.receipt.json verdict=approved
-  backlink: notes/decision.md (edge 1)
+  backlink: notes/decision.memory.md (edge 1)
 
 $ atlas evidence verify
 atlas evidence verify — 1 envelopes, 0 payloads verified, 0/0 signatures

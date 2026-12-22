@@ -15,8 +15,8 @@ Run `atlas compile --root . --dry-run` while you fix things. It reports the same
 
 ```text
 CRITICAL (2):
-  [internal_links] decisions/retry-delay.md: broken link: ceiling.md
-  [internal_links] decisions/retry-delay.md: broken link: ./backoff.md
+  [internal_links] decisions/retry-delay.memory.md: broken link: ceiling.md
+  [internal_links] decisions/retry-delay.memory.md: broken link: ./backoff.md
 ```
 
 **Cause.** A Markdown link target does not exist. Compile checks inline links `[text](target)` **and** reference-style definitions `[label]: target`. The second message above comes from a definition line such as `[b]: ./backoff.md`. Each target is resolved first relative to the page's folder, then relative to the store root. Compile skips `http://`, `https://`, `mailto:`, `atlas://` and `#anchor` targets, and ignores a trailing `#fragment` and an optional title.
@@ -32,18 +32,18 @@ CRITICAL (2):
 **Severity:** critical.
 
 ```text
-[relates_to] notes/alpha.md: relates_to[0] missing path
-[relates_to] notes/alpha.md: relates_to broken path: notes/missing.md
-[relates_to] notes/alpha.md: relates_to must be a list of {path, role} objects
+[relates_to] notes/alpha.memory.md: relates_to[0] missing path
+[relates_to] notes/alpha.memory.md: relates_to broken path: notes/missing.md
+[relates_to] notes/alpha.memory.md: relates_to must be a list of {path, role} objects
 ```
 
-**Cause.** `relates_to` must be a YAML list of mappings, each with a `path`. Unlike body links, these paths are resolved **from the store root**, not from the page's folder. A path written relative to the page, such as `retry-delay.md` from inside `decisions/`, is therefore reported as broken. Compile skips `http(s)://` and `atlas://` paths. A `derived_from` edge to a `.raw.md` envelope is checked as an evidence selector instead (see [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/#selector-invalid)).
+**Cause.** `relates_to` must be a YAML list of mappings, each with a `path`. Unlike body links, these paths are resolved **from the store root**, not from the page's folder. A path written relative to the page, such as `retry-delay.memory.md` from inside `decisions/`, is therefore reported as broken. Compile skips `http(s)://` and `atlas://` paths. A `derived_from` edge to a `.raw.md` envelope is checked as an evidence selector instead (see [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/#selector-invalid)).
 
 **Fix.** Use store-root-relative paths:
 
 ```yaml
 relates_to:
-  - path: decisions/retry-delay.md
+  - path: decisions/retry-delay.memory.md
     kind: derived_from
 ```
 
@@ -52,7 +52,7 @@ relates_to:
 **Severity:** critical.
 
 ```text
-[not_just_links] decisions/thin.md: body has < 40 non-link prose chars (thin / link-list page)
+[not_just_links] decisions/thin.memory.md: body has < 40 non-link prose chars (thin / link-list page)
 ```
 
 **Cause.** After compile strips headings, inline code, HTML comments, wiki links and link targets (link text is kept), less than `compile.min_body_chars` (default 40) characters of prose remain. Index-style pages that only list links trip this rule.
@@ -64,9 +64,9 @@ relates_to:
 **Severity:** critical.
 
 ```text
-[frontmatter] decisions/loose.md: missing frontmatter
-[frontmatter] notes/dup.md: duplicate key 'title'
-[okf_compliance] decisions/notype.md: missing type
+[frontmatter] decisions/loose.memory.md: missing frontmatter
+[frontmatter] notes/dup.memory.md: duplicate key 'title'
+[okf_compliance] decisions/notype.memory.md: missing type
 ```
 
 **Cause.** Every concept page needs a `---` frontmatter block with a non-empty `type`. A concept page is any `.md` file except:
@@ -82,7 +82,7 @@ relates_to:
 **Severity:** warning (exit 1).
 
 ```text
-[page_contract] decisions/exp.md: type experience missing required frontmatter 'work_id'
+[page_contract] decisions/exp.memory.md: type experience missing required frontmatter 'work_id'
 [page_contract] runbooks/drain-queue.md: type runbook missing required frontmatter 'owner'
 ```
 
@@ -123,7 +123,7 @@ Retry policy decisions and their gists.
 
 **Cause.** On current-shape stores, every gist must be listed by a `type: schema` page in the **same folder**, through a `relates_to` edge with `kind: related`. This usually happens when you add a gist and forget its schema.
 
-**Fix.** Add the edge to the folder's schema page, or create one with `atlas schema new`:
+**Fix.** Add the edge to the folder's `*.schema.md` page, or [write a schema page](/atlas/guides/author-knowledge/#step-4-add-the-folder-schema) if one does not exist. `atlas schema new` creates a contract overlay, not a page.
 
 ```yaml
 relates_to:
@@ -166,7 +166,7 @@ Deleting staging files discards unreviewed material. Make sure each item has bee
 `missing_gist`, `gist_parent`, `legacy_document` and `frame_members` are reported at the store's `memory.rung` severity: `info` by default, `warn` (exit 1) or `error` (exit 2).
 
 ```text
-[missing_gist] decisions/retry-delay.md: no gist is derived_from this memory page.
+[missing_gist] decisions/retry-delay.memory.md: no gist is derived_from this memory page.
 [gist_parent] decisions/bad.gist.md: a gist has one or more same-folder parents, and no parent is a gist (each parent must be experience, decision, lesson, recipe, document, memory, page, or protostar).
 ```
 
@@ -209,7 +209,7 @@ You can silence a rung finding on a single page with `<!-- atlas-ignore: missing
 **Severity:** warning, non-blocking (exit 0).
 
 ```text
-[atlas_uri_unmounted] notes/rotation-public.md: atlas:// id not in atlas-mesh.json: example.org/docs-org/alpha-atlas
+[atlas_uri_unmounted] notes/rotation-public.memory.md: atlas:// id not in atlas-mesh.json: example.org/docs-org/alpha-atlas
 ```
 
 **Cause.** The page links to `atlas://<id>/…`, but `<id>` is not a row in the nearest `atlas-mesh.json`. Compile finds that file by walking up from the store root until it reaches a folder that holds `.git` or `atlas-mesh.json`. A store that is its own Git repository therefore never sees a project-level mesh file.

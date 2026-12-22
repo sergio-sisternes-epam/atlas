@@ -80,15 +80,15 @@ Text mode prints one line per node (`path<TAB>type<TAB>title`) or per edge (`fro
 
 ```text
 $ atlas graph nodes --where type=decision
-decisions/cache-policy.md	decision	Cache policy for the billing API	kva=accepted status=active
+decisions/cache-policy.memory.md	decision	Cache policy for the billing API	kva=accepted status=active
 # count=1 fast_path=true
 
 $ atlas graph edges --all
-decisions/cache-policy.md -[context]-> notes/alpha.md
+decisions/cache-policy.memory.md -[context]-> notes/alpha.memory.md
 # count=1 fast_path=true
 
-$ atlas graph neighbours decisions/old-cache.md
-atlas graph neighbours — FAIL: starting page decisions/old-cache.md is in exit state superseded; pass --include-exits to traverse from it
+$ atlas graph neighbours decisions/old-cache.memory.md
+atlas graph neighbours — FAIL: starting page decisions/old-cache.memory.md is in exit state superseded; pass --include-exits to traverse from it
 [exit 2]
 
 $ atlas graph drivers

@@ -50,10 +50,10 @@ Focused runs drop findings for out-of-scope pages, so a focused run passing does
 ```text
 atlas validate — root=<store>
 CRITICAL (2):
-  [internal_links] decisions/retry-delay.md: broken link: ceiling.md
-  [internal_links] decisions/retry-delay.md: broken link: ./backoff.md
+  [internal_links] decisions/retry-delay.memory.md: broken link: ceiling.md
+  [internal_links] decisions/retry-delay.memory.md: broken link: ./backoff.md
 INFO (1):
-  [missing_gist] decisions/retry-delay.md: no gist is derived_from this memory page.
+  [missing_gist] decisions/retry-delay.memory.md: no gist is derived_from this memory page.
 mesh: no mesh fragments found — mesh step skipped
 FAIL — critical issues present
 ```
@@ -92,8 +92,8 @@ jq -r '.critical[] | "\(.id)\t\(.path)\t\(.msg)"' compile.json
   "warnings": 0,
   "info": 1
 }
-internal_links	decisions/retry-delay.md	broken link: ceiling.md
-internal_links	decisions/retry-delay.md	broken link: ./backoff.md
+internal_links	decisions/retry-delay.memory.md	broken link: ceiling.md
+internal_links	decisions/retry-delay.memory.md	broken link: ./backoff.md
 ```
 
 Findings sit in three arrays: `critical`, `warnings` and `info`. The array a finding sits in gives its severity. Core findings carry `id`, `path` and `msg`. Rung-controlled findings, such as `missing_gist`, also carry `severity`. Contract 0.14.0 findings (`RAW-*`, `SELECTOR-*`, `JDEX-*`, `REDIRECT-*`, `LINK-INTO-INBOX`) use the full shape, where `id` duplicates `code`:

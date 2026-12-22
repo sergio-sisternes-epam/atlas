@@ -5,12 +5,16 @@ description: The four Atlas layers — schema, gist, memory and raw — what eac
 
 import LayerStack from '../../../components/LayerStack.astro';
 
-Atlas organises claim-bearing knowledge as **SGM**: **S**chema, **G**ist and
-**M**emory. v0.15.0 adds an optional fourth, evidential layer underneath —
-**R**aw — which makes the model **SGM(R)**. The layers are *progressive
-disclosure*: recall reads the cheapest layer that answers and only goes
-deeper when it must. They are optional: a page may skip the gist, and index
-membership never requires a schema.
+**SGM(R) is a knowledge compression model**: **S**chema, **G**ist, **M**emory
+and, from v0.15.0, optional **R**aw evidence. Writing upwards progressively
+compresses knowledge. A memory summarises the source, a gist distils a claim
+from the memory, and a schema gives a reader just enough context to choose
+between gists.
+
+Reading reverses that process. A model uses `grep` or ranked search to find
+the most relevant pointers in the network, then follows `relates_to` links
+to a detailed record. To check the evidence, it can explicitly open the raw
+source. A page may skip the gist, and index membership never requires a schema.
 
 <LayerStack />
 

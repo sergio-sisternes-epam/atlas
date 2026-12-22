@@ -49,6 +49,8 @@ them appear.
 
 ## Install the CLI dependencies
 
+A native Rust CLI binary is coming and will coexist with the Python CLI for a while.
+
 Install the Python dependencies into the environment that will run Atlas:
 
 ```bash

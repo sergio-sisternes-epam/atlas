@@ -156,7 +156,7 @@ retries/
   backoff-ceiling.memory.md    # type: memory — the durable claim, with provenance
 decisions/
   index.md
-  retry-delays.md              # type: decision
+  retry-delays.memory.md       # type: decision
 staging/                       # inbound material only; must be empty before green
 ```
 

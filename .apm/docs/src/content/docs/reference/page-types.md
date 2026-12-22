@@ -74,7 +74,7 @@ The mesh view (library code; no command prints it yet) keeps only these frontmat
 relates_to:
   - path: work/W-0042.md
     kind: implements
-  - path: decisions/2026-03-01-pin-cli.md
+  - path: decisions/2026-03-01-pin-cli.memory.md
     kind: related
 ```
 

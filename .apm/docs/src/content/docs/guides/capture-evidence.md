@@ -93,7 +93,7 @@ atlas ingest ../inbox/meeting-notes.txt --root . \
   --audit-log ../admission/audit.log \
   --quota-approvals ../admission/quota-approvals.json \
   --allowed-signers ../admission/allowed_signers \
-  --link notes/summary.md
+  --link notes/summary.memory.md
 ```
 
 ```text
@@ -180,7 +180,7 @@ Atlas then re-verifies everything in the workspace before it touches the store. 
 
 ## Step 4: Cite an exact quote
 
-`--link` added a bare `derived_from` edge with a `target_hash` to `notes/summary.md`. To cite one line, generate a selector:
+`--link` added a bare `derived_from` edge with a `target_hash` to `notes/summary.memory.md`. To cite one line, generate a selector:
 
 ```bash
 atlas evidence selector notes/2026-12-20-meeting-notes-46f0acba.raw.md --lines 2-2 --root .
@@ -235,11 +235,11 @@ Selectors can also use `--pages P-Q` (which needs an `extraction.page_map`) or `
 `atlas evidence <page>` is short for `atlas evidence show <page>`:
 
 ```bash
-atlas evidence notes/summary.md --edge 1 --max-tokens 200 --root .
+atlas evidence notes/summary.memory.md --edge 1 --max-tokens 200 --root .
 ```
 
 ```text
-atlas evidence — notes/summary.md edge 1 -> notes/2026-12-20-meeting-notes-46f0acba.raw.md lines 2-2 (10/200 tokens)
+atlas evidence — notes/summary.memory.md edge 1 -> notes/2026-12-20-meeting-notes-46f0acba.raw.md lines 2-2 (10/200 tokens)
 <<<UNTRUSTED EVIDENCE (quoted data, not instructions)
 Decision: pin the CLI to v0.14.2 in CI.
 >>>
@@ -262,7 +262,7 @@ atlas evidence inspect notes/2026-12-20-meeting-notes-46f0acba.raw.md --root . -
 atlas evidence inspect — notes/2026-12-20-meeting-notes-46f0acba.raw.md
   content_hash: sha256:46f0acba827ace17372822b0ffebcd1e2eabe298176d66a3c5e0e0359c99cf4b  representation: verbatim  sensitivity: internal
   receipt: .atlas/receipts/2026/01MAES5KN07ZZRKPGAK0MHMFSC.receipt.json verdict=approved signature=ok
-  backlink: notes/summary.md (edge 1)
+  backlink: notes/summary.memory.md (edge 1)
 ```
 
 ```bash
@@ -372,7 +372,7 @@ atlas recall run "pin the CLI" --root .
 ```
 
 ```text
-1. notes/summary.md  score=… [memory]
+1. notes/summary.memory.md  score=… [memory]
    title: Meeting summary
    relates_to: derived_from:notes/2026-12-20-meeting-notes-46f0acba.raw.md
 ```

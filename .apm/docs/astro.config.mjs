@@ -67,7 +67,7 @@ export default defineConfig({
 					customSets: [
 						{
 							label: 'Concepts',
-							description: 'Why Atlas exists, the SGM(R) layers, raw evidence, JDex, mesh privacy and fleet policy.',
+							description: 'Why Atlas exists, extensibility, the SGM(R) layers, raw evidence, JDex, mesh privacy and fleet policy.',
 							paths: ['concepts/**'],
 						},
 						{
@@ -92,6 +92,7 @@ export default defineConfig({
 					items: [
 						{ label: 'Why Atlas exists', slug: 'concepts/why-atlas' },
 						{ label: 'How Atlas works', slug: 'concepts/how-atlas-works' },
+						{ label: 'Extensibility', slug: 'concepts/extensibility' },
 						{ label: 'SGM(R) memory layers', slug: 'concepts/memory-layers' },
 						{ label: 'The store contract', slug: 'concepts/store-contract' },
 						{ label: 'Raw evidence and provenance', slug: 'concepts/raw-evidence' },

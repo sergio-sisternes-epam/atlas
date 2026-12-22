@@ -46,7 +46,7 @@ The parser accepts, after stripping surrounding whitespace and an optional `atla
 |---|---|
 | SSH remote | `git@github.com:example-org/example-atlas.git` |
 | URL with scheme | `https://github.com/example-org/example-atlas.git` |
-| Bare path | `github.com/example-org/example-atlas/notes/alpha.md` |
+| Bare path | `github.com/example-org/example-atlas/notes/alpha.memory.md` |
 
 Normalisation rules:
 
@@ -92,21 +92,21 @@ github.com/Example-Org/Example-Atlas
 ```
 
 ```bash
-atlas id --json "atlas://github.com/example-org/example-atlas/notes/alpha.md#claims"
+atlas id --json "atlas://github.com/example-org/example-atlas/notes/alpha.memory.md#claims"
 ```
 
 ```json
-{"ok": true, "id": "github.com/example-org/example-atlas", "path": "notes/alpha.md", "fragment": "claims"}
+{"ok": true, "id": "github.com/example-org/example-atlas", "path": "notes/alpha.memory.md", "fragment": "claims"}
 ```
 
 ```bash
 atlas resolve github.com/example-org/example-atlas
-atlas resolve atlas://github.com/example-org/example-atlas/notes/alpha.md --json
+atlas resolve atlas://github.com/example-org/example-atlas/notes/alpha.memory.md --json
 ```
 
 ```text
 <project>/.atlas/github.com/example-org/example-atlas
-{"ok": true, "path": "<project>/.atlas/github.com/example-org/example-atlas/notes/alpha.md", "id": "github.com/example-org/example-atlas"}
+{"ok": true, "path": "<project>/.atlas/github.com/example-org/example-atlas/notes/alpha.memory.md", "id": "github.com/example-org/example-atlas"}
 ```
 
 ```text

@@ -46,18 +46,44 @@ v0.15.0, a hashed quote of the original evidence.
 		`grep` by default, SQLite FTS5 (`bm25`) when you opt in, and tiered
 		Reciprocal Rank Fusion across a multi-store mesh.
 	</Card>
+	<Card title="Interoperable" icon="document">
+		Open Knowledge Format (OKF) gives other tools a shared way to read and
+		exchange Markdown pages and their YAML frontmatter.
+	</Card>
 	<Card title="Agent-operable" icon="puzzle">
 		Installed as an APM skill. `SKILL.md` routes an agent to one guided path
 		per intent before it touches a store.
 	</Card>
+	<Card title="Extensible" icon="add-document">
+		Define your own page types and teach agents how to work with them.
+		[Explore extensions and domain skills](/atlas/concepts/extensibility/).
+	</Card>
 </CardGrid>
+
+## Principles: why Atlas is built on Git
+
+Knowledge branches in time and converges again. Two versions can be true at
+once: a release guide describes the implementation in production while a
+second guide evolves with the next release. Git lets knowledge branch
+alongside code and merge back when the change ships. As people update or
+delete pages, Git history preserves every committed version.
+
+LLM agents already understand Git. They can compare branches, review a diff
+and trace a decision to the commit that changed it. Building on Andrej
+Karpathy's **LLM Wiki** pattern and the **Open Knowledge Format (OKF)**
+introduced by Google Cloud, Atlas connects many Git repositories into a
+federated **Semantic Knowledge Network**. Each store scales independently:
+deterministic `atlas compile` checks changes locally, and
+[federated recall](/atlas/guides/federated-recall/) searches across stores
+without centralising their contents. See [Licence and credits](/atlas/project/licence-and-credits/).
 
 ## The SGM(R) memory model
 
-Atlas organises claim-bearing knowledge in four optional layers. Recall walks
-down from the cheapest cue to the full record and stops as soon as the level
-in hand answers. Evidence sits underneath, immutable and outside ordinary
-recall.
+**SGM(R) is a knowledge compression model.** Each layer summarises the one
+below it: a detailed memory becomes a short gist, and a schema points to the
+relevant gists. A model can use `grep` or ranked search to find a cue, then
+follow relations through the network to the right memory. It can stop as
+soon as it has an answer or explicitly open the raw source to verify it.
 
 <LayerStack />
 

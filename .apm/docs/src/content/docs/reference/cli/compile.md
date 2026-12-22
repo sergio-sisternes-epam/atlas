@@ -97,7 +97,7 @@ atlas validate — root=<store>
 WARNINGS (1):
   [RAW-ORPHAN] notes/2026-12-01-meeting-87ec10d2.raw.md: no memory derives from this capture
 INFO (3):
-  [missing_gist] notes/alpha.md: no gist is derived_from this memory page.
+  [missing_gist] notes/alpha.memory.md: no gist is derived_from this memory page.
   [atlas_indexes_ignored] <store>/.git/info/exclude: added '/.atlas/indexes/' to git info/exclude so derived indexes stay untracked
   [atlas_index_ignored] <store>/.git/info/exclude: added '/.atlas-index/' to git info/exclude so the recall index stays untracked
 mesh: no mesh fragments found — mesh step skipped
@@ -113,7 +113,7 @@ atlas validate — root=<store>
 CRITICAL (1):
   [JDEX-REQUIRED] CONTRACT.json: managed store lacks JDex after enforcement (2027-06-01T00:00:00+02:00)
 INFO (1):
-  [missing_gist] notes/alpha.md: no gist is derived_from this memory page.
+  [missing_gist] notes/alpha.memory.md: no gist is derived_from this memory page.
 mesh: no mesh fragments found — mesh step skipped
 FAIL — critical issues present
 [exit 2]

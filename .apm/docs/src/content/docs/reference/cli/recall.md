@@ -87,13 +87,13 @@ $ atlas recall run "cache billing" --json --limit 2
   "count": 1,
   "hits": [
     {
-      "path": "decisions/cache-policy.md",
+      "path": "decisions/cache-policy.memory.md",
       "score": 23,
       "score_parts": {"terms": 9, "title": 10, "description": 4, "work_id": 0},
       "title": "Cache policy for the billing API",
       "type": "decision",
       "terms": ["cache", "billing"],
-      "relates_to": [{"path": "notes/alpha.md", "kind": "context"}],
+      "relates_to": [{"path": "notes/alpha.memory.md", "kind": "context"}],
       "kva": "accepted", "status": "active", "work_id": "WRK-42"
     }
   ], …
@@ -104,13 +104,13 @@ $ atlas recall run "cache billing" --json --limit 2
 
 ```text
 $ atlas recall run "type:decision kva:superseded"
-1. decisions/old-cache.md  score=1 [decision]
+1. decisions/old-cache.memory.md  score=1 [decision]
    title: Old cache approach
    kva=superseded
 
 $ atlas recall run rotation --root <tmp>/project --scope mesh
-example.org/docs-org/alpha-atlas notes/rotation.md tier=1 Key rotation runbook
-example.org/docs-org/beta-atlas notes/rotation-public.md tier=1 Public rotation summary
+example.org/docs-org/alpha-atlas notes/rotation.memory.md tier=1 Key rotation runbook
+example.org/docs-org/beta-atlas notes/rotation-public.memory.md tier=1 Public rotation summary
 example.org/docs-org/alpha-atlas notes/index.md tier=1 index
 example.org/docs-org/beta-atlas notes/index.md tier=1 index
 members (complete=true rrf_k=60): example.org/docs-org/alpha-atlas ok grep hits=2; example.org/docs-org/beta-atlas ok grep hits=2

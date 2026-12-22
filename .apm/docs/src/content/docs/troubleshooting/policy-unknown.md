@@ -13,7 +13,7 @@ atlas validate — root=<store>
 WARNINGS (1):
   [JDEX-POLICY-UNKNOWN] CONTRACT.json: managed status cannot be established: policy unavailable (policy source unreadable: [Errno 2] No such file or directory: '<tmp>/nope.json') and no last-known-good cache within 14 days
 INFO (1):
-  [missing_gist] notes/alpha.md: no gist is derived_from this memory page.
+  [missing_gist] notes/alpha.memory.md: no gist is derived_from this memory page.
 mesh: no mesh fragments found — mesh step skipped
 ok — non-blocking external dependency warnings only
 ```
@@ -97,7 +97,7 @@ atlas validate — root=<store>
 CRITICAL (1):
   [JDEX-POLICY-UNKNOWN] CONTRACT.json: managed status cannot be established: policy unavailable (policy source unreadable: [Errno 2] No such file or directory: '<tmp>/nope.json') and no last-known-good cache within 14 days
 INFO (1):
-  [missing_gist] notes/alpha.md: no gist is derived_from this memory page.
+  [missing_gist] notes/alpha.memory.md: no gist is derived_from this memory page.
 mesh: no mesh fragments found — mesh step skipped
 FAIL — critical issues present
 ```

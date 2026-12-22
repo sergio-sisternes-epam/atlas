@@ -87,8 +87,8 @@ id, and `atlas resolve` maps an `atlas://` URI to a file:
 $ atlas id https://example.org/docs-org/beta-atlas.git
 example.org/docs-org/beta-atlas
 
-$ atlas resolve atlas://example.org/docs-org/alpha-atlas/notes/rotation.md --cwd <project>
-<project>/alpha/notes/rotation.md
+$ atlas resolve atlas://example.org/docs-org/alpha-atlas/notes/rotation.memory.md --cwd <project>
+<project>/alpha/notes/rotation.memory.md
 ```
 
 ## The strict resolver
@@ -142,23 +142,23 @@ restricted page about key rotation:
 
 ```text
 $ atlas recall run rotation --root <project> --scope mesh
-example.org/docs-org/alpha-atlas notes/rotation.md tier=1 Key rotation runbook
-example.org/docs-org/beta-atlas notes/rotation-public.md tier=1 Public rotation summary
+example.org/docs-org/alpha-atlas notes/rotation.memory.md tier=1 Key rotation runbook
+example.org/docs-org/beta-atlas notes/rotation-public.memory.md tier=1 Public rotation summary
 example.org/docs-org/alpha-atlas notes/index.md tier=1 index
 example.org/docs-org/beta-atlas notes/index.md tier=1 index
 members (complete=true rrf_k=60): example.org/docs-org/alpha-atlas ok grep hits=2; example.org/docs-org/beta-atlas ok grep hits=2
 ```
 
-The restricted `notes/rotation-secret.md` does not appear. Recalling inside
+The restricted `notes/rotation-secret.memory.md` does not appear. Recalling inside
 `beta` itself, with the default store scope, still finds it — the store's own
 users are not affected:
 
 ```text
 $ atlas recall run rotation --root <project>/beta
-1. notes/rotation-public.md  score=8 [memory]
+1. notes/rotation-public.memory.md  score=8 [memory]
    title: Public rotation summary
-   relates_to: related:atlas://example.org/docs-org/alpha-atlas/notes/rotation.md
-2. notes/rotation-secret.md  score=8 [memory]
+   relates_to: related:atlas://example.org/docs-org/alpha-atlas/notes/rotation.memory.md
+2. notes/rotation-secret.memory.md  score=8 [memory]
    title: Restricted rotation detail
 3. notes/index.md  score=4
 ```

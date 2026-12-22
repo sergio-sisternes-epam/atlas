@@ -35,9 +35,9 @@ A refusal prints `atlas mv — refused: <message>`. With `--json` it prints `{"o
 A successful plan looks like this:
 
 ```text
-$ atlas mv "10 Projects/10.11 Alpha/alpha.md" "10 Projects/10.11 Alpha/alpha-renamed.md" --dry-run --root <store>
+$ atlas mv "10 Projects/10.11 Alpha/alpha.memory.md" "10 Projects/10.11 Alpha/alpha-renamed.memory.md" --dry-run --root <store>
 atlas mv — plan: 1 file(s), 1 link rewrite(s)
-  10 Projects/10.11 Alpha/alpha.md -> 10 Projects/10.11 Alpha/alpha-renamed.md
+  10 Projects/10.11 Alpha/alpha.memory.md -> 10 Projects/10.11 Alpha/alpha-renamed.memory.md
 ```
 
 ## `LINK-INTO-INBOX`

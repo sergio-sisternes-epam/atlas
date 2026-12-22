@@ -84,7 +84,7 @@ Text: `atlas ingest — published <envelope> (receipt <receipt>)`, one `payload:
 atlas ingest ~/exports/meeting.txt --dir notes --slug meeting \
   --policy admission/policy.json --signing-key admission/key --public-key admission/key.pub \
   --audit-log admission/audit.jsonl --allowed-signers admission/allowed_signers \
-  --link notes/decision.md
+  --link notes/decision.memory.md
 ```
 
 A store without the raw capability:

@@ -30,7 +30,7 @@ description: The sync worker caps exponential backoff at 300 seconds.
 origin: internal
 sensitivity: internal
 relates_to:
-  - path: decisions/retry-delays.md
+  - path: decisions/retry-delays.memory.md
     kind: records
 ---
 
@@ -46,23 +46,23 @@ Observed during the November incident review; see the [retry decision][dec].
 
 ## Related
 
-- [Retry delays decision](../decisions/retry-delays.md)
+- [Retry delays decision](../decisions/retry-delays.memory.md)
 
-[dec]: ../decisions/retry-delays.md
+[dec]: ../decisions/retry-delays.memory.md
 ```
 
 Rules this page follows:
 
 - **`origin`.** One of `internal`, `third-party`, `user` or `derived`.
 - **`sensitivity`.** One of `public`, `internal` or `restricted`. `restricted` pages are withheld from mesh recall. See [Mesh and privacy](/atlas/concepts/mesh-and-privacy/).
-- **`relates_to` paths.** These are relative to the store root, not to the page. Compile resolves each one against the root. A page-relative path such as `../decisions/retry-delays.md` fails with `relates_to broken path: ../decisions/retry-delays.md`. `http(s)://` and `atlas://` targets are not checked on disk.
+- **`relates_to` paths.** These are relative to the store root, not to the page. Compile resolves each one against the root. A page-relative path such as `../decisions/retry-delays.memory.md` fails with `relates_to broken path: ../decisions/retry-delays.memory.md`. `http(s)://` and `atlas://` targets are not checked on disk.
 - **Edge kinds.** Use `records`, `follows`, `supersedes`, `implements`, `derived_from` or `related`.
-- **Body links.** These are relative to the page, as in normal Markdown. Compile checks inline links *and* reference-style definitions such as `[dec]: ../decisions/retry-delays.md`. External URLs and `atlas://` links are skipped.
+- **Body links.** These are relative to the page, as in normal Markdown. Compile checks inline links *and* reference-style definitions such as `[dec]: ../decisions/retry-delays.memory.md`. External URLs and `atlas://` links are skipped.
 - **Body length.** The body needs at least 40 characters of prose that is not link text (`min_body_chars` in the contract). A page that is only a list of links fails `not_just_links`.
 
 ## Step 2: Record the decision
 
-Create `decisions/retry-delays.md` from the `decision` template. `status` defaults to `proposed` in the template. Set it to the real state.
+Create `decisions/retry-delays.memory.md` from the `decision` template. The `.memory.md` suffix identifies the layer; `type: decision` tells compile which fields to check. `status` defaults to `proposed` in the template. Set it to the real state.
 
 ```markdown
 ---
@@ -156,7 +156,7 @@ Compile first, then edit indexes. Findings that only concern the index, such as 
 ```markdown
 # Decisions
 
-- [Cap retry delays at five minutes](retry-delays.md)
+- [Cap retry delays at five minutes](retry-delays.memory.md)
 ```
 
 The root `index.md` (keep the heading `atlas init` wrote):
@@ -187,7 +187,7 @@ atlas compile --root .
 ```text
 atlas validate — root=<store>
 INFO (1):
-  [missing_gist] decisions/retry-delays.md: no gist is derived_from this memory page.
+  [missing_gist] decisions/retry-delays.memory.md: no gist is derived_from this memory page.
 mesh: no mesh fragments found — mesh step skipped
 ok — informational findings only
 ```

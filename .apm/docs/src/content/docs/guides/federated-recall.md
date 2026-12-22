@@ -43,7 +43,7 @@ atlas recall run rotation --root . --scope mesh
 ```
 
 ```text
-example.org/docs-org/alpha-atlas notes/rotation.md tier=1 alpha rotation note
+example.org/docs-org/alpha-atlas notes/rotation.memory.md tier=1 alpha rotation note
 members (complete=true rrf_k=60): example.org/docs-org/alpha-atlas ok grep hits=1; example.org/docs-org/beta-atlas excluded; example.org/docs-org/gamma-atlas unmounted
 ```
 
@@ -78,8 +78,8 @@ To make mesh the default for a project, set `"recall": {"scope": "mesh"}`. Then 
   "hits": [
     {
       "atlas_id": "example.org/docs-org/alpha-atlas",
-      "path": "notes/rotation.md",
-      "uri": "atlas://example.org/docs-org/alpha-atlas/notes/rotation.md",
+      "path": "notes/rotation.memory.md",
+      "uri": "atlas://example.org/docs-org/alpha-atlas/notes/rotation.memory.md",
       "title": "alpha rotation note",
       "member_rank": 1,
       "tier": 1,
@@ -110,12 +110,12 @@ atlas recall run rotation --root . --scope mesh --rrf-k 10 --limit 0
 
 ## Step 4: Know what is withheld
 
-Pages with `sensitivity: restricted` are removed from each member's eligible set **before** ranking. Their hits, ranks and member hit counts never reveal them. In the captured demo, store-scope recall in `beta` listed `notes/rotation-secret.md` (a restricted page), but the same query at mesh scope did not:
+Pages with `sensitivity: restricted` are removed from each member's eligible set **before** ranking. Their hits, ranks and member hit counts never reveal them. In the captured demo, store-scope recall in `beta` listed `notes/rotation-secret.memory.md` (a restricted page), but the same query at mesh scope did not:
 
 ```text
 $ atlas recall run rotation --root <project> --scope mesh
-example.org/docs-org/alpha-atlas notes/rotation.md tier=1 Key rotation runbook
-example.org/docs-org/beta-atlas notes/rotation-public.md tier=1 Public rotation summary
+example.org/docs-org/alpha-atlas notes/rotation.memory.md tier=1 Key rotation runbook
+example.org/docs-org/beta-atlas notes/rotation-public.memory.md tier=1 Public rotation summary
 example.org/docs-org/alpha-atlas notes/index.md tier=1 index
 example.org/docs-org/beta-atlas notes/index.md tier=1 index
 members (complete=true rrf_k=60): example.org/docs-org/alpha-atlas ok grep hits=2; example.org/docs-org/beta-atlas ok grep hits=2
@@ -128,18 +128,18 @@ Raw evidence (`*.raw.md`), staging, `log.md` and receipts are never recall resul
 Each mesh hit has an `atlas://<host>/<org>/<repo>/<path>` URI. Resolve it to a local file before reading:
 
 ```bash
-atlas resolve atlas://example.org/docs-org/alpha-atlas/notes/rotation.md --cwd .
+atlas resolve atlas://example.org/docs-org/alpha-atlas/notes/rotation.memory.md --cwd .
 ```
 
 ```text
-<project>/alpha/notes/rotation.md
+<project>/alpha/notes/rotation.memory.md
 ```
 
 `atlas resolve` exits 2 when it cannot give you a file:
 
 ```text
 atlas resolve: not mounted: example.org/docs-org/zeta-atlas
-atlas resolve: missing path: <project>/gamma/notes/rotation.md
+atlas resolve: missing path: <project>/gamma/notes/rotation.memory.md
 ```
 
 To turn a Git URL into the atlas id used in rows and URIs, use `atlas id`:
@@ -160,7 +160,7 @@ Pages may point at other stores with `atlas://` links or `relates_to` paths. Com
 
 ```text
 WARNINGS (1):
-  [atlas_uri_unmounted] notes/rotation-public.md: atlas:// id not in atlas-mesh.json: example.org/docs-org/alpha-atlas
+  [atlas_uri_unmounted] notes/rotation-public.memory.md: atlas:// id not in atlas-mesh.json: example.org/docs-org/alpha-atlas
 ...
 ok — non-blocking external dependency warnings only
 ```
