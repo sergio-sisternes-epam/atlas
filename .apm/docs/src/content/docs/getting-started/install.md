@@ -1,6 +1,6 @@
 ---
 title: Install Atlas
-description: Install the Atlas skill with the APM CLI, add the Python dependencies and check the CLI runs.
+description: Install the Atlas skill with the APM CLI, add the Python dependencies, check the CLI runs, and optionally add the experimental native atlas-rs binary.
 ---
 
 Atlas ships as an APM package: a skill (`SKILL.md`), its guided path modules
@@ -48,8 +48,6 @@ them appear.
 :::
 
 ## Install the CLI dependencies
-
-A native Rust CLI binary is coming and will coexist with the Python CLI for a while.
 
 Install the Python dependencies into the environment that will run Atlas:
 
@@ -109,6 +107,86 @@ alias atlas='python3 .agents/skills/atlas/scripts/atlas.py'
 ```
 :::
 
+## Optional: the experimental native CLI
+
+The Python CLI is the default and the one every page on this site describes.
+The repository also contains an experimental native port, `atlas-rs`, under
+`rust/`. It coexists with the Python CLI: nothing routes to it unless you opt
+in with an environment variable, and `scripts/atlas.py` behaves exactly as
+before when none is set. Use it to try the native engine or to compare both
+engines side by side.
+
+### Install a release binary
+
+A GitHub Release that carries native binaries has these assets:
+
+| Asset | Contents |
+| --- | --- |
+| `atlas-rs-<version>-x86_64-unknown-linux-musl.tar.gz` | Static Linux x86-64 binary, `LICENSE`, `NOTICE`. |
+| `atlas-rs-<version>-aarch64-unknown-linux-musl.tar.gz` | Static Linux Arm64 binary, `LICENSE`, `NOTICE`. |
+| `atlas-rs-<version>-aarch64-apple-darwin.tar.gz` | macOS Apple silicon binary, `LICENSE`, `NOTICE`. |
+| `atlas-rs-<version>-x86_64-pc-windows-msvc.zip` | Windows x86-64 binary (`atlas-rs.exe`), `LICENSE`, `NOTICE`. |
+| `SHA256SUMS` | SHA-256 of every archive. |
+| `binary-manifest.json` | `version`, `tag` and, per target, the archive `file` and its `sha256`. |
+
+Every archive and the manifest also carry a GitHub build-provenance
+attestation. The installer downloads the archive for your platform, checks it
+against `SHA256SUMS` and installs only the binary, by default into
+`~/.local/bin` (`%LOCALAPPDATA%\atlas\bin` on Windows):
+
+```bash
+python3 <atlas-skill>/scripts/install_rust_binary.py --version <version> --verify-attestation
+```
+
+| Option | Effect |
+| --- | --- |
+| `--version X.Y.Z` | Release to install; means tag `vX.Y.Z`. |
+| `--tag TAG` | Exact release tag, `vX.Y.Z` or a binary-only `rust-vX.Y.Z`; wins over `--version`. |
+| `--target TRIPLE` | One of the four targets above. Default: detected from the host. |
+| `--dest DIR` | Install directory. |
+| `--repo OWNER/NAME` | Source repository. Default: `sergio-sisternes-epam/atlas`. |
+| `--verify-attestation` | Also run `gh attestation verify <archive> --repo <repo>`; needs the GitHub CLI. |
+| `--dry-run` | Print the URLs and the install path; download nothing. |
+
+To verify a manual download instead:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify atlas-rs-<version>-x86_64-unknown-linux-musl.tar.gz \
+  --repo sergio-sisternes-epam/atlas
+```
+
+### Build from source
+
+With a Rust toolchain (1.85 or newer) in a clone of the repository:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --release
+rust/target/release/atlas-rs --version
+```
+
+### Select the engine
+
+```bash
+export ATLAS_CLI_ENGINE=rust       # route scripts/atlas.py to atlas-rs
+export ATLAS_CLI_ENGINE=parallel   # run both; the Python result is returned
+unset ATLAS_CLI_ENGINE             # back to the Python CLI
+```
+
+The launcher finds the binary through `ATLAS_RUST_BIN`, then
+`rust/target/release/atlas-rs`, then `rust/target/debug/atlas-rs`, then
+`atlas-rs` on `PATH`. If none exists, it exits `2` and prints the build
+command. See
+[Environment variables](/atlas/reference/environment/#experimental-native-engine)
+for every switch and the parity report format.
+
+:::caution[Experimental]
+The native engine covers every command and is checked against the Python
+CLI by a parity suite, but it is not the default. `rust/PARITY.md` lists
+each command and the known differences, which are confined to error paths
+and optional external tools.
+:::
+
 ## Where knowledge lives
 
 Installing the package never creates or changes a store. A store is a
@@ -136,4 +214,6 @@ decision, and [`atlas store`](/atlas/reference/cli/store/) and
 
 `README.md`, `apm.yml`, `scripts/requirements.txt`, `references/help/getting-started.md`,
 `CONTRIBUTING.md`, `scripts/atlas_cli/cli.py`, `.github/workflows/ci.yml`,
-`scripts/test_vally_evals.py`
+`scripts/test_vally_evals.py`, `scripts/atlas_cli/experimental_rust.py`,
+`scripts/install_rust_binary.py`, `.github/workflows/rust-release.yml`,
+`rust/Cargo.toml`, `rust/README.md`, `rust/PARITY.md`

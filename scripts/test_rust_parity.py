@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""Parity suite: the Python CLI (``scripts/atlas.py``) against the native ``atlas-rs`` binary.
+
+Every case in ``CASES`` runs ``python3 scripts/atlas.py <args>`` and the Rust
+binary against separate, byte-identical copies of the same fixture and asserts:
+
+* the same exit code;
+* the same stdout after normalisation, or for ``--json`` the same parsed JSON
+  (key order included);
+* the same stderr after normalisation (``Case.stderr`` relaxes this to
+  "both empty / both non-empty" or "ignored" where documented);
+* identical resulting filesystem trees (relative paths and bytes), with the
+  exclusions listed under ``snapshot`` below.
+
+Both engines run, one after the other, in the *same absolute* workspace path
+(``<tmp>/ws``) that is wiped and restored from a pristine copy before each
+run. Path-derived values (``local/<name>-<hash>`` ids, absolute roots in JSON)
+therefore agree without rewriting, and neither engine sees the other's writes.
+
+Normalisation (applied to stdout, stderr and text files alike):
+
+* ``atlas-rs`` (the binary's program name in usage text) reads as ``atlas.py``;
+* the workspace path reads as ``<WS>``;
+* ISO date-times within 15 minutes of the wall clock read as ``<NOW>``
+  (``migrate``/``promote``/eligibility stamps; fixed fixture and ``--now``
+  values are untouched);
+* index generation ids (``YYYYMMDDTHHMMSS-xxxxxxxx``) read as ``<GENERATION>``;
+* the random 16-character tail of ULID migration ids (``secrets.choice`` in
+  ``jdex migrate``) reads as ``<ULID>`` (the ``--now`` time prefix is kept),
+  also in snapshot file names; in text carrying a ``"migration_id"`` the plan
+  ``"digest"`` (which hashes that random id) reads as ``<PLAN-DIGEST>``;
+* timing values (``*_ms``, ``elapsed*``, ``duration*``, ``took*``,
+  ``seconds`` keys and ``12 ms`` / ``0.4 s`` text) read as ``<TIME>``.
+
+Filesystem snapshot exclusions (see ``experimental_rust.snapshot_tree``):
+
+* ``.git/`` internals are not walked (pack files, index stat data and
+  reflogs are volatile); each repository is compared as branch,
+  ``HEAD^{tree}``, commit count, last 20 commit ids + subjects (commit dates
+  are pinned via ``GIT_AUTHOR_DATE``/``GIT_COMMITTER_DATE`` so ids are
+  deterministic), porcelain status and ``info/exclude`` bytes;
+* bare repositories under ``<WS>/remote/`` (fake "GitHub" remotes) are
+  compared as their ``for-each-ref`` listing only;
+* derived index directories (``.atlas/indexes/<type>/``, ``.atlas-index/``)
+  contain SQLite generations named by random ids; only the per-type
+  directory's existence is compared;
+* ``__pycache__/`` and the GitHub CLI state directory
+  (``.local/state/gh/``, random device id) are ignored.
+
+Running:
+
+* ``python3 scripts/test_rust_parity.py`` (also via pytest / unittest);
+* ``python3 scripts/test_rust_parity.py --list`` prints the case names;
+* ``python3 scripts/test_rust_parity.py --python-smoke`` runs only the Python
+  side of each selected case and prints its exit code (to sanity-check new
+  cases before the Rust command exists);
+* ``ATLAS_PARITY_ONLY=<substring>[,<substring>...]`` selects cases by name;
+* ``ATLAS_RUST_BIN=<path>`` picks the binary (otherwise
+  ``rust/target/{release,debug}/atlas-rs`` then ``atlas-rs`` on PATH);
+* without a binary every parity case is skipped, unless
+  ``ATLAS_REQUIRE_RUST_PARITY=1`` (CI), which turns the skip into a failure.
+
+The launcher tests (``ExperimentalLauncher``) use a small fake engine script
+and therefore run without a compiled binary on POSIX hosts.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+SCRIPTS = Path(__file__).resolve().parent
+REPO = SCRIPTS.parent
+ATLAS = SCRIPTS / "atlas.py"
+FIXTURES = REPO / "fixtures"
+
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+# The fixture builders below shell out to the Python CLI; an engine selector
+# inherited from the caller's shell must not route them to Rust.
+for _k in ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_PARALLEL_DIFF_LOG"):
+    os.environ.pop(_k, None)
+
+from atlas_cli import experimental_rust as er  # noqa: E402
+
+PROG = "atlas.py"
+FIXED_GIT_DATE = "2026-12-20T10:00:00+00:00"
+NOW = "2026-12-20T10:00:00Z"
+REQUIRE = os.environ.get("ATLAS_REQUIRE_RUST_PARITY", "").strip().lower() in {"1", "true", "yes"}
+ONLY = [s for s in (p.strip() for p in os.environ.get("ATLAS_PARITY_ONLY", "").split(",")) if s]
+RUN_TIMEOUT = 300
+
+GENERATION = re.compile(r"\b[0-9]{8}T[0-9]{6}-[0-9a-f]{8}\b")
+TIMING_KEYS = re.compile(r'("(?:[a-z_]*_ms|elapsed[a-z_]*|duration[a-z_]*|took[a-z_]*|seconds)"\s*:\s*)-?[0-9.]+(?:e-?[0-9]+)?')
+TIMING_TEXT = re.compile(r"\b[0-9]+(?:\.[0-9]+)?\s?(?:ms|s)\b(?=[)\]., ]|$)", re.M)
+# ULID migration ids: the 10-char time prefix follows ``--now``; the 16-char tail is ``secrets.choice``.
+ULID = re.compile(r"\b([0-7][0-9A-HJKMNP-TV-Z]{9})[0-9A-HJKMNP-TV-Z]{16}\b")
+# A migration plan's ``digest`` hashes the plan including its random ``migration_id``.
+PLAN_DIGEST = re.compile(r'("digest"\s*:\s*")sha256:[0-9a-f]{64}(")')
+
+CONSUMER_URL = "https://github.com/example/consumer.git"
+STORE_URL = "https://github.com/example/store.git"
+
+
+def binary() -> Path | None:
+    return er.resolve_binary(os.environ)
+
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+_DROP_ENV = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_ALLOW_PROTOCOL"}
+
+
+def run_env(ws: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Hermetic child environment: HOME/XDG/gh config inside the workspace, pinned git identity and dates."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ATLAS_") and k not in _DROP_ENV and not k.startswith("GIT_CONFIG_")
+    }
+    home = ws / "home"
+    env.update(
+        {
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_STATE_HOME": str(home / ".local" / "state"),
+            "GH_CONFIG_DIR": str(home / ".config" / "gh"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Parity Steward",
+            "GIT_COMMITTER_NAME": "Parity Steward",
+            "GIT_AUTHOR_EMAIL": "steward@example.invalid",
+            "GIT_COMMITTER_EMAIL": "steward@example.invalid",
+            "GIT_AUTHOR_DATE": FIXED_GIT_DATE,
+            "GIT_COMMITTER_DATE": FIXED_GIT_DATE,
+            "TZ": "UTC",
+            "NO_COLOR": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    env.update(extra or {})
+    return env
+
+
+def local_remote_env(bare: Path, public_url: str) -> dict[str, str]:
+    """Route a public GitHub URL to a local bare repository (no network)."""
+    return {
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf",
+        "GIT_CONFIG_VALUE_0": public_url,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fixture builders (each builds inside the workspace and returns placeholders)
+# ---------------------------------------------------------------------------
+
+
+def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env or run_env(cwd), timeout=120)
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+def _py(ws: Path, *args: str, env: dict[str, str] | None = None) -> None:
+    proc = subprocess.run([sys.executable, str(ATLAS), *args], capture_output=True, text=True, env=run_env(ws, env), cwd=ws, timeout=RUN_TIMEOUT)
+    if proc.returncode != 0:
+        raise AssertionError(f"fixture step atlas {' '.join(args)} exited {proc.returncode}: {proc.stdout}{proc.stderr}")
+
+
+def _copy_fixture(name: str, dest: Path) -> None:
+    shutil.copytree(FIXTURES / name, dest, symlinks=True)
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _git_repo(path: Path, branch: str = "main", files: dict[str, str] | None = None, ws: Path | None = None) -> None:
+    env = run_env(ws or path)
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", f"--initial-branch={branch}", env=env)
+    for rel, text in (files or {".keep": ""}).items():
+        _write(path / rel, text)
+    _git(path, "add", "-A", env=env)
+    _git(path, "commit", "-q", "-m", "seed", env=env)
+
+
+def _bare(ws: Path, name: str, branch: str = "main") -> Path:
+    bare = ws / "remote" / name
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    _git(ws, "init", "-q", "--bare", f"--initial-branch={branch}", str(bare), env=run_env(ws))
+    return bare
+
+
+def setup_empty(ws: Path) -> dict[str, str]:
+    return {}
+
+
+def setup_mini(ws: Path) -> dict[str, str]:
+    _copy_fixture("mini-atlas", ws / "store")
+    return {}
+
+
+def setup_search_nav(ws: Path) -> dict[str, str]:
+    _copy_fixture("search-nav-atlas", ws / "store")
+    return {}
+
+
+def setup_mesh(ws: Path) -> dict[str, str]:
+    _copy_fixture("mesh", ws / "mesh")
+    return {}
+
+
+def _init(ws: Path, root: Path, version: str = "1.0") -> None:
+    _py(ws, "init", "--root", str(root), "--schema-version", version)
+
+
+def setup_init1(ws: Path) -> dict[str, str]:
+    _init(ws, ws / "store", "1.0")
+    return {}
+
+
+def setup_init2(ws: Path) -> dict[str, str]:
+    _init(ws, ws / "store", "2.0")
+    return {}
+
+
+def setup_mesh_default(ws: Path) -> dict[str, str]:
+    """The ``test_mesh_scope_default`` scenario: alpha+beta in a mesh project, lone standalone."""
+    import test_mesh_scope_default as msd
+
+    project = ws / "proj"
+    alpha = project / "atlas" / "alpha"
+    beta = project / "atlas" / "beta"
+    lone = ws / "lone"
+    project.mkdir(parents=True)
+    (project / "atlas-mesh.json").write_text(json.dumps(msd.mesh_doc(False), indent=2) + "\n", encoding="utf-8")
+    for store, pages in ((alpha, msd.ALPHA_PAGES), (beta, msd.BETA_PAGES), (lone, msd.LONE_PAGES)):
+        _init(ws, store, "1.0")
+        contract_path = store / "CONTRACT.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        contract["compile"].pop("structure", None)
+        contract_path.write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
+        for rel, text in pages.items():
+            _write(store / rel, text)
+    return {}
+
+
+def setup_mesh_default_git(ws: Path) -> dict[str, str]:
+    setup_mesh_default(ws)
+    project = ws / "proj"
+    env = run_env(ws)
+    _git(project, "init", "-q", "--initial-branch=main", env=env)
+    _git(project, "add", "-A", env=env)
+    _git(project, "commit", "-q", "-m", "mesh project", env=env)
+    return {}
+
+
+EVIDENCE_BODY = b"".join(f"line {i:03d} of the synthetic transcript\n".encode() for i in range(1, 201))
+
+
+def setup_raw(ws: Path) -> dict[str, str]:
+    """v0.15.0 raw/evidence store: one verbatim capture, a derived page citing lines 10-12."""
+    import v015_testlib as lib
+
+    root = lib.make_store(ws, "store", raw=True)
+    rels = lib.synthetic_capture(root, "notes", "transcript", EVIDENCE_BODY)
+    lib.derived_page(root, "notes/derived.md", rels["envelope"], rels["content_hash"])
+    lib.write(root, "notes/index.md", "# Notes\n\n- [Alpha](alpha.md)\n- [Derived](derived.md)\n")
+    lib.commit_all(root, "capture")
+    (ws / "source.md").write_text("# Source\n\nA synthetic source document for ingest error paths.\n", encoding="utf-8")
+    return {"envelope": rels["envelope"], "receipt": rels["receipt"]}
+
+
+def setup_jdex(ws: Path) -> dict[str, str]:
+    """v0.15.0 JDex-compliant store (registry, open + closed IDs, inbox, archive)."""
+    import v015_testlib as lib
+
+    root = lib.make_store(ws, "store", jdex=lib.JDEX_CAP, commit=False)
+    lib.jdex_tree(root)
+    lib.commit_all(root, "jdex tree")
+    return {}
+
+
+def setup_jdex_legacy(ws: Path) -> dict[str, str]:
+    """A legacy raw store plus a draft registry and mapping, ready for ``jdex migrate --dry-run``."""
+    import v015_testlib as lib
+
+    root = lib.make_store(ws, "store", raw=True)
+    rels = lib.synthetic_capture(root, "notes", "cap", b"migration evidence line\n")
+    lib.derived_page(root, "notes/derived.md", rels["envelope"], rels["content_hash"])
+    lib.write(root, "notes/index.md", "# Notes\n\n- [Alpha](alpha.md)\n- [Derived](derived.md)\n")
+    lib.write(root, "inbox-item.md", lib.page("Loose", body="A loose page that the steward could not place yet in tests.\n"))
+    lib.write(root, "index.md", "# Store\n\n- [Notes](notes/index.md)\n- [Loose](inbox-item.md)\n")
+    lib.commit_all(root, "legacy layout")
+    (ws / "draft-jdex.md").write_text(lib.registry_text(closed=False), encoding="utf-8")
+    (ws / "mapping.jsonl").write_text(
+        json.dumps({"src": "notes", "id": "10.11", "legacy": True}) + "\n" + json.dumps({"src": "inbox-item.md", "inbox": "10"}) + "\n",
+        encoding="utf-8",
+    )
+    return {}
+
+
+def setup_git_store(ws: Path) -> dict[str, str]:
+    """A committed (non-raw) v0.15.0 store for ``mv``."""
+    import v015_testlib as lib
+
+    lib.make_store(ws, "store")
+    return {}
+
+
+def setup_contrib(ws: Path) -> dict[str, str]:
+    _init(ws, ws / "store", "1.0")
+    _copy_fixture("contributions", ws / "contrib")
+    return {}
+
+
+def setup_contrib_installed(ws: Path) -> dict[str, str]:
+    setup_contrib(ws)
+    _py(ws, "schema", "install", str(ws / "contrib" / "atlas-tasks-v0.6.0"), "--root", str(ws / "store"))
+    return {}
+
+
+def setup_legacy_source(ws: Path) -> dict[str, str]:
+    _init(ws, ws / "store", "1.0")
+    _write(ws / "legacy" / "notes.md", "# Old notes\n\nImported content that the steward will triage later.\n")
+    _write(ws / "legacy" / "sub" / "deep.md", "# Deep\n\nNested legacy content.\n")
+    _write(ws / "legacy" / "skip.bin", "binary-ish\n")
+    return {}
+
+
+def setup_mount(ws: Path) -> dict[str, str]:
+    """A project repo, a seeded store remote and an empty remote; public URLs map to them."""
+    env = run_env(ws)
+    seeded = _bare(ws, "store.git")
+    seed = ws / "seed"
+    _git(ws, "clone", "-q", str(seeded), str(seed), env=env)
+    _init(ws, seed, "1.0")
+    _git(seed, "add", "-A", env=env)
+    _git(seed, "commit", "-q", "-m", "seed store", env=env)
+    _git(seed, "push", "-q", "origin", "main", env=env)
+    shutil.rmtree(seed)
+    _bare(ws, "empty.git")
+    _git_repo(ws / "proj", ws=ws)
+    return {}
+
+
+def setup_store_init(ws: Path) -> dict[str, str]:
+    """A consumer repository whose origin (a public URL) maps to a local bare remote."""
+    bare = _bare(ws, "consumer.git")
+    consumer = ws / "consumer"
+    _git_repo(consumer, ws=ws)
+    env = run_env(ws, local_remote_env(bare, CONSUMER_URL))
+    _git(consumer, "remote", "add", "origin", CONSUMER_URL, env=env)
+    _git(consumer, "push", "-q", "origin", "main", env=env)
+    return {}
+
+
+SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
+    "empty": setup_empty,
+    "mini": setup_mini,
+    "search-nav": setup_search_nav,
+    "mesh": setup_mesh,
+    "mesh-default": setup_mesh_default,
+    "mesh-default-git": setup_mesh_default_git,
+    "init1": setup_init1,
+    "init2": setup_init2,
+    "raw": setup_raw,
+    "jdex": setup_jdex,
+    "jdex-legacy": setup_jdex_legacy,
+    "git-store": setup_git_store,
+    "contrib": setup_contrib,
+    "contrib-installed": setup_contrib_installed,
+    "legacy-source": setup_legacy_source,
+    "mount": setup_mount,
+    "store-init": setup_store_init,
+}
+
+
+# ---------------------------------------------------------------------------
+# Case table
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Case:
+    """One parity case. ``args`` may use ``{ws}``, ``{store}`` and setup placeholders."""
+
+    name: str
+    args: tuple[str, ...]
+    setup: str = "empty"
+    cwd: str = ""
+    env: dict[str, str] = field(default_factory=dict)
+    stderr: str = "exact"  # exact | nonempty | ignore
+    fs: bool = True
+
+
+def C(name: str, *args: str, **kw: Any) -> Case:
+    return Case(name, tuple(args), **kw)
+
+
+def _command_paths() -> list[tuple[str, ...]]:
+    import click
+
+    from atlas_cli.cli import main
+
+    out: list[tuple[str, ...]] = []
+
+    def walk(cmd: click.Command, path: tuple[str, ...]) -> None:
+        out.append(path)
+        if isinstance(cmd, click.Group):
+            for name in sorted(cmd.commands):
+                walk(cmd.commands[name], (*path, name))
+
+    walk(main, ())
+    return out
+
+
+def _help_cases() -> list[Case]:
+    cases = [C("help-root-short", "-h"), C("no-arguments")]
+    for path in _command_paths():
+        cases.append(C("help-" + ("-".join(path) or "root"), *path, "--help"))
+    return cases
+
+
+S = "{store}"
+
+BASIC = [
+    C("version", "--version"),
+    C("usage-unknown-command", "bogus"),
+    C("usage-unknown-subcommand", "recall", "bogus"),
+    C("usage-unknown-option", "validate", "--bogus"),
+    C("usage-option-missing-value", "validate", "--root"),
+    C("usage-missing-argument", "id"),
+    C("usage-missing-required-option", "promote", "staging/x.md"),
+    C("usage-bad-choice", "recall", "run", "q", "--engine", "nope"),
+    C("usage-bad-choice-operation", "memory-migrate", "--operation", "nope"),
+    C("usage-bad-int", "recall", "run", "q", "--limit", "many"),
+    C("usage-extra-argument", "id", "a", "b"),
+    C("usage-group-without-command", "graph"),
+    C("id-plain", "id", "github.com/acme/alpha"),
+    C("id-json", "id", "github.com/acme/alpha", "--json"),
+    C("id-pointer-fragment", "id", "atlas://github.com/acme/alpha/notes/x.md#claim", "--json"),
+    C("id-invalid", "id", "not a pointer", "--json"),
+    C("id-invalid-text", "id", "not a pointer"),
+]
+
+INIT = [
+    C("init-1.0-json", "init", "--root", S, "--json"),
+    C("init-1.0-text", "init", "--root", S),
+    C("init-2.0-json", "init", "--root", S, "--schema-version", "2.0", "--json"),
+    C("init-bad-schema-version", "init", "--root", S, "--schema-version", "9.9", "--json"),
+    C("init-existing-refused", "init", "--root", S, "--json", setup="init1"),
+    C("init-force", "init", "--root", S, "--force", "--json", setup="init1"),
+    C("init-cwd-default", "init", "--json", cwd="store", setup="init1"),
+]
+
+VALIDATE: list[Case] = []
+for _setup in ("mini", "search-nav", "init1", "init2", "raw", "jdex"):
+    VALIDATE += [
+        C(f"validate-{_setup}-dry-json", "validate", "--root", S, "--dry-run", "--json", setup=_setup),
+        C(f"validate-{_setup}-text", "validate", "--root", S, setup=_setup),
+        C(f"compile-{_setup}-json", "compile", "--root", S, "--json", setup=_setup),
+        C(f"compile-{_setup}-dry-text", "compile", "--root", S, "--dry-run", setup=_setup),
+    ]
+VALIDATE += [
+    C("validate-mini-type", "validate", "--root", S, "--type", "decision", "--dry-run", "--json", setup="mini"),
+    C("validate-mini-path", "validate", "--root", S, "--path", "decisions/naming.md", "--dry-run", "--json", setup="mini"),
+    C("validate-mini-path-text", "validate", "--root", S, "--path", "decisions", "--dry-run", setup="mini"),
+    C("compile-raw-verify-payloads", "compile", "--root", S, "--verify-payloads", "--json", setup="raw"),
+    C("compile-raw-migration-check", "compile", "--root", S, "--migration-check", "--now", NOW, "--json", setup="raw"),
+    C("validate-jdex-now", "validate", "--root", S, "--now", NOW, "--json", setup="jdex"),
+    C("validate-missing-root", "validate", "--root", "{ws}/nope", "--json"),
+    C("validate-missing-root-text", "validate", "--root", "{ws}/nope"),
+    C("validate-not-a-store", "validate", "--root", "{ws}/home", "--json"),
+    C("compile-not-a-store", "compile", "--root", "{ws}/home"),
+    C("validate-cwd-default", "validate", "--dry-run", "--json", cwd="store", setup="mini"),
+]
+for _store in ("platform", "ops", "research", "finance"):
+    VALIDATE.append(C(f"validate-mesh-{_store}-dry-json", "validate", "--root", f"{{ws}}/mesh/stores/{_store}", "--dry-run", "--json", setup="mesh"))
+VALIDATE.append(C("compile-mesh-platform-json", "compile", "--root", "{ws}/mesh/stores/platform", "--json", setup="mesh"))
+
+
+def _mesh_default_cases() -> list[Case]:
+    """The full ``test_mesh_scope_default`` command sequence, one case per step."""
+    a, b, s, p = "{ws}/proj/atlas/alpha", "{ws}/proj/atlas/beta", "{ws}/lone", "{ws}/proj"
+    steps: list[tuple[str, tuple[str, ...]]] = [
+        ("validate-alpha-dry-json", ("validate", "--root", a, "--dry-run", "--json")),
+        ("validate-beta-dry-text", ("validate", "--root", b, "--dry-run")),
+        ("compile-lone-dry-json", ("compile", "--root", s, "--dry-run", "--json")),
+        ("graph-drivers-json", ("graph", "drivers", "--root", a, "--json")),
+        ("graph-drivers-text", ("graph", "drivers", "--root", a)),
+        ("index-show-alpha-json", ("index", "show", "--root", a, "--json")),
+        ("index-show-project-json", ("index", "show", "--root", p, "--json")),
+        ("index-show-lone-json", ("index", "show", "--root", s, "--json")),
+        ("index-status-project-json", ("index", "status", "--root", p, "--json")),
+        ("index-status-lone-json", ("index", "status", "--root", s, "--json")),
+        ("index-status-alpha-text", ("index", "status", "--root", a)),
+        ("index-show-alpha-text", ("index", "show", "--root", a)),
+    ]
+    for label, root in (("alpha", a), ("beta", b), ("lone", s)):
+        steps += [
+            (f"recall-grep-{label}-json", ("recall", "run", "ranking recall", "--root", root, "--engine", "grep", "--json")),
+            (f"recall-grep-{label}-text", ("recall", "run", "ranking recall", "--root", root, "--engine", "grep")),
+            (f"recall-bm25-{label}-json", ("recall", "run", "ranking recall", "--root", root, "--engine", "bm25", "--json")),
+            (f"recall-bm25-{label}-text", ("recall", "run", "ranking recall", "--root", root, "--engine", "bm25")),
+        ]
+    steps += [
+        ("recall-default-alpha-json", ("recall", "run", "ranking", "--root", a, "--json")),
+        ("recall-scope-mesh-alpha-json", ("recall", "run", "ranking", "--root", a, "--scope", "mesh", "--json")),
+        ("recall-scope-mesh-alpha-bm25-text", ("recall", "run", "ranking", "--root", a, "--scope", "mesh", "--engine", "bm25")),
+        ("recall-limit-alpha-json", ("recall", "run", "ranking", "--root", a, "--limit", "1", "--json")),
+        ("graph-nodes-alpha-json", ("graph", "nodes", "--root", a, "--json")),
+        ("graph-nodes-alpha-text", ("graph", "nodes", "--root", a)),
+        ("graph-nodes-beta-json", ("graph", "nodes", "--root", b, "--json")),
+        ("graph-nodes-where-json", ("graph", "nodes", "--root", a, "--where", "type=lesson", "--json")),
+        ("graph-nodes-path-limit-json", ("graph", "nodes", "--root", a, "--path", "notes", "--limit", "1", "--json")),
+        ("graph-edges-alpha-json", ("graph", "edges", "--root", a, "--all", "--json")),
+        ("graph-edges-alpha-text", ("graph", "edges", "--root", a, "--all")),
+        ("graph-edges-beta-json", ("graph", "edges", "--root", b, "--all", "--json")),
+        ("graph-edges-from-json", ("graph", "edges", "--root", a, "--from", "notes/child.md", "--json")),
+        ("graph-edges-kind-json", ("graph", "edges", "--root", a, "--all", "--kind", "derived_from", "--json")),
+        ("graph-edges-no-selector", ("graph", "edges", "--root", a, "--json")),
+        ("graph-neighbours-alpha-json", ("graph", "neighbours", "notes/child.md", "--root", a, "--hops", "2", "--json")),
+        ("graph-neighbours-alpha-text", ("graph", "neighbours", "work/hub.md", "--root", a, "--direction", "in")),
+        ("graph-neighbours-missing-page", ("graph", "neighbours", "notes/nope.md", "--root", a, "--json")),
+        ("graph-export-json", ("graph", "export", "--root", a, "--format", "json", "--out", "{ws}/export", "--json")),
+        ("graph-export-nanograph", ("graph", "export", "--root", a, "--format", "nanograph", "--out", "{ws}/export-ng", "--json")),
+        ("compile-alpha-json", ("compile", "--root", a, "--json")),
+        ("compile-beta-text", ("compile", "--root", b)),
+        ("validate-lone-json", ("validate", "--root", s, "--json")),
+        ("resolve-no-git-repo", ("resolve", "github.com/acme/alpha", "--cwd", p, "--json")),
+        ("index-set-bm25-alpha", ("index", "set", "bm25", "--root", a, "--json")),
+        ("index-set-default-build-project", ("index", "set", "bm25", "--root", p, "--default", "--build", "--json")),
+        ("index-build-project-all", ("index", "build", "--root", p, "--all", "--json")),
+        ("index-build-alpha-store", ("index", "build", "--root", p, "--store", "github.com/acme/alpha", "--json")),
+    ]
+    cases = [C(f"mesh-default-{n}", *args, setup="mesh-default") for n, args in steps]
+    cases += [
+        C("resolve-mesh-store-json", "resolve", "github.com/acme/alpha", "--cwd", p, "--json", setup="mesh-default-git"),
+        C("resolve-mesh-page-text", "resolve", "atlas://github.com/acme/alpha/notes/child.md", "--cwd", p, setup="mesh-default-git"),
+        C("resolve-mesh-unknown-json", "resolve", "github.com/acme/unknown", "--cwd", p, "--json", setup="mesh-default-git"),
+        C("resolve-mesh-cwd-default", "resolve", "github.com/acme/beta", "--json", cwd="proj/atlas", setup="mesh-default-git"),
+    ]
+    return cases
+
+
+RECALL = [
+    C("recall-grep-mini-json", "recall", "run", "naming", "--root", S, "--engine", "grep", "--json", setup="mini"),
+    C("recall-grep-mini-text", "recall", "run", "naming", "--root", S, "--engine", "grep", setup="mini"),
+    C("recall-bm25-mini-json", "recall", "run", "naming", "--root", S, "--engine", "bm25", "--json", setup="mini"),
+    C("recall-bm25-search-nav-text", "recall", "run", "autogenesis", "--root", S, "--engine", "bm25", setup="search-nav"),
+    C("recall-grep-search-nav-exits", "recall", "run", "work", "--root", S, "--include-exits", "--include-archived", "--json", setup="search-nav"),
+    C("recall-mesh-scope-json", "recall", "run", "incident", "--root", "{ws}/mesh/stores/ops", "--scope", "mesh", "--json", setup="mesh"),
+    C("recall-mesh-scope-text", "recall", "run", "service", "--root", "{ws}/mesh/stores/platform", "--scope", "mesh", setup="mesh"),
+    C("recall-mesh-scope-bm25-rrf", "recall", "run", "service", "--root", "{ws}/mesh/stores/platform", "--scope", "mesh", "--engine", "bm25", "--rrf-k", "10", "--json", setup="mesh"),
+    C("recall-missing-root", "recall", "run", "x", "--root", "{ws}/nope", "--json"),
+    C("recall-profiles-json", "recall", "profiles", "--root", S, "--json", setup="init2"),
+    C("recall-profiles-text", "recall", "profiles", "--root", S, setup="init2"),
+    C("recall-show-json", "recall", "show", "--root", S, "--json", setup="init2"),
+    C("recall-show-v1-json", "recall", "show", "--root", S, "--json", setup="init1"),
+    C("recall-status-json", "recall", "status", "--root", S, "--json", setup="init2"),
+    C("recall-status-text", "recall", "status", "--root", S, setup="init2"),
+    C("recall-validate-json", "recall", "validate", "--root", S, "--json", setup="init2"),
+    C("recall-validate-missing-config", "recall", "validate", "--root", S, "--config", "{ws}/nope.json", "--json", setup="init2"),
+    C("recall-activate-scan", "recall", "activate", "--profile", "atlas:scan", "--root", S, "--json", setup="init2"),
+    C("recall-activate-ranked", "recall", "activate", "--profile", "atlas:ranked", "--root", S, "--json", setup="init2"),
+    C("recall-activate-unknown", "recall", "activate", "--profile", "atlas:nope", "--root", S, "--json", setup="init2"),
+    C("recall-activate-v1", "recall", "activate", "--profile", "atlas:scan", "--root", S, "--json", setup="init1"),
+    C("recall-disable", "recall", "disable", "--root", S, "--json", setup="init2"),
+    C("recall-index-build", "recall", "index", "build", "--root", S, "--json", setup="init2"),
+    C("recall-index-build-text", "recall", "index", "build", "--root", S, setup="mini"),
+]
+
+INDEX = [
+    C("index-set-bm25", "index", "set", "bm25", "--root", S, "--json", setup="init1"),
+    C("index-set-grep-text", "index", "set", "grep", "--root", S, setup="init1"),
+    C("index-set-build", "index", "set", "bm25", "--root", S, "--build", "--json", setup="mini"),
+    C("index-set-unknown-engine", "index", "set", "nope", "--root", S, "--json", setup="init1"),
+    C("index-unset", "index", "unset", "--root", S, "--json", setup="init1"),
+    C("index-show-json", "index", "show", "--root", S, "--json", setup="mini"),
+    C("index-status-text", "index", "status", "--root", S, setup="mini"),
+    C("index-build", "index", "build", "--root", S, "--json", setup="mini"),
+    C("index-build-force-text", "index", "build", "--root", S, "--force", setup="mini"),
+    C("index-show-mesh-project", "index", "show", "--root", "{ws}/mesh", "--json", setup="mesh"),
+    C("index-status-mesh-project", "index", "status", "--root", "{ws}/mesh", "--json", setup="mesh"),
+]
+
+EVIDENCE = [
+    C("evidence-show-json", "evidence", "show", "notes/derived.md", "--root", S, "--json", setup="raw"),
+    C("evidence-show-edge-budget", "evidence", "show", "notes/derived.md", "--edge", "1", "--max-tokens", "20", "--root", S, "--json", setup="raw"),
+    C("evidence-show-text", "evidence", "show", "notes/derived.md", "--root", S, setup="raw"),
+    C("evidence-show-no-edge", "evidence", "show", "notes/alpha.md", "--root", S, "--json", setup="raw"),
+    C("evidence-selector-lines", "evidence", "selector", "{envelope}", "--lines", "10-12", "--root", S, "--json", setup="raw"),
+    C("evidence-selector-heading-missing", "evidence", "selector", "{envelope}", "--heading", "Nope", "--root", S, "--json", setup="raw"),
+    C("evidence-selector-pages-on-text", "evidence", "selector", "{envelope}", "--pages", "2-2", "--root", S, "--json", setup="raw"),
+    C("evidence-selector-bad-range", "evidence", "selector", "{envelope}", "--lines", "12-10", "--root", S, "--json", setup="raw"),
+    C("evidence-inspect-json", "evidence", "inspect", "{envelope}", "--root", S, "--json", setup="raw"),
+    C("evidence-inspect-text", "evidence", "inspect", "{envelope}", "--root", S, setup="raw"),
+    C("evidence-inspect-missing", "evidence", "inspect", "notes/nope.raw.md", "--root", S, "--json", setup="raw"),
+    C("evidence-verify-json", "evidence", "verify", "--root", S, "--json", setup="raw"),
+    C("evidence-verify-payloads", "evidence", "verify", "--root", S, "--verify-payloads", "--json", setup="raw"),
+    C("evidence-verify-text", "evidence", "verify", "--root", S, setup="raw"),
+    C("evidence-verify-no-raw", "evidence", "verify", "--root", S, "--json", setup="init1"),
+]
+
+JDEX = [
+    C("jdex-check-json", "jdex", "check", "--root", S, "--now", NOW, "--json", setup="jdex"),
+    C("jdex-check-text", "jdex", "check", "--root", S, "--now", NOW, setup="jdex"),
+    C("jdex-check-not-enabled", "jdex", "check", "--root", S, "--json", setup="init1"),
+    C("jdex-compliance-json", "jdex", "compliance", "--root", S, "--now", NOW, "--json", setup="jdex"),
+    C("jdex-compliance-text", "jdex", "compliance", "--root", S, "--now", NOW, setup="jdex"),
+    C("jdex-migrate-dry-run", "jdex", "migrate", "--dry-run", "--root", S, "--jdex", "{ws}/draft-jdex.md", "--mapping", "{ws}/mapping.jsonl", "--out", "{ws}/plans", "--now", NOW, "--json", setup="jdex-legacy"),
+    C("jdex-migrate-dry-run-no-registry", "jdex", "migrate", "--dry-run", "--root", S, "--out", "{ws}/plans", "--now", NOW, "--json", setup="git-store"),
+    C("jdex-archive-dry-run", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--dry-run", "--json", setup="jdex"),
+    C("jdex-archive-close-dry-run", "jdex", "archive", "--close", "10.12", "--root", S, "--now", NOW, "--dry-run", "--json", setup="jdex"),
+    C("jdex-archive-no-commit", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--no-commit", "--json", setup="jdex"),
+    C("jdex-archive-commit", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--json", setup="jdex"),
+    C("jdex-verify-unknown", "jdex", "verify", "01JUNKNOWNRECEIPT0000000000", "--root", S, "--json", setup="jdex"),
+]
+
+MV = [
+    C("mv-dry-run", "mv", "notes/alpha.md", "notes/beta.md", "--root", S, "--now", NOW, "--dry-run", "--json", setup="git-store"),
+    C("mv-dry-run-text", "mv", "notes/alpha.md", "notes/beta.md", "--root", S, "--now", NOW, "--dry-run", setup="git-store"),
+    C("mv-no-commit", "mv", "notes/alpha.md", "notes/beta.md", "--root", S, "--now", NOW, "--no-commit", "--json", setup="git-store"),
+    C("mv-commit", "mv", "notes/alpha.md", "archive/alpha.md", "--reason", "archived", "--root", S, "--now", NOW, "--json", setup="git-store"),
+    C("mv-jdex-into-id", "mv", "10 Projects/10.11 Alpha/plan.md", "10 Projects/10.12 Beta/plan.md", "--root", S, "--now", NOW, "--no-commit", "--json", setup="jdex"),
+    C("mv-missing-source", "mv", "notes/nope.md", "notes/x.md", "--root", S, "--json", setup="git-store"),
+    C("mv-bad-reason", "mv", "notes/alpha.md", "x.md", "--reason", "bogus", "--root", S, setup="git-store"),
+]
+
+SCHEMA = [
+    C("schema-install-tasks", "schema", "install", "{ws}/contrib/atlas-tasks-v0.6.0", "--root", S, "--json", setup="contrib"),
+    C("schema-install-todo-text", "schema", "install", "{ws}/contrib/atlas-todo-v0.2.0", "--root", S, setup="contrib"),
+    C("schema-install-missing", "schema", "install", "{ws}/contrib/nope", "--root", S, "--json", setup="contrib"),
+    C("schema-install-again", "schema", "install", "{ws}/contrib/atlas-tasks-v0.6.0", "--root", S, "--json", setup="contrib-installed"),
+    C("schema-install-force", "schema", "install", "{ws}/contrib/atlas-tasks-v0.6.0", "--root", S, "--force", "--json", setup="contrib-installed"),
+    C("schema-uninstall", "schema", "uninstall", "atlas-tasks", "--root", S, "--json", setup="contrib-installed"),
+    C("schema-uninstall-unknown", "schema", "uninstall", "atlas-nope", "--root", S, "--json", setup="contrib"),
+    C("schema-new", "schema", "new", "acme-things", "--claim", "things", "--root", S, "--json", setup="contrib"),
+    C("schema-new-text", "schema", "new", "acme-things", "--root", S, setup="contrib"),
+    C("schema-memory-rung", "schema", "memory-rung", "--set", "warn", "--root", S, "--json", setup="init1"),
+    C("schema-memory-rung-mini", "schema", "memory-rung", "--set", "error", "--root", S, setup="mini"),
+    C("schema-upgrade-dry-run", "schema", "upgrade", "--root", S, "--json", setup="init1"),
+    C("schema-upgrade-apply", "schema", "upgrade", "--root", S, "--apply", "--json", setup="init1"),
+    C("schema-upgrade-mini-apply-text", "schema", "upgrade", "--root", S, "--apply", setup="mini"),
+    C("schema-upgrade-bad-target", "schema", "upgrade", "--root", S, "--to", "9.9", "--json", setup="init1"),
+]
+
+MIGRATE = [
+    C("migrate-dir", "migrate", "{ws}/legacy", "--root", S, "--json", setup="legacy-source"),
+    C("migrate-file-text", "migrate", "{ws}/legacy/notes.md", "--root", S, setup="legacy-source"),
+    C("migrate-into", "migrate", "{ws}/legacy", "--root", S, "--into", "inbox", "--json", setup="legacy-source"),
+    C("migrate-missing-source", "migrate", "{ws}/nope", "--root", S, "--json", setup="legacy-source"),
+    C("promote-decision", "promote", "secret.md", "--to", "decisions/secret.md", "--type", "decision", "--root", S, "--json", setup="search-nav"),
+    C("promote-text", "promote", "staging/secret.md", "--to", "experiences/secret.md", "--root", S, setup="search-nav"),
+    C("promote-missing", "promote", "nope.md", "--to", "decisions/x.md", "--root", S, "--json", setup="search-nav"),
+    C("memory-migrate-assess-mini", "memory-migrate", "--root", S, "--operation", "assess", "--json", setup="mini"),
+    C("memory-migrate-assess-text", "memory-migrate", "--root", S, "--operation", "assess", setup="search-nav"),
+    C("memory-migrate-inventory", "memory-migrate", "--root", S, "--operation", "inventory", "--json", setup="mini"),
+    C("memory-migrate-inventory-batch", "memory-migrate", "--root", S, "--operation", "inventory", "--batch", "1", "--json", setup="search-nav"),
+    C("memory-migrate-apply", "memory-migrate", "--root", S, "--operation", "apply", "--json", setup="init1"),
+]
+
+MOUNT = [
+    C("mount-seeded-store", "mount", STORE_URL, "--target", "store", "--cwd", "{ws}/proj", "--json", setup="mount", env={"@remote": "store.git=" + STORE_URL}),
+    C("mount-seeded-store-text", "mount", STORE_URL, "--target", "store", "--cwd", "{ws}/proj", setup="mount", env={"@remote": "store.git=" + STORE_URL}),
+    C("mount-empty-remote", "mount", "https://github.com/example/empty.git", "--target", "store", "--cwd", "{ws}/proj", "--json", setup="mount", env={"@remote": "empty.git=https://github.com/example/empty.git"}),
+    C("mount-default-target", "mount", "github.com/example/store", "--cwd", "{ws}/proj", "--json", setup="mount", env={"@remote": "store.git=" + STORE_URL}),
+    C("mount-target-outside-repo", "mount", "github.com/example/store", "--target", "{ws}/outside", "--cwd", "{ws}/proj", "--json", setup="mount"),
+    C("mount-file-url-rejected", "mount", "file://{ws}/remote/store.git", "--target", "store", "--cwd", "{ws}/proj", "--json", setup="mount", env={"GIT_ALLOW_PROTOCOL": "file"}),
+    C("mount-not-a-repo", "mount", "github.com/example/store", "--cwd", "{ws}/home", "--json", setup="mount"),
+    C("store-init-shared", "store", "init", "--strategy", "shared", "--cwd", "{ws}/consumer", "--json", setup="store-init", env={"@remote": "consumer.git=" + CONSUMER_URL}),
+    C("store-init-shared-2.0-text", "store", "init", "--strategy", "shared", "--schema-version", "2.0", "--cwd", "{ws}/consumer", setup="store-init", env={"@remote": "consumer.git=" + CONSUMER_URL}),
+    C("store-init-not-a-repo", "store", "init", "--strategy", "shared", "--cwd", "{ws}/home", "--json", setup="store-init"),
+    C("store-rehost-not-a-repo", "store", "rehost", "--destination-strategy", "dedicated", "--remote", "https://github.com/example/dest.git", "--cwd", "{ws}/home", "--json", setup="store-init"),
+    C("store-rehost-no-mesh", "store", "rehost", "--destination-strategy", "dedicated", "--remote", "https://github.com/example/dest.git", "--cwd", "{ws}/consumer", "--json", setup="store-init"),
+    C("store-rehost-dedicated-without-remote", "store", "rehost", "--destination-strategy", "dedicated", "--cwd", "{ws}/consumer", "--json", setup="store-init"),
+]
+
+INGEST = [
+    C("ingest-missing-policy", "ingest", "{ws}/source.md", "--root", "{store}", "--dir", "notes", "--slug", "source", "--date", "2026-12-20", "--json", setup="raw", env={"ATLAS_RAW_ADMISSION_CMD": "{ws}/no-such-admission"}),
+    C("ingest-missing-source", "ingest", "{ws}/nope.md", "--root", "{store}", "--json", setup="raw"),
+    C("ingest-not-a-store", "ingest", "{ws}/nope.md", "--root", "{ws}/home", "--json"),
+]
+
+AUTH = [
+    C("auth-status-json", "auth", "status", "--json"),
+    C("auth-status-text", "auth", "status"),
+    C("auth-list-json", "auth", "list", "--json"),
+    C("auth-list-org", "auth", "list", "--org", "example", "--json"),
+    C("auth-unknown-action", "auth", "bogus", "--json"),
+    C("auth-login-ssh", "auth", "login", "--host", "example.org", "--ssh", "--json"),
+    C("auth-logout-unknown-host", "auth", "logout", "--host", "example.org", "--json"),
+]
+
+CASES: list[Case] = [*BASIC, *_help_cases(), *INIT, *VALIDATE, *_mesh_default_cases(), *RECALL, *INDEX, *EVIDENCE, *JDEX, *MV, *SCHEMA, *MIGRATE, *MOUNT, *INGEST, *AUTH]
+
+
+def selected_cases() -> list[Case]:
+    if not ONLY:
+        return CASES
+    return [c for c in CASES if any(s in c.name for s in ONLY)]
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Result:
+    exit_code: int
+    stdout: str
+    stderr: str
+    snapshot: dict[str, str]
+
+
+class Workspace:
+    """One temp base per test run: ``ws/`` (the live tree) and ``cache/<setup>`` (pristine copies)."""
+
+    def __init__(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="atlas-parity-")).resolve()
+        self.ws = self.base / "ws"
+        self.cache = self.base / "cache"
+        self.vars: dict[str, dict[str, str]] = {}
+
+    def close(self) -> None:
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def _reset(self) -> None:
+        if self.ws.exists():
+            shutil.rmtree(self.ws)
+        (self.ws / "home" / ".config").mkdir(parents=True)
+
+    def restore(self, setup: str) -> dict[str, str]:
+        pristine = self.cache / setup
+        if setup not in self.vars:
+            self._reset()
+            self.vars[setup] = SETUPS[setup](self.ws) or {}
+            shutil.copytree(self.ws, pristine, symlinks=True)
+        if self.ws.exists():
+            shutil.rmtree(self.ws)
+        shutil.copytree(pristine, self.ws, symlinks=True)
+        return self.vars[setup]
+
+    def placeholders(self, setup: str) -> dict[str, str]:
+        return {"ws": str(self.ws), "store": str(self.ws / "store"), **self.vars.get(setup, {})}
+
+    def normalise(self, text: str) -> str:
+        text = er.normalise_prog(text, PROG)
+        text = er.normalise_paths(text, [(str(self.ws), "<WS>"), (os.path.realpath(self.ws), "<WS>")])
+        text = er.normalise_recent_timestamps(text)
+        text = GENERATION.sub("<GENERATION>", text)
+        text, ulids = ULID.subn(r"\1<ULID>", text)
+        if ulids and '"migration_id"' in text:
+            text = PLAN_DIGEST.sub(r"\1<PLAN-DIGEST>\2", text)
+        text = TIMING_KEYS.sub(r"\1<TIME>", text)
+        return TIMING_TEXT.sub("<TIME>", text)
+
+    def snapshot(self) -> dict[str, str]:
+        snap = er.snapshot_tree(self.ws, normalise=self.normalise, git_detail="full")
+        snap = {ULID.sub(r"\1<ULID>", k): v for k, v in snap.items() if not k.startswith("remote/")}
+        remote = self.ws / "remote"
+        if remote.is_dir():
+            for bare in sorted(remote.iterdir()):
+                refs = er._git(bare, "for-each-ref", "--format=%(refname) %(objectname)")
+                snap[f"remote/{bare.name}#refs"] = refs
+        return snap
+
+    def run(self, case: Case, cmd: list[str]) -> Result:
+        self.restore(case.setup)
+        subst = self.placeholders(case.setup)
+        args = [_subst(a, subst) for a in case.args]
+        extra: dict[str, str] = {}
+        for k, v in case.env.items():
+            if k == "@remote":
+                name, url = v.split("=", 1)
+                extra.update(local_remote_env(self.ws / "remote" / name, url))
+            else:
+                extra[k] = _subst(v, subst)
+        cwd = self.ws / case.cwd if case.cwd else self.ws
+        proc = subprocess.run(
+            [*cmd, *args],
+            cwd=cwd,
+            env=run_env(self.ws, extra),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=RUN_TIMEOUT,
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
+        return Result(proc.returncode, self.normalise(out), self.normalise(err), self.snapshot() if case.fs else {})
+
+    def python(self, case: Case) -> Result:
+        return self.run(case, [sys.executable, str(ATLAS)])
+
+    def rust(self, case: Case, binary_path: Path) -> Result:
+        return self.run(case, [str(binary_path)])
+
+
+def _subst(value: str, mapping: dict[str, str]) -> str:
+    for k, v in mapping.items():
+        value = value.replace("{" + k + "}", v)
+    return value
+
+
+def _udiff(a: str, b: str, label: str) -> str:
+    lines = list(difflib.unified_diff(a.splitlines(), b.splitlines(), f"python {label}", f"rust {label}", lineterm="", n=2))
+    if len(lines) > 80:
+        lines = [*lines[:80], f"... ({len(lines) - 80} more diff lines)"]
+    return "\n".join(lines)
+
+
+def compare(case: Case, py: Result, rs: Result) -> list[str]:
+    """Human-readable parity failures (empty list = parity)."""
+    problems: list[str] = []
+    if py.exit_code != rs.exit_code:
+        problems.append(f"exit code: python={py.exit_code} rust={rs.exit_code}")
+    py_ok, py_json = er.loads_json(py.stdout) if "--json" in case.args else (False, None)
+    rs_ok, rs_json = er.loads_json(rs.stdout) if py_ok else (False, None)
+    if py_ok and rs_ok:
+        paths = er.json_diff(py_json, rs_json)
+        if paths:
+            problems.append("stdout JSON differs at: " + ", ".join(paths) + "\n" + _udiff(json.dumps(py_json, indent=2), json.dumps(rs_json, indent=2), "stdout.json"))
+    elif py.stdout != rs.stdout:
+        problems.append("stdout differs:\n" + _udiff(py.stdout, rs.stdout, "stdout"))
+    if case.stderr == "exact" and py.stderr != rs.stderr:
+        problems.append("stderr differs:\n" + _udiff(py.stderr, rs.stderr, "stderr"))
+    elif case.stderr == "nonempty" and bool(py.stderr.strip()) != bool(rs.stderr.strip()):
+        problems.append(f"stderr presence differs: python={bool(py.stderr.strip())} rust={bool(rs.stderr.strip())}")
+    if case.fs:
+        d = er.diff_snapshots(py.snapshot, rs.snapshot)
+        if not d["equal"]:
+            problems.append(
+                "filesystem differs: "
+                + json.dumps({k: d[k] for k in ("only_python", "only_rust", "content_differs", "truncated")}, indent=2)
+            )
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Generated parity tests
+# ---------------------------------------------------------------------------
+
+
+class RustParity(unittest.TestCase):
+    """One generated ``test_<case>`` per selected case; skipped without a binary."""
+
+    maxDiff = None
+    workspace: Workspace
+    binary_path: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        found = binary()
+        if found is None:
+            msg = "no atlas-rs binary (" + er.missing_binary_message(os.environ).splitlines()[0] + ")"
+            if REQUIRE:
+                raise AssertionError("ATLAS_REQUIRE_RUST_PARITY=1 but " + msg)
+            raise unittest.SkipTest(msg)
+        cls.binary_path = found
+        cls.workspace = Workspace()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        ws = getattr(cls, "workspace", None)
+        if ws is not None:
+            ws.close()
+
+    def check_case(self, case: Case) -> None:
+        py = self.workspace.python(case)
+        rs = self.workspace.rust(case, self.binary_path)
+        problems = compare(case, py, rs)
+        if problems:
+            self.fail(f"parity case {case.name!r} (args: {' '.join(case.args)}):\n" + "\n".join(problems))
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^0-9A-Za-z_]+", "_", name).strip("_")
+
+
+def _make_test(case: Case) -> Callable[[RustParity], None]:
+    def test(self: RustParity) -> None:
+        self.check_case(case)
+
+    test.__doc__ = f"parity: {case.name}"
+    return test
+
+
+for _case in selected_cases():
+    setattr(RustParity, f"test_{_slug(_case.name)}", _make_test(_case))
+
+
+# ---------------------------------------------------------------------------
+# Experimental launcher (ATLAS_CLI_ENGINE / ATLAS_EXPERIMENTAL_RUST)
+# ---------------------------------------------------------------------------
+
+FAKE_ENGINE = textwrap.dedent(
+    '''\
+    #!{python}
+    """Fake native engine: records argv/stdin, writes a sentinel into --root, exits 7 on 'fail'."""
+    import json, os, sys
+    args = sys.argv[1:]
+    data = sys.stdin.read() if "--stdin" in args else ""
+    log = os.environ.get("FAKE_ENGINE_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
+    if "--root" in args:
+        root = args[args.index("--root") + 1]
+        if os.path.isdir(root):
+            with open(os.path.join(root, "RUST_WAS_HERE"), "a", encoding="utf-8") as fh:
+                fh.write("x\\n")
+    print(json.dumps({{"engine": "fake", "args": args, "stdin": data}}))
+    print("fake stderr", file=sys.stderr)
+    sys.exit(7 if "fail" in args else 0)
+    '''
+)
+
+ENGINE_VARS = ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_RUST_BIN", "ATLAS_PARALLEL_DIFF_LOG")
+
+
+@unittest.skipIf(os.name == "nt", "the fake engine is a POSIX shebang script")
+class ExperimentalLauncher(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="atlas-launcher-")).resolve()
+        self.fake = self.tmp / "bin" / "atlas-rs"
+        self.fake.parent.mkdir()
+        self.fake.write_text(FAKE_ENGINE.format(python=sys.executable), encoding="utf-8")
+        self.fake.chmod(0o755)
+        self.log = self.tmp / "engine.log"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def atlas(self, *args: str, stdin: str = "", cwd: Path | None = None, via_module: bool = False, **env: str) -> subprocess.CompletedProcess[str]:
+        base = {k: v for k, v in os.environ.items() if k not in ENGINE_VARS}
+        base.update({"FAKE_ENGINE_LOG": str(self.log), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(self.tmp / "home")})
+        base.update(env)
+        if via_module:
+            base["PYTHONPATH"] = str(SCRIPTS) + (os.pathsep + base["PYTHONPATH"] if base.get("PYTHONPATH") else "")
+            cmd = [sys.executable, "-m", "atlas_cli", *args]
+        else:
+            cmd = [sys.executable, str(ATLAS), *args]
+        return subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=base, cwd=cwd or self.tmp, timeout=RUN_TIMEOUT)
+
+    def engine_calls(self) -> list[dict[str, Any]]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    @staticmethod
+    def report(stderr: str) -> dict[str, Any]:
+        lines = [ln for ln in stderr.splitlines() if ln.startswith(er.REPORT_PREFIX)]
+        assert len(lines) == 1, stderr
+        return json.loads(lines[0][len(er.REPORT_PREFIX):])
+
+    def store(self, name: str = "store") -> Path:
+        dest = self.tmp / "user" / name
+        shutil.copytree(FIXTURES / "mini-atlas", dest)
+        return dest
+
+    # -- python (default) ------------------------------------------------
+
+    def test_python_default_and_explicit_are_identical(self) -> None:
+        for args in (("id", "github.com/acme/alpha", "--json"), ("--help",), ("validate", "--bogus")):
+            default = self.atlas(*args)
+            explicit = self.atlas(*args, ATLAS_CLI_ENGINE="python", ATLAS_RUST_BIN=str(self.fake))
+            off = self.atlas(*args, ATLAS_EXPERIMENTAL_RUST="0", ATLAS_RUST_BIN=str(self.fake))
+            for other in (explicit, off):
+                self.assertEqual((default.returncode, default.stdout, default.stderr), (other.returncode, other.stdout, other.stderr))
+        self.assertEqual(self.engine_calls(), [])
+
+    def test_invalid_engine_is_a_usage_error(self) -> None:
+        proc = self.atlas("--version", ATLAS_CLI_ENGINE="java")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("ATLAS_CLI_ENGINE", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    # -- rust --------------------------------------------------------------
+
+    def test_rust_forwards_argv_stdin_and_exit_code(self) -> None:
+        for env in ({"ATLAS_CLI_ENGINE": "rust"}, {"ATLAS_EXPERIMENTAL_RUST": "1"}, {"ATLAS_EXPERIMENTAL_RUST": "true"}):
+            proc = self.atlas("recall", "run", "a b", "--stdin", "fail", stdin="piped input", ATLAS_RUST_BIN=str(self.fake), **env)
+            self.assertEqual(proc.returncode, 7, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), {"engine": "fake", "args": ["recall", "run", "a b", "--stdin", "fail"], "stdin": "piped input"})
+            self.assertEqual(proc.stderr, "fake stderr\n")
+        self.assertEqual(len(self.engine_calls()), 3)
+
+    def test_rust_via_module_entry_point(self) -> None:
+        proc = self.atlas("id", "x", via_module=True, ATLAS_CLI_ENGINE="rust", ATLAS_RUST_BIN=str(self.fake))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["args"], ["id", "x"])
+
+    def test_missing_binary_names_env_vars_and_build_command(self) -> None:
+        for env in ({"ATLAS_CLI_ENGINE": "rust"}, {"ATLAS_EXPERIMENTAL_RUST": "rust"}):
+            proc = self.atlas("--version", ATLAS_RUST_BIN=str(self.tmp / "missing" / "atlas-rs"), **env)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, "")
+            for needle in ("ATLAS_RUST_BIN", "ATLAS_CLI_ENGINE", "cargo build --manifest-path rust/Cargo.toml"):
+                self.assertIn(needle, proc.stderr)
+
+    # -- parallel ------------------------------------------------------------
+
+    def test_parallel_python_is_authoritative_and_reports_on_stderr(self) -> None:
+        plain = self.atlas("id", "github.com/acme/alpha", "--json")
+        proc = self.atlas("id", "github.com/acme/alpha", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        self.assertEqual(proc.returncode, plain.returncode)
+        self.assertEqual(proc.stdout, plain.stdout)
+        self.assertTrue(proc.stderr.startswith(plain.stderr))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["command"], "id")
+        self.assertEqual(rep["argv"], ["id", "github.com/acme/alpha", "--json"])
+        self.assertEqual(rep["classification"], "read-only")
+        self.assertEqual(rep["status"], "diverged")
+        self.assertEqual((rep["python"]["exit_code"], rep["rust"]["exit_code"]), (0, 0))
+        self.assertFalse(rep["stdout_equal"])
+        self.assertFalse(rep["json_diff"]["equal"])
+        self.assertIn("$.ok (missing in rust)", rep["json_diff"]["paths"])
+        for key in ("duration_ms",):
+            self.assertIsInstance(rep["python"][key], (int, float))
+            self.assertIsInstance(rep["rust"][key], (int, float))
+
+    def test_parallel_usage_error_keeps_python_exit_code(self) -> None:
+        plain = self.atlas("validate", "--bogus")
+        proc = self.atlas("validate", "--bogus", ATLAS_EXPERIMENTAL_RUST="parallel", ATLAS_RUST_BIN=str(self.fake))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, plain.stdout)
+        self.assertEqual(proc.stderr.splitlines()[:-1], plain.stderr.splitlines())
+        self.assertEqual(self.report(proc.stderr)["python"]["exit_code"], 2)
+
+    def test_parallel_diff_log_appends_jsonl_and_keeps_stderr(self) -> None:
+        log = self.tmp / "logs" / "parity.jsonl"
+        log.parent.mkdir()
+        plain = self.atlas("id", "github.com/acme/alpha")
+        for _ in range(2):
+            proc = self.atlas("id", "github.com/acme/alpha", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), ATLAS_PARALLEL_DIFF_LOG=str(log))
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (plain.returncode, plain.stdout, plain.stderr))
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r["command"] for r in rows}, {"id"})
+        self.assertEqual({r["atlas_parity"] for r in rows}, {er.REPORT_VERSION})
+
+    def test_parallel_missing_binary_still_runs_python(self) -> None:
+        plain = self.atlas("id", "github.com/acme/alpha", "--json")
+        proc = self.atlas("id", "github.com/acme/alpha", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.tmp / "nope"))
+        self.assertEqual((proc.returncode, proc.stdout), (plain.returncode, plain.stdout))
+        self.assertTrue(self.report(proc.stderr)["rust"].startswith("unavailable"))
+
+    def test_parallel_mutating_command_mutates_user_tree_once(self) -> None:
+        reference = self.store("reference")
+        ref = self.atlas("validate", "--root", str(reference), "--json")
+        user = self.store("store")
+        proc = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        self.assertEqual((proc.returncode, proc.stdout.replace(str(user), "<R>")), (ref.returncode, ref.stdout.replace(str(reference), "<R>")))
+        self.assertFalse((user / "RUST_WAS_HERE").exists(), "the Rust run touched the user's tree")
+        self.assertEqual(er.snapshot_tree(user), er.snapshot_tree(reference))
+        rep = self.report(proc.stderr)
+        self.assertEqual((rep["classification"], rep["mode"]), ("mutating", "isolated"))
+        calls = self.engine_calls()
+        self.assertEqual(len(calls), 1)
+        rust_root = Path(calls[0]["args"][calls[0]["args"].index("--root") + 1])
+        self.assertNotEqual(rust_root, user)
+        self.assertEqual(rust_root.name, user.name)
+        self.assertFalse(rust_root.exists(), "the isolated copy was not cleaned up")
+        self.assertEqual(rep["fs_diff"]["store"]["only_rust"], ["RUST_WAS_HERE"])
+        self.assertFalse(rep["fs_diff"]["equal"])
+        self.assertNotIn(str(rust_root.parent), json.dumps(rep))
+
+    def test_parallel_out_only_command_redirects_output(self) -> None:
+        user = self.store("store")
+        out = self.tmp / "user" / "export"
+        proc = self.atlas("graph", "export", "--root", str(user), "--out", str(out), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        self.assertEqual(rep["classification"], "mutating")
+        args = self.engine_calls()[0]["args"]
+        self.assertEqual(args[args.index("--root") + 1], str(user))
+        rust_out = Path(args[args.index("--out") + 1])
+        self.assertNotEqual(rust_out, out)
+        self.assertFalse(rust_out.exists(), "the redirected output was not cleaned up")
+
+    def test_parallel_not_isolatable_command_skips_rust(self) -> None:
+        proc = self.atlas("ingest", str(self.tmp / "missing.txt"), "--root", str(self.store()), ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["rust"], "skipped (mutating command, store not isolatable)")
+        self.assertEqual(rep["status"], "skipped")
+        self.assertEqual(self.engine_calls(), [])
+
+    def test_parallel_with_real_binary_matches_on_implemented_commands(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        for args in (("--version",), ("--help",), ("id", "github.com/acme/alpha", "--json"), ("id",), ("--bogus",)):
+            rep = self.report(self.atlas(*args, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found)).stderr)
+            self.assertEqual(rep["status"], "match", rep)
+
+
+# ---------------------------------------------------------------------------
+# CLI helpers
+# ---------------------------------------------------------------------------
+
+
+def _python_smoke() -> int:
+    ws = Workspace()
+    try:
+        for case in selected_cases():
+            res = ws.python(case)
+            first = (res.stdout.strip() or res.stderr.strip()).splitlines()[:1]
+            print(f"{res.exit_code:>3}  {case.name}  {first[0][:100] if first else ''}")
+    finally:
+        ws.close()
+    return 0
+
+
+if __name__ == "__main__":
+    if "--list" in sys.argv[1:]:
+        for c in selected_cases():
+            print(f"{c.name}\t[{c.setup}]\t{' '.join(c.args)}")
+        sys.exit(0)
+    if "--python-smoke" in sys.argv[1:]:
+        sys.exit(_python_smoke())
+    unittest.main()

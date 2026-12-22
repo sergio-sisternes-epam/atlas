@@ -15,6 +15,9 @@ from pathlib import Path
 
 import yaml
 
+# Importable as `python3 -m unittest scripts/test_ci_activation.py` from the repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from release_readiness import manifest_version, read_surface, CI_SURFACES
 
 

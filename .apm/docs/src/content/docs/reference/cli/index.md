@@ -21,6 +21,10 @@ python3 <atlas-skill>/scripts/atlas.py <command> [options]
 
 See [Install](/atlas/getting-started/install/).
 
+### Experimental native engine
+
+The repository also contains `atlas-rs`, an experimental native port of this CLI under `rust/`. It accepts the same commands, options, output and exit codes, and reports the same version. The Python CLI stays the default; `scripts/atlas.py` hands over to the binary only when `ATLAS_CLI_ENGINE=rust` (or `ATLAS_EXPERIMENTAL_RUST=1`) is set, and `ATLAS_CLI_ENGINE=parallel` runs both engines and reports differences while returning the Python result. See [Install](/atlas/getting-started/install/#optional-the-experimental-native-cli) and [Environment variables](/atlas/reference/environment/#experimental-native-engine).
+
 ```text
 $ atlas --version
 atlas, version 0.15.0
@@ -115,6 +119,8 @@ They refuse to start on a dirty tree. `ingest` allows a dirty tree when you pass
 ## Sources
 
 - `scripts/atlas.py`
+- `scripts/atlas_cli/experimental_rust.py`
+- `rust/PARITY.md`
 - `scripts/atlas_cli/cli.py`
 - `scripts/atlas_cli/core/paths.py`
 - `scripts/atlas_cli/commands/jdex_cmd.py`

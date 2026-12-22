@@ -5,7 +5,7 @@ description: Every environment variable the Atlas CLI reads or sets, with its de
 
 The Atlas CLI keeps most configuration in files: the store contract, `atlas-mesh.json`, and per-user files. A few behaviours can be switched with environment variables instead. These are mostly ones that must differ per machine or per CI job, such as an index location or an admission command, or that grant a capability you would not want committed, such as reading restricted evidence.
 
-This page lists every variable that `scripts/atlas_cli/` reads. The list comes from a search for `os.environ` and `getenv` across the package. `scripts/atlas_optimise.py` reads no environment variables.
+This page lists every variable that `scripts/atlas_cli/` reads, including the engine selector that `scripts/atlas.py` consults. The list comes from a search for `os.environ` and `getenv` across the package. `scripts/atlas_optimise.py` reads no environment variables.
 
 :::caution
 Flags always win over environment variables. Where a variable and a file setting both exist, the variable wins, except where a table below says otherwise. Run `atlas index show` to see which level supplied the recall engine.
@@ -36,6 +36,53 @@ max(0, min(--max-tokens, ATLAS_EVIDENCE_HARD_MAX_TOKENS, recall.ceilings.max_evi
 :::danger
 `ATLAS_EVIDENCE_AUTHORISED=1` is a store-level authorisation, not a convenience switch. Set it only in a session that is allowed to read restricted captures, and never export it globally.
 :::
+
+## Experimental native engine
+
+`scripts/atlas.py` and `python3 -m atlas_cli` run the Python CLI unless one of these variables selects the experimental native binary, `atlas-rs`. When neither selector is set, the launcher only reads the two names and then runs Python, so behaviour is unchanged.
+
+| Name | Default | Effect |
+|---|---|---|
+| `ATLAS_CLI_ENGINE` | unset (`python`) | `python`, `rust` or `parallel`, case-insensitive. Wins over `ATLAS_EXPERIMENTAL_RUST`. Any other value exits `2`. |
+| `ATLAS_EXPERIMENTAL_RUST` | unset | Shorthand selector, read only when `ATLAS_CLI_ENGINE` is unset: `1`, `true`, `yes`, `on` or `rust` select `rust`; `parallel` selects `parallel`; `0`, `false`, `no`, `off` or `python` select Python. Any other value exits `2`. |
+| `ATLAS_RUST_BIN` | unset | Path to the `atlas-rs` binary. When it is set but is not an executable file, the launcher does not fall back; it exits `2`. When it is unset, the launcher tries `rust/target/release/atlas-rs`, then `rust/target/debug/atlas-rs` (with `.exe` on Windows) in the Atlas checkout, then `atlas-rs` on `PATH`. |
+| `ATLAS_PARALLEL_DIFF_LOG` | unset | In `parallel` mode, append each parity report as one JSON line to this file instead of writing it to stderr. |
+
+The engines behave as follows:
+
+- **`rust`** hands the process to the binary: arguments, stdin, stdout, stderr and the exit code are passed through unchanged. If no binary is found, one stderr message names the variables above and the build command, `cargo build --manifest-path rust/Cargo.toml --release`, and the launcher exits `2`.
+- **`parallel`** runs the Python CLI and the binary at the same time. Python's stdout, stderr and exit code are the result. A parity report then goes to stderr as one line, `atlas-parity: {...}`, or to `ATLAS_PARALLEL_DIFF_LOG` when it is set, in which case stderr is exactly Python's.
+
+The selector variables are removed from the environment of both child engines, so neither can recurse into the launcher.
+
+### Mutating commands in parallel mode
+
+Parallel mode never lets both engines change the same tree. The launcher parses the command line with the Python CLI's own option definitions and classifies it:
+
+| Class | Commands | Rust run |
+|---|---|---|
+| Read-only | `id`, `resolve`, `--help`, `--version`, `validate`/`compile --dry-run`, `recall status`/`profiles`/`show`/`validate`, `index show`/`status`, `graph nodes`/`edges`/`neighbours`/`drivers`, `evidence` without `--fetch`, `jdex check`/`compliance`/`verify`, `mv --dry-run`, `jdex archive --dry-run`, `schema upgrade` without `--apply`, `memory-migrate --operation assess`/`inventory`, `auth status`/`list` | Same tree as Python. |
+| Mutating, isolatable | `init`, `validate`/`compile` without `--dry-run`, `migrate`, `promote`, `schema new`/`install`/`uninstall`/`memory-rung`, `schema upgrade --apply`, `memory-migrate --operation apply`, `recall run`/`activate`/`disable`/`index build`, `index set`/`unset`/`build`, `mv` and `jdex archive` without `--dry-run`, `evidence show --fetch`, `ingest --bundle` without `--audit-log`, `mount` | A temporary copy of the isolation root, with `--root` and `--cwd` rewritten into the copy. The resulting file trees are compared too. |
+| Mutating, output only | `graph export` (`--out`), `jdex migrate --dry-run` (`--out`, `--staging`) | Same store, with the output paths redirected to a temporary directory and compared. |
+| Not isolatable (`not-isolatable`) | `jdex migrate --apply`/`--publish`/`--rollback`, `ingest` (except `--bundle` without `--audit-log`), `store init`, `store rehost`, `auth login`/`logout`, any command line that cannot be parsed or contains `--` | Skipped; the report says `"rust": "skipped (mutating command, store not isolatable)"`. |
+
+The isolation root is the outermost of the target directory, the nearest ancestor holding `atlas-mesh.json`, and the enclosing git work tree. The launcher refuses to copy the home directory, a filesystem root, a tree with more than 20000 entries or 512 MiB, or a linked git worktree whose `.git` file points outside the copy; such commands are reported as skipped.
+
+### Parity report
+
+Each report is one JSON object:
+
+| Key | Meaning |
+|---|---|
+| `atlas_parity` | Report format version, currently `1`. |
+| `command`, `argv` | The command path (for example `recall run`) and the arguments, with any user information in URLs replaced by `***`. |
+| `classification`, `reason` | `read-only`, `mutating` or `not-isolatable`, and why. |
+| `mode` | `shared-tree` or `isolated`; present when the Rust run happened. |
+| `status` | `match`, `diverged`, `skipped` or `error` (the binary could not start). |
+| `python`, `rust` | Each engine's `exit_code` and `duration_ms`, plus the `binary` path for Rust. `rust` is a string when the Rust run was skipped, for example because no binary was found. |
+| `exit_code_equal`, `stdout_equal`, `stderr_equal` | Comparisons after normalising the program name (`atlas-rs` and `atlas.py`) and temporary root paths. |
+| `json_diff` | When both stdouts parse as JSON: `equal` and the differing key `paths`. |
+| `fs_diff` | For mutating runs: per tree (`store`, and each redirected output option), the paths that differ between the two engines' results, plus each engine's change count for the store; `equal` summarises them. `null` for read-only runs. |
 
 ## Recall engine precedence
 
@@ -122,3 +169,6 @@ The token keys listed in the credentials section are also removed. The upshot is
 - `scripts/atlas_cli/core/gitcmd.py`
 - `scripts/atlas_cli/core/gitops.py`
 - `scripts/atlas_optimise.py`
+- `scripts/atlas.py`
+- `scripts/atlas_cli/__main__.py`
+- `scripts/atlas_cli/experimental_rust.py`

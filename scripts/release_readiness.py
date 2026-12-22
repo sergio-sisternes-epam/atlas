@@ -31,6 +31,7 @@ PACKAGE_SURFACES = (
         "scripts/atlas_cli/__init__.py",
         rf'^__version__\s*=\s*"({SEMVER})"\s*$',
     ),
+    VersionSurface("Rust CLI", "rust/Cargo.toml", rf'^version\s*=\s*"({SEMVER})"\s*$'),
 )
 
 # CI ref surfaces: pinned to the last *tagged* (published) release, not to
@@ -240,6 +241,11 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
     expected_tag = f"v{version}"
     if args.tag and args.tag != expected_tag:
         errors.append(f"release tag {args.tag} != {expected_tag}")
+    if args.commit == "HEAD":
+        # Local convenience: the literal HEAD names the checked-out commit.
+        # Branch names and other refs are still rejected (a candidate must be
+        # an immutable SHA).
+        args.commit = current_commit(root)
     if args.commit:
         errors.extend(validate_commit(args.commit, root))
     candidate = args.commit or current_commit(root)

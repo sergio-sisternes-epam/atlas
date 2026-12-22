@@ -1,0 +1,150 @@
+# atlas-rs
+
+`atlas-rs` is an experimental native port of the Atlas CLI. The Python CLI
+(`scripts/atlas.py`) stays the default and the reference: `atlas-rs` accepts
+the same commands, options and arguments and must produce the same exit
+codes, output and store changes. `PARITY.md` tracks the status of every
+command.
+
+The crate version in `Cargo.toml` always equals the package version in
+`apm.yml`; `scripts/release_readiness.py` fails if they differ.
+
+## Build
+
+You need a Rust toolchain (1.85 or newer, edition 2024). SQLite is compiled
+from the bundled sources, so a C compiler is also needed.
+
+```bash
+cargo build --manifest-path rust/Cargo.toml            # rust/target/debug/atlas-rs
+cargo build --manifest-path rust/Cargo.toml --release  # rust/target/release/atlas-rs
+rust/target/release/atlas-rs --version
+```
+
+## Test
+
+```bash
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace
+```
+
+## Run it through the Python launcher
+
+`scripts/atlas.py` and `python3 -m atlas_cli` select the engine from the
+environment. With neither selector set, they run the Python CLI as before.
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `ATLAS_CLI_ENGINE` | `python` (default), `rust`, `parallel` | Engine to run. Wins over `ATLAS_EXPERIMENTAL_RUST`. |
+| `ATLAS_EXPERIMENTAL_RUST` | `1`/`true`/`rust`, `parallel`, `0`/`python` | Shorthand selector. |
+| `ATLAS_RUST_BIN` | path | Binary to use. Otherwise `rust/target/release/atlas-rs`, then `rust/target/debug/atlas-rs`, then `atlas-rs` on `PATH`. |
+| `ATLAS_PARALLEL_DIFF_LOG` | path | In `parallel` mode, append parity reports here as JSON Lines instead of writing them to stderr. |
+
+- **`rust`** replaces the Python process with the binary; arguments, stdin,
+  stdout, stderr and the exit code pass through. No binary: exit `2` with a
+  message that names the build command.
+- **`parallel`** runs both engines. Python's stdout, stderr and exit code are
+  the result; a one-line `atlas-parity: {...}` JSON report follows on stderr
+  (or goes to `ATLAS_PARALLEL_DIFF_LOG`). Read-only commands run both engines
+  on the same tree. Mutating commands run Rust on a temporary copy of the
+  store (or its project or git work tree) with `--root`/`--cwd` rewritten,
+  and compare the resulting file trees as well. Commands that push, write
+  credentials or call external services run Python only, and the report says
+  `"rust": "skipped (mutating command, store not isolatable)"`.
+
+The implementation and its full classification table are in
+`scripts/atlas_cli/experimental_rust.py`.
+
+## Parity suite
+
+`scripts/test_rust_parity.py` runs each case with `python3 scripts/atlas.py`
+and with the binary, each on a freshly restored copy of the same fixture
+workspace at the same absolute path, and compares:
+
+- exit codes;
+- stdout (parsed JSON, key order included, for `--json` cases);
+- stderr (exact, or "both empty / both non-empty" where the case says so);
+- the resulting file tree (relative paths and bytes).
+
+Before comparing, it reads `atlas-rs` as `atlas.py` in usage text and
+replaces the workspace path, wall-clock timestamps, index generation ids and
+timing values with placeholders. Git internals are compared as branch, tree,
+commit list and status rather than as raw `.git/` files. The module
+docstring lists every normalisation and exclusion.
+
+```bash
+python3 scripts/test_rust_parity.py -v                       # all cases
+python3 scripts/test_rust_parity.py --list                   # case id, setup, arguments
+ATLAS_PARITY_ONLY=recall-,index- python3 scripts/test_rust_parity.py -v
+python3 scripts/test_rust_parity.py --python-smoke           # Python side only
+ATLAS_REQUIRE_RUST_PARITY=1 python3 -m pytest scripts/test_rust_parity.py -v
+```
+
+Without a binary every parity case is skipped, so `scripts/run_tests.py`
+passes on machines without Rust. `ATLAS_REQUIRE_RUST_PARITY=1`, which CI
+sets, turns the skip into a failure. The launcher tests in the same file use
+a small fake engine and run without a binary.
+
+To add a case, add a `C("<case-id>", *args, setup="<setup>")` row to the
+matching table. Setups are fixture workspaces built once per run from
+`fixtures/` and `scripts/v015_testlib.py`; arguments may use `{ws}`,
+`{store}` and setup-specific placeholders.
+
+## CI
+
+`.github/workflows/rust-ci.yml` runs on pull requests and pushes to `main`:
+`cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and a release build
+followed by the parity suite with `ATLAS_REQUIRE_RUST_PARITY=1`.
+
+## Release
+
+`.github/workflows/rust-release.yml` runs on `v*` tags (alongside the package
+release) and `rust-v*` tags (binary-only pre-releases), or by manual dispatch
+with a tag. It checks that the tag version equals `Cargo.toml` and the
+release surfaces, then builds:
+
+| Target | Runner | Toolchain | Archive |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` | `cargo zigbuild` | `atlas-rs-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| `aarch64-unknown-linux-musl` | `ubuntu-latest` | `cargo zigbuild` | `atlas-rs-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| `aarch64-apple-darwin` | `macos-14` | `cargo build` | `atlas-rs-<version>-aarch64-apple-darwin.tar.gz` |
+| `x86_64-pc-windows-msvc` | `windows-latest` | `cargo build` | `atlas-rs-<version>-x86_64-pc-windows-msvc.zip` |
+
+The musl builds use `cargo-zigbuild`, with Zig as the C compiler and linker,
+so the bundled SQLite C code cross-compiles to static binaries without a
+Docker image or system cross toolchain. `ziglang` and `cargo-zigbuild` are
+installed with `pip --require-hashes` from
+`scripts/requirements-rust-release.txt`.
+
+Each archive contains `atlas-rs-<version>-<target>/` with the binary,
+`LICENSE` and `NOTICE`. The publish job then:
+
+1. writes `SHA256SUMS` and `binary-manifest.json`
+   (`{"version", "tag", "targets": {"<target>": {"file", "sha256"}}}`);
+2. creates a build-provenance attestation for every archive and the manifest
+   with `actions/attest-build-provenance`;
+3. uploads everything to the GitHub Release for the tag, creating a
+   pre-release for `rust-v*` tags.
+
+Only the publish job has `contents: write`, `id-token: write` and
+`attestations: write`; the workflow default is `contents: read`. Every
+third-party action is pinned to a full commit SHA.
+
+### Install and verify a release binary
+
+```bash
+python3 scripts/install_rust_binary.py --version <version> --verify-attestation
+python3 scripts/install_rust_binary.py --tag rust-v<version> --target aarch64-apple-darwin --dest ./bin
+python3 scripts/install_rust_binary.py --version <version> --dry-run
+```
+
+The installer detects the target, downloads the archive and `SHA256SUMS`,
+refuses a checksum mismatch, extracts only the binary and prints the
+`ATLAS_RUST_BIN` and `ATLAS_CLI_ENGINE` settings to use. With
+`--verify-attestation` it also runs
+`gh attestation verify <archive> --repo <repo>`. To verify by hand:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify atlas-rs-<version>-<target>.tar.gz --repo sergio-sisternes-epam/atlas
+```
