@@ -11,7 +11,8 @@ Engines:
     :func:`dispatch` returns ``None`` and the caller runs the Click CLI.
 ``rust`` (also ``ATLAS_EXPERIMENTAL_RUST=1|true|rust``)
     Resolve the binary (``ATLAS_RUST_BIN``, ``rust/target/release/atlas-rs``,
-    ``rust/target/debug/atlas-rs``, ``atlas-rs`` on ``PATH``) and hand the
+    ``rust/target/debug/atlas-rs``, the versioned user cache, or a matching
+    ``atlas-rs`` on ``PATH``) and hand the
     process over to it: argv, stdin, stdout, stderr and the exit code are
     forwarded unchanged. No binary: a message on stderr and exit 2.
 ``parallel`` (also ``ATLAS_EXPERIMENTAL_RUST=parallel``)
@@ -55,17 +56,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from . import __version__
+from .rust_binary import BINARY_NAME, cache_dir, native_binary_name
+
 ENGINE_ENV = "ATLAS_CLI_ENGINE"
 EXPERIMENTAL_ENV = "ATLAS_EXPERIMENTAL_RUST"
 BIN_ENV = "ATLAS_RUST_BIN"
 DIFF_LOG_ENV = "ATLAS_PARALLEL_DIFF_LOG"
 SELECTOR_ENVS = (ENGINE_ENV, EXPERIMENTAL_ENV)
 
-BINARY_NAME = "atlas-rs"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPORT_PREFIX = "atlas-parity: "
 REPORT_VERSION = 1
 BUILD_HINT = "cargo build --manifest-path rust/Cargo.toml --release"
+INSTALL_HINT = f"python3 scripts/install_rust_binary.py --version {__version__}"
 
 SKIPPED_NOT_ISOLATABLE = "skipped (mutating command, store not isolatable)"
 
@@ -78,6 +82,10 @@ MAX_NORMALISED_FILE_BYTES = 8 * 1024 * 1024
 
 class EngineSelectionError(ValueError):
     """An engine variable holds a value this launcher does not understand."""
+
+
+class BinaryVersionError(ValueError):
+    """The PATH binary did not report this package's version."""
 
 
 # ---------------------------------------------------------------------------
@@ -107,36 +115,50 @@ def selected_engine(environ: Mapping[str, str] | None = None) -> str:
     )
 
 
-def _exe(name: str) -> str:
-    return name + ".exe" if os.name == "nt" else name
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
 
 
-def binary_candidates(environ: Mapping[str, str] | None = None, repo: Path = REPO_ROOT) -> list[Path]:
-    """Resolution order: ``ATLAS_RUST_BIN``, release build, debug build, ``atlas-rs`` on PATH."""
-    env = os.environ if environ is None else environ
-    out: list[Path] = []
-    override = env.get(BIN_ENV, "").strip()
-    if override:
-        out.append(Path(override).expanduser())
-    target = repo / "rust" / "target"
-    out.append(target / "release" / _exe(BINARY_NAME))
-    out.append(target / "debug" / _exe(BINARY_NAME))
-    found = shutil.which(BINARY_NAME, path=env.get("PATH"))
-    if found:
-        out.append(Path(found))
-    return out
+def _check_path_version(binary: Path, env: Mapping[str, str]) -> None:
+    expected = f"atlas, version {__version__}"
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"], env=child_env(env), stdin=subprocess.DEVNULL,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        detail = f"could not run --version: {exc}"
+    else:
+        if result.returncode == 0 and result.stdout.strip() == expected:
+            return
+        detail = (f"--version exited {result.returncode}" if result.returncode else
+                  f"--version reported {result.stdout.strip()[:200]!r}")
+    raise BinaryVersionError(
+        f"{binary} on PATH does not match Atlas package version {__version__} ({detail}).\n"
+        f"Install the matching binary with `{INSTALL_HINT}` or set {BIN_ENV} to override the check."
+    )
 
 
 def resolve_binary(environ: Mapping[str, str] | None = None, repo: Path = REPO_ROOT) -> Path | None:
-    """First executable candidate, or ``None``. An unusable ``ATLAS_RUST_BIN`` is never skipped silently."""
+    """Resolve the override, local builds, versioned cache, then a version-checked PATH binary."""
     env = os.environ if environ is None else environ
-    candidates = binary_candidates(env, repo)
-    if env.get(BIN_ENV, "").strip():
-        first = candidates[0]
-        return first if first.is_file() and os.access(first, os.X_OK) else None
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+    override = env.get(BIN_ENV, "").strip()
+    if override:
+        binary = Path(override).expanduser()
+        return binary if _is_executable(binary) else None
+    exe = native_binary_name()
+    target = repo / "rust" / "target"
+    for candidate in (target / "release" / exe, target / "debug" / exe):
+        if _is_executable(candidate):
             return candidate
+    cached = cache_dir(__version__, env) / exe
+    if _is_executable(cached):
+        return cached
+    found = shutil.which(exe, path=env.get("PATH", os.defpath))
+    if found:
+        binary = Path(found).absolute()
+        _check_path_version(binary, env)
+        return binary
     return None
 
 
@@ -149,8 +171,9 @@ def missing_binary_message(environ: Mapping[str, str] | None = None) -> str:
         head = f"atlas: the native {BINARY_NAME} binary was not found"
     return (
         f"{head} (experimental engine selected via {ENGINE_ENV} / {EXPERIMENTAL_ENV}).\n"
-        f"Build it with `{BUILD_HINT}`, point {BIN_ENV} at an installed binary, put "
-        f"{BINARY_NAME} on PATH, or unset {ENGINE_ENV} and {EXPERIMENTAL_ENV} to use the Python CLI."
+        f"Install it with `{INSTALL_HINT}` or build from source with `{BUILD_HINT}`.\n"
+        f"Point {BIN_ENV} at an installed binary, put a matching {BINARY_NAME} on PATH, "
+        f"or unset {ENGINE_ENV} and {EXPERIMENTAL_ENV} to use the Python CLI."
     )
 
 
@@ -177,18 +200,18 @@ def dispatch(argv: Sequence[str], *, prog: str, python_cmd: Sequence[str], pytho
     """
     try:
         engine = selected_engine()
-    except EngineSelectionError as e:
+        if engine == "python":
+            return None
+        binary = resolve_binary()
+    except (EngineSelectionError, BinaryVersionError) as e:
         print(f"atlas: {e}", file=sys.stderr)
         return 2
-    if engine == "python":
-        return None
     if engine == "rust":
-        binary = resolve_binary()
         if binary is None:
             print(missing_binary_message(), file=sys.stderr)
             return 2
         return exec_rust(binary, argv, prog)
-    return run_parallel(argv, prog=prog, python_cmd=python_cmd, python_env=python_env)
+    return run_parallel(argv, binary=binary, prog=prog, python_cmd=python_cmd, python_env=python_env)
 
 
 def exec_rust(binary: Path, argv: Sequence[str], prog: str) -> int:
@@ -798,7 +821,7 @@ def emit_report(report: dict[str, Any]) -> None:
     sys.stderr.flush()
 
 
-def run_parallel(argv: Sequence[str], *, prog: str, python_cmd: Sequence[str], python_env: Mapping[str, str] | None = None) -> int:
+def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_cmd: Sequence[str], python_env: Mapping[str, str] | None = None) -> int:
     cwd = Path.cwd()
     env = child_env()
     py_env = {**env, **(python_env or {})}
@@ -820,11 +843,10 @@ def run_parallel(argv: Sequence[str], *, prog: str, python_cmd: Sequence[str], p
         report["classification"] = NOT_ISOLATABLE
         report["reason"] = f"could not classify the command line ({type(e).__name__})"
 
-    binary = resolve_binary()
     rust_skip: str | None = None
     iso: Isolation | None = None
     if binary is None:
-        rust_skip = f"unavailable ({BINARY_NAME} binary not found; set {BIN_ENV} or run `{BUILD_HINT}`)"
+        rust_skip = f"unavailable ({BINARY_NAME} binary not found; set {BIN_ENV} or run `{INSTALL_HINT}` or `{BUILD_HINT}`)"
     elif inv is None or inv.kind == NOT_ISOLATABLE:
         rust_skip = SKIPPED_NOT_ISOLATABLE
     elif inv.kind == MUTATING:

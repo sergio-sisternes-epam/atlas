@@ -59,7 +59,8 @@ Running:
   cases before the Rust command exists);
 * ``ATLAS_PARITY_ONLY=<substring>[,<substring>...]`` selects cases by name;
 * ``ATLAS_RUST_BIN=<path>`` picks the binary (otherwise
-  ``rust/target/{release,debug}/atlas-rs`` then ``atlas-rs`` on PATH);
+  ``rust/target/{release,debug}/atlas-rs``, the package version's cache, then
+  ``atlas-rs`` on PATH if its version matches);
 * without a binary every parity case is skipped, unless
   ``ATLAS_REQUIRE_RUST_PARITY=1`` (CI), which turns the skip into a failure.
 
@@ -69,7 +70,9 @@ and therefore run without a compiled binary on POSIX hosts.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import io
 import json
 import os
 import re
@@ -82,6 +85,7 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
@@ -96,7 +100,7 @@ if str(SCRIPTS) not in sys.path:
 for _k in ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_PARALLEL_DIFF_LOG"):
     os.environ.pop(_k, None)
 
-from atlas_cli import experimental_rust as er  # noqa: E402
+from atlas_cli import __version__, experimental_rust as er, rust_binary  # noqa: E402
 
 PROG = "atlas.py"
 FIXED_GIT_DATE = "2026-12-20T10:00:00+00:00"
@@ -977,6 +981,17 @@ FAKE_ENGINE = textwrap.dedent(
 ENGINE_VARS = ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_RUST_BIN", "ATLAS_PARALLEL_DIFF_LOG")
 
 
+class WindowsCacheResolution(unittest.TestCase):
+    def test_selects_current_version_exe_from_localappdata(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.object(rust_binary, "WINDOWS", True):
+            root = Path(td)
+            cache = root / "local app data"
+            cached = cache / "atlas" / "bin" / __version__ / "atlas-rs.exe"
+            cached.parent.mkdir(parents=True)
+            cached.touch(mode=0o700)
+            self.assertEqual(er.resolve_binary({"LOCALAPPDATA": str(cache), "PATH": ""}, root), cached)
+
+
 @unittest.skipIf(os.name == "nt", "the fake engine is a POSIX shebang script")
 class ExperimentalLauncher(unittest.TestCase):
     def setUp(self) -> None:
@@ -1054,8 +1069,51 @@ class ExperimentalLauncher(unittest.TestCase):
             proc = self.atlas("--version", ATLAS_RUST_BIN=str(self.tmp / "missing" / "atlas-rs"), **env)
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(proc.stdout, "")
-            for needle in ("ATLAS_RUST_BIN", "ATLAS_CLI_ENGINE", "cargo build --manifest-path rust/Cargo.toml"):
+            for needle in ("ATLAS_RUST_BIN", "ATLAS_CLI_ENGINE", "scripts/install_rust_binary.py", "cargo build --manifest-path rust/Cargo.toml"):
                 self.assertIn(needle, proc.stderr)
+
+    def test_resolution_order_and_matching_path_binary(self) -> None:
+        cache = self.tmp / "cache"
+        env = {"ATLAS_RUST_BIN": str(self.fake), "XDG_CACHE_HOME": str(cache)}
+        target = self.tmp / "rust" / "target"
+        path_bin = self.tmp / "path" / "atlas-rs"
+        path_bin.parent.mkdir()
+        path_bin.write_text(
+            f"#!/bin/sh\ntest \"$1\" = --version || exit 9\nprintf '%s\\n' 'atlas, version {__version__}'\n",
+            encoding="utf-8",
+        )
+        path_bin.chmod(0o755)
+        env["PATH"] = str(path_bin.parent)
+        builds = [target / "release" / "atlas-rs", target / "debug" / "atlas-rs"]
+        cached = cache / "atlas" / "bin" / __version__ / "atlas-rs"
+        for candidate in (*builds, cached):
+            candidate.parent.mkdir(parents=True)
+            shutil.copy2(self.fake, candidate)
+        self.assertEqual(er.resolve_binary(env, self.tmp), self.fake)
+        env["ATLAS_RUST_BIN"] = str(self.tmp / "missing")
+        self.assertIsNone(er.resolve_binary(env, self.tmp))
+        del env["ATLAS_RUST_BIN"]
+        for candidate in (*builds, cached, path_bin):
+            self.assertEqual(er.resolve_binary(env, self.tmp), candidate)
+            candidate.unlink()
+        self.assertIsNone(er.resolve_binary(env, self.tmp))
+
+    def test_path_version_mismatch_is_a_launcher_error(self) -> None:
+        self.fake.write_text("#!/bin/sh\nprintf '%s\\n' 'atlas, version 0.0.0'\n", encoding="utf-8")
+        resolve = er.resolve_binary
+        env = {"PATH": str(self.fake.parent), "XDG_CACHE_HOME": str(self.tmp / "cache")}
+        for engine in ("rust", "parallel"):
+            with self.subTest(engine=engine):
+                stderr = io.StringIO()
+                with (
+                    patch.dict(os.environ, {**env, "ATLAS_CLI_ENGINE": engine}, clear=True),
+                    patch.object(er, "resolve_binary", side_effect=lambda: resolve(repo=self.tmp)),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(er.dispatch(["id", "example"], prog="atlas.py", python_cmd=[]), 2)
+                self.assertIn("atlas, version 0.0.0", stderr.getvalue())
+                self.assertIn(f"scripts/install_rust_binary.py --version {__version__}", stderr.getvalue())
+                self.assertIn("ATLAS_RUST_BIN", stderr.getvalue())
 
     # -- parallel ------------------------------------------------------------
 

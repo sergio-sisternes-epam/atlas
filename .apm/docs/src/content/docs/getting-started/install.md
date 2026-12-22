@@ -131,19 +131,25 @@ A GitHub Release that carries native binaries has these assets:
 
 Every archive and the manifest also carry a GitHub build-provenance
 attestation. The installer downloads the archive for your platform, checks it
-against `SHA256SUMS` and installs only the binary, by default into
-`~/.local/bin` (`%LOCALAPPDATA%\atlas\bin` on Windows):
+against `SHA256SUMS` and installs only the binary. With no arguments it
+installs the version of the Atlas package containing the script:
 
 ```bash
-python3 <atlas-skill>/scripts/install_rust_binary.py --version <version> --verify-attestation
+python3 <atlas-skill>/scripts/install_rust_binary.py
 ```
+
+The default path is `$XDG_CACHE_HOME/atlas/bin/<version>/atlas-rs` on Unix
+(`~/.cache/atlas/bin/<version>/atlas-rs` if `XDG_CACHE_HOME` is unset or empty)
+and `%LOCALAPPDATA%\atlas\bin\<version>\atlas-rs.exe` on Windows
+(`~/AppData/Local/atlas/bin/<version>/atlas-rs.exe` if `LOCALAPPDATA` is unset or empty).
+No `PATH` change is needed. Add `--verify-attestation` to verify build provenance.
 
 | Option | Effect |
 | --- | --- |
 | `--version X.Y.Z` | Release to install; means tag `vX.Y.Z`. |
 | `--tag TAG` | Exact release tag, `vX.Y.Z` or a binary-only `rust-vX.Y.Z`; wins over `--version`. |
 | `--target TRIPLE` | One of the four targets above. Default: detected from the host. |
-| `--dest DIR` | Install directory. |
+| `--dest DIR` | Override the versioned cache directory. |
 | `--repo OWNER/NAME` | Source repository. Default: `sergio-sisternes-epam/atlas`. |
 | `--verify-attestation` | Also run `gh attestation verify <archive> --repo <repo>`; needs the GitHub CLI. |
 | `--dry-run` | Print the URLs and the install path; download nothing. |
@@ -173,10 +179,13 @@ export ATLAS_CLI_ENGINE=parallel   # run both; the Python result is returned
 unset ATLAS_CLI_ENGINE             # back to the Python CLI
 ```
 
-The launcher finds the binary through `ATLAS_RUST_BIN`, then
-`rust/target/release/atlas-rs`, then `rust/target/debug/atlas-rs`, then
-`atlas-rs` on `PATH`. If none exists, it exits `2` and prints the build
-command. See
+The launcher checks `ATLAS_RUST_BIN`, the local release build, the local debug
+build, the cache for the Atlas package's version, and finally `atlas-rs` on
+`PATH`, in that order. Only the `PATH` binary is run with `--version` to check
+for an exact package-version match; overrides and local builds are not checked.
+A mismatch exits `2` with the matching install command and an override hint.
+If no binary is found in `rust` mode, the launcher exits `2` and prints both
+the install and source-build commands. See
 [Environment variables](/atlas/reference/environment/#experimental-native-engine)
 for every switch and the parity report format.
 

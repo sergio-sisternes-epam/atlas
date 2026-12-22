@@ -6,16 +6,19 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import os
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import install_rust_binary as irb  # noqa: E402
+from atlas_cli import __version__, rust_binary  # noqa: E402
 
 SUMS_OK = (
     "1111111111111111111111111111111111111111111111111111111111111111  atlas-rs-0.14.2-x86_64-unknown-linux-musl.tar.gz\n"
@@ -48,7 +51,7 @@ class ReleaseNaming(unittest.TestCase):
         self.assertEqual(irb.resolve_release("0.14.2", None), ("0.14.2", "v0.14.2"))
         self.assertEqual(irb.resolve_release("v0.14.2", None), ("0.14.2", "v0.14.2"))
         self.assertEqual(irb.resolve_release(None, "rust-v0.15.0-beta.1"), ("0.15.0-beta.1", "rust-v0.15.0-beta.1"))
-        for bad in ((None, None), ("0.14.2", "v0.14.3"), (None, "latest"), ("1.2", None)):
+        for bad in (("0.14.2", "v0.14.3"), (None, "latest"), ("1.2", None)):
             with self.assertRaises(irb.InstallError):
                 irb.resolve_release(*bad)
 
@@ -57,6 +60,36 @@ class ReleaseNaming(unittest.TestCase):
         self.assertEqual(irb.archive_name("0.14.2", "x86_64-pc-windows-msvc"), "atlas-rs-0.14.2-x86_64-pc-windows-msvc.zip")
         with self.assertRaises(irb.InstallError):
             irb.release_base_url("not a repo", "v1.0.0")
+
+
+class InstallDefaults(unittest.TestCase):
+    def test_package_version_and_platform_cache(self) -> None:
+        home = Path.cwd() / "test-home"
+        for windows, var, fallback, target, binary in (
+            (False, "XDG_CACHE_HOME", home / ".cache", "x86_64-unknown-linux-musl", "atlas-rs"),
+            (True, "LOCALAPPDATA", home / "AppData" / "Local", "x86_64-pc-windows-msvc", "atlas-rs.exe"),
+        ):
+            for value in (None, "", str(home / "custom cache")):
+                with self.subTest(windows=windows, value=value):
+                    out = io.StringIO()
+                    env = {} if value is None else {var: value}
+                    with (
+                        patch.object(rust_binary, "WINDOWS", windows),
+                        patch.object(Path, "home", return_value=home),
+                        patch.dict(os.environ, env, clear=True),
+                        contextlib.redirect_stdout(out),
+                    ):
+                        self.assertEqual(irb.main(["--target", target, "--dry-run"]), 0)
+                    self.assertIn(f"/download/v{__version__}/", out.getvalue())
+                    dest = (Path(value) if value else fallback) / "atlas" / "bin" / __version__ / binary
+                    self.assertIn(f"install:  {dest}\n", out.getvalue())
+
+    def test_tag_changes_the_default_cache_version(self) -> None:
+        out = io.StringIO()
+        env = {key: str(Path.cwd()) for key in ("XDG_CACHE_HOME", "LOCALAPPDATA")}
+        with patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            self.assertEqual(irb.main(["--tag", "rust-v1.2.3-beta", "--target", "aarch64-apple-darwin", "--dry-run"]), 0)
+        self.assertIn(f"install:  {Path.cwd() / 'atlas' / 'bin' / '1.2.3-beta' / 'atlas-rs'}\n", out.getvalue())
 
 
 class Checksums(unittest.TestCase):

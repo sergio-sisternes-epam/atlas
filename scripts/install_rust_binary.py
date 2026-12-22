@@ -13,13 +13,14 @@ GitHub Release:
 
 This script picks the archive for the host (or ``--target``), checks its
 SHA-256 against ``SHA256SUMS``, optionally verifies the provenance attestation
-with ``gh attestation verify``, and installs the binary into ``--dest``.
+with ``gh attestation verify``, and installs the binary in the versioned
+user cache unless ``--dest`` is given.
 It only uses the standard library. Nothing is executed from the download.
 
 Examples::
 
-    python3 scripts/install_rust_binary.py --version 0.14.2 --dry-run
-    python3 scripts/install_rust_binary.py --tag v0.14.2 --dest ~/.local/bin --verify-attestation
+    python3 scripts/install_rust_binary.py
+    python3 scripts/install_rust_binary.py --tag v0.14.2 --dest ./bin --verify-attestation
 """
 
 from __future__ import annotations
@@ -40,8 +41,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from atlas_cli import __version__
+from atlas_cli.rust_binary import BINARY_NAME as BINARY, cache_dir
+
 DEFAULT_REPO = "sergio-sisternes-epam/atlas"
-BINARY = "atlas-rs"
 SUMS = "SHA256SUMS"
 TARGETS = (
     "x86_64-unknown-linux-musl",
@@ -84,16 +87,14 @@ def version_from_tag(tag: str) -> str:
 
 
 def resolve_release(version: str | None, tag: str | None) -> tuple[str, str]:
-    """Return ``(version, tag)``: ``--tag`` wins; ``--version X`` means tag ``vX``."""
+    """Return ``(version, tag)``; default to the package's own release."""
     if tag:
         found = version_from_tag(tag)
         if version and version.lstrip("v") != found:
             raise InstallError(f"--version {version} does not match --tag {tag}")
         return found, tag
-    if version:
-        version = version.lstrip("v")
-        return version_from_tag("v" + version), "v" + version
-    raise InstallError("pass --version X.Y.Z or --tag <release tag>")
+    tag = "v" + (version.lstrip("v") if version is not None else __version__)
+    return version_from_tag(tag), tag
 
 
 def archive_name(version: str, target: str) -> str:
@@ -198,12 +199,6 @@ def verify_attestation(archive: Path, repo: str) -> None:
         raise InstallError(f"attestation verification failed for {archive.name}:\n{proc.stderr.strip() or proc.stdout.strip()}")
 
 
-def default_dest() -> Path:
-    if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "atlas" / "bin"
-    return Path.home() / ".local" / "bin"
-
-
 def install(binary: bytes, dest_dir: Path, target: str) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / binary_name(target)
@@ -228,10 +223,10 @@ def usage_hint(dest: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", help="release version X.Y.Z (tag vX.Y.Z)")
+    ap.add_argument("--version", help=f"release version X.Y.Z (tag vX.Y.Z; default: {__version__})")
     ap.add_argument("--tag", help="release tag (vX.Y.Z or rust-vX.Y.Z); overrides --version")
     ap.add_argument("--target", choices=TARGETS, help="Rust target triple (default: detect the host)")
-    ap.add_argument("--dest", type=Path, help=f"install directory (default: {default_dest()})")
+    ap.add_argument("--dest", type=Path, help="install directory (default: user cache under atlas/bin/<version>)")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repository OWNER/NAME (default: {DEFAULT_REPO})")
     ap.add_argument("--base-url", help="download from this https:// or file:// directory instead of the GitHub release (mirrors, tests)")
     ap.add_argument("--verify-attestation", action="store_true", help="also verify the build-provenance attestation with `gh attestation verify`")
@@ -241,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         version, tag = resolve_release(args.version, args.tag)
         target = args.target or detect_target()
-        dest_dir = (args.dest or default_dest()).expanduser()
+        dest_dir = args.dest.expanduser() if args.dest is not None else cache_dir(version)
         base = (args.base_url.rstrip("/") if args.base_url else release_base_url(args.repo, tag))
         name = archive_name(version, target)
         archive_url, sums_url = f"{base}/{name}", f"{base}/{SUMS}"

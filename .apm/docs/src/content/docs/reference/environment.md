@@ -45,12 +45,23 @@ max(0, min(--max-tokens, ATLAS_EVIDENCE_HARD_MAX_TOKENS, recall.ceilings.max_evi
 |---|---|---|
 | `ATLAS_CLI_ENGINE` | unset (`python`) | `python`, `rust` or `parallel`, case-insensitive. Wins over `ATLAS_EXPERIMENTAL_RUST`. Any other value exits `2`. |
 | `ATLAS_EXPERIMENTAL_RUST` | unset | Shorthand selector, read only when `ATLAS_CLI_ENGINE` is unset: `1`, `true`, `yes`, `on` or `rust` select `rust`; `parallel` selects `parallel`; `0`, `false`, `no`, `off` or `python` select Python. Any other value exits `2`. |
-| `ATLAS_RUST_BIN` | unset | Path to the `atlas-rs` binary. When it is set but is not an executable file, the launcher does not fall back; it exits `2`. When it is unset, the launcher tries `rust/target/release/atlas-rs`, then `rust/target/debug/atlas-rs` (with `.exe` on Windows) in the Atlas checkout, then `atlas-rs` on `PATH`. |
+| `ATLAS_RUST_BIN` | unset | Explicit path to the `atlas-rs` binary. An invalid override never falls back to another binary. |
 | `ATLAS_PARALLEL_DIFF_LOG` | unset | In `parallel` mode, append each parity report as one JSON line to this file instead of writing it to stderr. |
+
+Without an override, the launcher tries `rust/target/release/atlas-rs`,
+`rust/target/debug/atlas-rs` (both with `.exe` on Windows), the cache for the
+Atlas package's version, then `atlas-rs` on `PATH`. Run
+`python3 scripts/install_rust_binary.py` without arguments to populate the cache:
+`$XDG_CACHE_HOME/atlas/bin/<version>/atlas-rs` (fallback `~/.cache`) on Unix, or
+`%LOCALAPPDATA%\atlas\bin\<version>\atlas-rs.exe` (fallback `~/AppData/Local`) on
+Windows. Only the `PATH` binary must report `atlas, version <version>` with
+`--version`; overrides and local builds are not version-checked. A `PATH`
+mismatch exits `2` in either mode and prints the matching install command and
+the `ATLAS_RUST_BIN` override hint.
 
 The engines behave as follows:
 
-- **`rust`** hands the process to the binary: arguments, stdin, stdout, stderr and the exit code are passed through unchanged. If no binary is found, one stderr message names the variables above and the build command, `cargo build --manifest-path rust/Cargo.toml --release`, and the launcher exits `2`.
+- **`rust`** hands the process to the binary: arguments, stdin, stdout, stderr and the exit code are passed through unchanged. If no binary is found, the launcher exits `2` and prints the install and source-build commands.
 - **`parallel`** runs the Python CLI and the binary at the same time. Python's stdout, stderr and exit code are the result. A parity report then goes to stderr as one line, `atlas-parity: {...}`, or to `ATLAS_PARALLEL_DIFF_LOG` when it is set, in which case stderr is exactly Python's.
 
 The selector variables are removed from the environment of both child engines, so neither can recurse into the launcher.

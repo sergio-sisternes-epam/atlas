@@ -105,7 +105,7 @@ ATLAS_REQUIRE_RUST_PARITY=1 python3 -m pytest scripts/test_rust_parity.py -v
 
 | Setting | Effect |
 | --- | --- |
-| `ATLAS_RUST_BIN` | Binary under test. Default: the release build, then the debug build, then `atlas-rs` on `PATH`. |
+| `ATLAS_RUST_BIN` | Binary under test. Default: the release build, then the debug build, then the package version's cache, then `atlas-rs` on `PATH` if its version matches. |
 | `ATLAS_PARITY_ONLY` | Comma-separated substrings; only case ids that contain one of them run. |
 | `ATLAS_REQUIRE_RUST_PARITY=1` | Fail, rather than skip, when no binary is found. |
 | `--python-smoke` | Run only the Python side of every case, to check the fixtures and case table without a binary. |

@@ -37,12 +37,19 @@ environment. With neither selector set, they run the Python CLI as before.
 | --- | --- | --- |
 | `ATLAS_CLI_ENGINE` | `python` (default), `rust`, `parallel` | Engine to run. Wins over `ATLAS_EXPERIMENTAL_RUST`. |
 | `ATLAS_EXPERIMENTAL_RUST` | `1`/`true`/`rust`, `parallel`, `0`/`python` | Shorthand selector. |
-| `ATLAS_RUST_BIN` | path | Binary to use. Otherwise `rust/target/release/atlas-rs`, then `rust/target/debug/atlas-rs`, then `atlas-rs` on `PATH`. |
+| `ATLAS_RUST_BIN` | path | Explicit binary to use. An invalid override never falls back to another binary. |
 | `ATLAS_PARALLEL_DIFF_LOG` | path | In `parallel` mode, append parity reports here as JSON Lines instead of writing them to stderr. |
+
+Without an override, the launcher checks the local release build, local debug
+build, cache for the package's version, then `atlas-rs` on `PATH`. Only the
+`PATH` binary is checked with `--version`: if it does not report
+`atlas, version <version>` for the Atlas package version, either engine exits
+`2` with a matching install command and an `ATLAS_RUST_BIN` override hint.
+Local builds and explicit overrides are not version-checked.
 
 - **`rust`** replaces the Python process with the binary; arguments, stdin,
   stdout, stderr and the exit code pass through. No binary: exit `2` with a
-  message that names the build command.
+  message that names the install and source-build commands.
 - **`parallel`** runs both engines. Python's stdout, stderr and exit code are
   the result; a one-line `atlas-parity: {...}` JSON report follows on stderr
   (or goes to `ATLAS_PARALLEL_DIFF_LOG`). Read-only commands run both engines
@@ -133,10 +140,17 @@ third-party action is pinned to a full commit SHA.
 ### Install and verify a release binary
 
 ```bash
-python3 scripts/install_rust_binary.py --version <version> --verify-attestation
+python3 scripts/install_rust_binary.py
+python3 scripts/install_rust_binary.py --verify-attestation
 python3 scripts/install_rust_binary.py --tag rust-v<version> --target aarch64-apple-darwin --dest ./bin
 python3 scripts/install_rust_binary.py --version <version> --dry-run
 ```
+
+Without arguments the installer uses the Atlas package version. By default it
+installs to `$XDG_CACHE_HOME/atlas/bin/<version>/atlas-rs` (fallback `~/.cache`)
+on Unix or `%LOCALAPPDATA%\atlas\bin\<version>\atlas-rs.exe` (fallback
+`~/AppData/Local`) on Windows. Use `--version` or `--tag` for another release
+or `--dest` for another directory.
 
 The installer detects the target, downloads the archive and `SHA256SUMS`,
 refuses a checksum mismatch, extracts only the binary and prints the
