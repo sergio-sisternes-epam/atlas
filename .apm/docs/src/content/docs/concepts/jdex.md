@@ -12,6 +12,9 @@ moves content only through transactional, redirect-recording tools, and
 migrates existing stores through a plan → apply → verify → publish lifecycle
 that can always be rolled back.
 
+Johnny.Decimal is an upstream organisation pattern, not copied code. See
+[Licence and credits](/atlas/project/licence-and-credits/) for attribution.
+
 JDex is opt-in through `capabilities.jdex` (profile `0.1.1`). Atlas consumes
 the JDex v0.1.1 rules R1–R11; it never redefines them.
 

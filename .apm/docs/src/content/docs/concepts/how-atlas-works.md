@@ -8,6 +8,11 @@ that hold knowledge, and the **project** that mounts one or more stores. A
 deterministic CLI connects them, and the agent reaches the CLI only through
 the path modules in `SKILL.md`.
 
+Atlas builds on the LLM Wiki and OKF knowledge patterns and adapts
+Johnny.Decimal for JDex. See [Why Atlas exists](/atlas/concepts/why-atlas/)
+for the principles and what Atlas adds, and [Licence and credits](/atlas/project/licence-and-credits/)
+for attribution.
+
 ## The three places
 
 ```text

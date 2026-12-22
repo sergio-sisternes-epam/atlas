@@ -3,3 +3,21 @@ Copyright 2026 Sergio Sisternes
 
 This product includes the Atlas skill: a durable OKF knowledge substrate for
 agent and project memory.
+
+Third-party attributions
+
+The following are upstream specifications or patterns that Atlas builds on;
+Atlas does not include or copy code from them.
+
+Open Knowledge Format (OKF)
+An Apache-2.0-licensed specification for vendor-neutral Markdown knowledge
+stores. https://github.com/open-knowledge-format/open-knowledge-format
+
+LLM Wiki pattern
+An idea described by Andrej Karpathy in a public prose file. No separate code
+licence is provided for that file.
+https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f
+
+Johnny.Decimal
+The decimal area/category/ID organisation pattern by Johnny Noble, adapted by
+Atlas for JDex. https://johnnydecimal.com/

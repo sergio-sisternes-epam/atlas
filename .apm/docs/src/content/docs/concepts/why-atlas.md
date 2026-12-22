@@ -75,6 +75,41 @@ a store that does not enable them keeps byte-identical outputs. A store may
 not add a capabilities block until every reader and writer of that store runs
 Atlas v0.15.0 or later (the *readers-first* rule).
 
+## Patterns Atlas builds on
+
+Atlas builds on three upstream specifications and patterns, rather than
+reproducing their code. Andrej Karpathy's [LLM Wiki
+idea](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+describes a three-layer pattern: immutable raw sources, an LLM-maintained,
+interlinked Markdown wiki, and a schema that guides agent workflows. This
+compounds knowledge as it is written instead of re-deriving it at query time
+with RAG.
+
+[Open Knowledge Format (OKF)](https://github.com/open-knowledge-format/open-knowledge-format)
+formalises that pattern as a vendor-neutral Markdown and YAML frontmatter
+specification. It defines required page types, reserved `index.md` and
+`log.md` files, and provenance, trust, freshness and lifecycle conventions.
+Atlas currently targets OKF v0.2.
+
+[Johnny.Decimal](https://johnnydecimal.com/), by Johnny Noble, is the source
+of the decimal area/category/ID organisation pattern adapted by Atlas's
+[JDex layer](/atlas/concepts/jdex/).
+
+## What Atlas adds
+
+Atlas adds a deterministic CLI and `CONTRACT.json` to validate stores and
+guide agent workflows. Its SGM(R) model retains immutable raw evidence, with
+Git LFS payloads and signed admission receipts where needed, and lets memories
+cite hashed selections of that evidence. A mesh can link and recall across
+stores while withholding restricted pages, and fleet policy applies
+authoritative rules across managed stores. See [How Atlas works](/atlas/concepts/how-atlas-works/),
+[Raw evidence and provenance](/atlas/concepts/raw-evidence/),
+[Mesh and privacy](/atlas/concepts/mesh-and-privacy/) and
+[Fleet policy](/atlas/concepts/fleet-policy/).
+
+For licence terms and full attribution, see
+[Licence and credits](/atlas/project/licence-and-credits/).
+
 ## What Atlas is not
 
 | Not this | Because |
@@ -90,6 +125,7 @@ Atlas v0.15.0 or later (the *readers-first* rule).
 - [How Atlas works](/atlas/concepts/how-atlas-works/) — the moving parts.
 - [SGM(R) memory layers](/atlas/concepts/memory-layers/) — the layer rules.
 - [Quickstart](/atlas/getting-started/quickstart/) — see the gates in action.
+- [Licence and credits](/atlas/project/licence-and-credits/) — licence and attribution.
 
 ## Sources
 

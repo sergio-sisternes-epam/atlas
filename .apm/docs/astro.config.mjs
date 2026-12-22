@@ -168,6 +168,7 @@ export default defineConfig({
 					items: [
 						{ label: 'Changelog', slug: 'project/changelog' },
 						{ label: 'Contributing', slug: 'project/contributing' },
+						{ label: 'Licence and credits', slug: 'project/licence-and-credits' },
 					],
 				},
 			],
