@@ -55,7 +55,7 @@ atlas memory-migrate --operation [assess|inventory|apply] [--batch contract-file
   - Duplicate or nested same-stamp keys, or escapes, give `restamp_not_byte_safe`. Any other lineage, or a symlinked contract, gives `restamp_not_eligible`. A store already stamped `0.13.0` or `0.14.0` is a no-op that exits `0`.
 
 :::caution
-After `--batch restamp`, compile the store only with an Atlas `0.13.0`+ package. Older packages (`0.13.0-beta.13` and earlier, including CI pinned to an older ref) fail closed with `stamp_shape`. If `apply` fails partway, the lock is left for an operator to inspect.
+After `--batch restamp`, compile the store only with an Atlas package that accepts the `0.13.0` stamp. Packages that predate it (including CI pinned to an older ref) fail closed with `stamp_shape`; see [Upgrade a store](/atlas/guides/upgrade-a-store/). If `apply` fails partway, the lock is left for an operator to inspect.
 :::
 
 ## Output

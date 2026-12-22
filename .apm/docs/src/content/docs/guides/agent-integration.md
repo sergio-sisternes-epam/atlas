@@ -41,7 +41,7 @@ dependencies:
 | --- | --- |
 | `okf@atlas` | The Open Knowledge Format skill, which is the format authority. Atlas defers pure format questions to it and does not re-implement OKF rules. |
 | `jsonschema`, `click` | Required by the CLI. Declared in `apm.yml`. |
-| `PyYAML` | Imported when the CLI loads `atlas compile`, `ingest`, `evidence`, `mv`, `jdex` and `memory-migrate`, through the v0.15 raw, JDex and policy modules. Listed in `scripts/requirements.txt` (`jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0`) and pinned in `scripts/requirements-ci.txt`, but **not** declared in `apm.yml`. |
+| `PyYAML` | Imported when the CLI loads `atlas compile`, `ingest`, `evidence`, `mv`, `jdex` and `memory-migrate`, through the raw, JDex and policy modules. Listed in `scripts/requirements.txt` (`jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0`) and pinned in `scripts/requirements-ci.txt`, but **not** declared in `apm.yml`. |
 
 Install the full requirements into the interpreter your agent uses:
 

@@ -1,6 +1,6 @@
 ---
 title: Page types and frontmatter
-description: Reference for Atlas page types, the frontmatter each one needs, relates_to kinds, the page contract rules, and the v0.15.0 raw envelope fields.
+description: Reference for Atlas page types, the frontmatter each one needs, relates_to kinds, the page contract rules, and the raw envelope fields.
 ---
 
 Every Atlas page is a Markdown file that starts with a YAML frontmatter block. The `type` key says what kind of record the page is. Other keys carry its title, dates, links and lifecycle state.
@@ -39,7 +39,7 @@ The roles are taken from the reference contract. "Required by compile" is the `t
 | `document` | Legacy durable object. Still valid to read. Reported on the memory rung (`legacy_document`). | `type`, `title`, `created` | `templates/document.md` | legacy |
 | `frame` | The memory-layer grouping type of the shipped 0.13.0-beta `SCHEMA.json` shapes. It lists every gist in its folder with `related` edges. | none (no `by_type` entry) | `templates/frame.md` | shipped beta |
 | `page` | The memory episode type of shipped 0.13.0-beta. It is still accepted as a gist parent and checked by `missing_gist`. | none | none | shipped beta |
-| `raw` | A v0.15.0 (draft) raw evidence envelope (`*.raw.md`). Checked by the raw validator, not by the page rules. | see [raw envelopes](#raw-envelopes) | none | v0.15.0 (draft) |
+| `raw` | A raw evidence envelope (`*.raw.md`). Checked by the raw validator, not by the page rules. | see [raw envelopes](#raw-envelopes) | none | current (needs `capabilities.raw`) |
 
 `types.recommended` in a fresh contract lists `experience`, `decision`, `lesson`, `recipe`, `work`, `protostar`, `gist`, `schema` and `memory`. `templates.by_type` also keeps `document`, so legacy pages still need `type`, `title` and `created`.
 
@@ -349,8 +349,8 @@ Body sections: `## Content`, `## Provenance`, `## Related`. A frame groups its f
 
 ## Raw envelopes
 
-:::note[v0.15.0 (draft)]
-Raw evidence is part of the v0.15.0 (draft) feature set and needs `capabilities.raw.enabled: true` in the contract. See [raw evidence](/atlas/concepts/raw-evidence/) and the [`capabilities.raw` block](/atlas/reference/contract/#capabilitiesraw).
+:::note[Opt-in capability]
+Raw evidence is an opt-in capability and needs `capabilities.raw.enabled: true` in the contract. See [raw evidence](/atlas/concepts/raw-evidence/) and the [`capabilities.raw` block](/atlas/reference/contract/#capabilitiesraw).
 :::
 
 A raw envelope is a `*.raw.md` file that holds one admitted capture: a transcript, a document, or a pointer to a binary. The admission service writes it; `atlas ingest` only overrides `title`, `origin` and `description`. Envelopes are evidence. They are never gists, schemas or index cues, and they never appear in ordinary recall.
@@ -437,7 +437,7 @@ relates_to:
 
 | Field | Required | Rule |
 |---|---|---|
-| `path` | yes | An envelope in the same store. It may be relative to the store root or to the page's folder. A path moved by `atlas mv` is followed through `.atlas/redirects.yaml`. Any `atlas://` or other `://` target is rejected: cross-store raw edges are invalid in v0.15.0. |
+| `path` | yes | An envelope in the same store. It may be relative to the store root or to the page's folder. A path moved by `atlas mv` is followed through `.atlas/redirects.yaml`. Any `atlas://` or other `://` target is rejected: cross-store raw edges are invalid. |
 | `kind` | yes | `derived_from` (or `role: derived_from`). |
 | `target_hash` | yes | Must equal the envelope's `content_hash`. |
 | `selector` | no | Without a selector the edge cites the whole representation. |

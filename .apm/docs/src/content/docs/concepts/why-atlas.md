@@ -31,6 +31,8 @@ with the ticket, follow an explicit `implements` relation back to the change,
 then follow its links to the decision and the evidence. Recording those
 connections once makes the path visible to the next person or agent, even
 when the records use different words.
+The [before-and-after scenario in the Quickstart](/atlas/getting-started/quickstart/#before-and-after-atlas)
+shows what that saves an agent, session after session.
 
 ## The principles
 
@@ -70,8 +72,8 @@ modules, not by prompt wording alone.
 
 ### Strict separation of layers
 
-Claims are organised in the SGM(R) layers — schema, gist, memory and, from
-v0.15.0, raw evidence. Each layer has one job and compile enforces the links
+Claims are organised in the SGM(R) layers — schema, gist, memory and
+optional raw evidence. Each layer has one job and compile enforces the links
 between them: a gist must quote its memory parent, a schema must cue its
 gists, raw evidence is immutable and never answers ordinary recall. Gists,
 schemas and memories are deliberately lossy; raw captures are lossless and
@@ -88,11 +90,12 @@ data.
 
 ### Opt-in evolution
 
-New surfaces arrive as capabilities that a store opts into. v0.15.0 adds raw
-evidence and JDex numbering behind `capabilities.raw` and `capabilities.jdex`;
-a store that does not enable them keeps byte-identical outputs. A store may
-not add a capabilities block until every reader and writer of that store runs
-Atlas v0.15.0 or later (the *readers-first* rule).
+New surfaces arrive as capabilities that a store opts into. Raw evidence and
+JDex numbering sit behind `capabilities.raw` and `capabilities.jdex`; a store
+that does not enable them keeps its existing outputs. A store may not add a
+capabilities block until every reader and writer of that store understands
+contract 0.14.0 (the *readers-first* rule; see
+[Upgrade a store](/atlas/guides/upgrade-a-store/)).
 
 ## Patterns Atlas builds on
 

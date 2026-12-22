@@ -17,7 +17,7 @@ the agent then loads it like any other skill.
 | Python | 3.10 or newer | Runs `scripts/atlas.py`. |
 | Python packages | `jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0` | Listed in `scripts/requirements.txt`. The APM manifest declares `jsonschema>=4.0` and `click>=8.0`. |
 | git | any recent release | Every store is a git repository; `init`, `mount` and every write need one. |
-| Git LFS | optional | Only for stores that enable raw evidence with `*.raw.blob` payloads (v0.15.0). |
+| Git LFS | optional | Only for stores that enable raw evidence with `*.raw.blob` payloads. |
 
 Public GitHub consumers do not need a personal access token to install Atlas
 or its `okf` dependency.

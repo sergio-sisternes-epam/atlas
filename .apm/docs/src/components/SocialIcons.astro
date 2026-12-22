@@ -1,0 +1,10 @@
+---
+// Adds the version switcher beside the default social links. Starlight renders
+// SocialIcons in the desktop header and the mobile menu footer, so search, the
+// theme switcher and the mobile menu toggle stay untouched.
+import DefaultSocialIcons from '@astrojs/starlight/components/SocialIcons.astro';
+import VersionSwitcher from './VersionSwitcher.astro';
+---
+
+<VersionSwitcher />
+<DefaultSocialIcons />

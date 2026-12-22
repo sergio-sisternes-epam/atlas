@@ -4,14 +4,23 @@ import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
 import starlightLinksValidator from 'starlight-links-validator';
 import starlightLlmsTxt from 'starlight-llms-txt';
+import { rebaseLinksIntegration, resolveDocsEnv } from './src/lib/versioning.mjs';
+
+// Versioned builds: DOCS_BASE (default /atlas/), DOCS_VERSION (default v0.15)
+// and DOCS_IS_LATEST (default true). /atlas/ serves the latest docs; release
+// snapshots build into /atlas/<version>/ with DOCS_IS_LATEST=false. See
+// src/lib/versioning.mjs and the Contributing page.
+const docs = resolveDocsEnv(process.env);
 
 // The site lives under .apm/docs on purpose: APM never copies .apm/ into a
 // consumer when it installs the Atlas skill, so the docs cannot leak.
 export default defineConfig({
 	site: 'https://sergio-sisternes-epam.github.io',
-	base: '/atlas/',
+	base: docs.base,
 	trailingSlash: 'always',
 	integrations: [
+		// Content links are written as /atlas/...; snapshot builds rewrite them to their own base.
+		rebaseLinksIntegration(docs.base),
 		sitemap(),
 		starlight({
 			title: 'Atlas',
@@ -41,6 +50,8 @@ export default defineConfig({
 			customCss: ['./src/styles/atlas-tokens.css', './src/styles/starlight-atlas.css'],
 			components: {
 				Footer: './src/components/Footer.astro',
+				SocialIcons: './src/components/SocialIcons.astro',
+				Banner: './src/components/Banner.astro',
 			},
 			expressiveCode: {
 				themes: ['github-dark', 'github-light'],

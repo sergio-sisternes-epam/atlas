@@ -5,7 +5,7 @@ description: How Atlas decides whether a store is managed and must use JDex — 
 
 A single store decides its own capabilities. A **fleet** of stores needs a
 rule from outside any one of them: "every managed store must be on JDex by
-this date". v0.15.0 (draft) adds that rule as an authoritative **fleet policy**
+this date". Atlas expresses that rule as an authoritative **fleet policy**
 document. Atlas reads it, decides at most one `JDEX-*` finding per store, and
 is careful never to let a checkout talk its way out of the policy.
 
@@ -178,7 +178,7 @@ content-free attestation — no paths, no titles:
 }
 ```
 
-When v0.15.0 surfaces are active, `atlas compile --json` also includes a
+When contract 0.14.0 surfaces are active, `atlas compile --json` also includes a
 `policy` block with `binding` (`flag`, `env` or `host`), `source` (`live` or
 `cache`), `digest`, `classification`, `compliance_state`, `enforcement_at`,
 `enforcement_status` and `unknown_reason`.

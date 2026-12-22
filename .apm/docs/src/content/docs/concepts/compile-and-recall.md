@@ -92,7 +92,7 @@ Only an unfocused, non-dry run with **no critical findings** writes:
 
 Indexes live in the **consuming project**, never in the store. Set
 `ATLAS_INDEX_ROOT` to an absolute path to relocate the index root. A legacy
-in-store `.atlas-index/` is read-only until removed after 0.14.x.
+in-store `.atlas-index/` is read-only and will be removed in a future release.
 
 ## Eligibility: what recall may see
 

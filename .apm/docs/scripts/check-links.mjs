@@ -4,6 +4,8 @@
 // file, and every #fragment must match an id on the target page.
 // Exits 0 when everything resolves, 1 otherwise, 2 when dist is missing.
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readManifest } from './versions.mjs';
+import { isCrossVersionRoot } from '../src/lib/versioning.mjs';
 import { BASE, DIST_DIR, distCandidates, rel, requireDist, urlForDistFile, walk } from './lib.mjs';
 
 const ATTR = /<(a|img|link|script)\b[^>]*?\s(href|src)\s*=\s*(["'])(.*?)\3/gi;
@@ -35,6 +37,7 @@ function targetFile(path) {
 function main() {
 	requireDist();
 	const pages = walk(DIST_DIR, new Set()).filter((f) => f.endsWith('.html'));
+	const manifest = readManifest();
 	const idCache = new Map();
 	const problems = [];
 	let checked = 0;
@@ -45,6 +48,8 @@ function main() {
 			const href = m[4].replace(/&amp;/g, '&');
 			if (!href || EXTERNAL.test(href)) continue;
 			const { path, hash } = resolveUrl(href, pageUrl);
+			// Links to another version's root (the old-version banner) are served by a different build.
+			if (isCrossVersionRoot(path, BASE, manifest)) continue;
 			if (!path.startsWith(BASE)) {
 				problems.push(`${rel(page)}: ${href} leaves the site base ${BASE}`);
 				continue;

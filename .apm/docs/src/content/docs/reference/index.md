@@ -3,7 +3,7 @@ title: Reference
 description: Look-up tables for the Atlas CLI, diagnostics, exit codes, environment, contract files, page types and on-disk layout.
 ---
 
-The reference section is for looking things up. The concept pages explain *why* Atlas works the way it does, and the guides walk through tasks. The pages here list *exactly* what the code accepts, emits and writes. Every table is checked against the source in `scripts/atlas_cli/` and `references/`. Where a page describes v0.15.0 (draft) behaviour, it says so. The package version on this branch is 0.14.2, and the store contract is 0.14.0.
+The reference section is for looking things up. The concept pages explain *why* Atlas works the way it does, and the guides walk through tasks. The pages here list *exactly* what the code accepts, emits and writes. Every table is checked against the source in `scripts/atlas_cli/` and `references/`. Opt-in capabilities, such as raw evidence and JDex, are marked as opt-in on the pages that describe them. The current store contract is 0.14.0.
 
 :::note
 Examples write `atlas <verb>`, which is short for `python3 <atlas-skill>/scripts/atlas.py <verb>`. The [CLI conventions page](/atlas/reference/cli/) explains the shorthand.

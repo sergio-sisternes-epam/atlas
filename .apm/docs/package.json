@@ -15,9 +15,10 @@
     "preview": "astro preview",
     "astro": "astro",
     "check": "astro check && npm run check:source",
-    "check:source": "node scripts/check-brand.mjs && node scripts/check-sanitise.mjs --source && node scripts/check-no-microsoft.mjs --source",
+    "check:source": "node scripts/check-brand.mjs && node scripts/versions.mjs && node scripts/check-sanitise.mjs --source && node scripts/check-no-microsoft.mjs --source",
     "check:dist": "node scripts/check-links.mjs && node scripts/check-sanitise.mjs --dist && node scripts/check-no-microsoft.mjs --dist",
-    "test:scripts": "node --test scripts/checks.test.mjs"
+    "test:scripts": "node --test scripts/checks.test.mjs",
+    "build:snapshots": "node scripts/build-snapshots.mjs"
   },
   "dependencies": {
     "@astrojs/sitemap": "3.7.8",

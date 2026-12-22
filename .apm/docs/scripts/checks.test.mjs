@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { resolveUrl } from './check-links.mjs';
 import { scan } from './check-sanitise.mjs';
+import { checkManifest, readManifest } from './versions.mjs';
+import {
+	isCrossVersionRoot,
+	rebaseHref,
+	rebaseLinksHastPlugin,
+	resolveDocsEnv,
+	validateManifest,
+} from '../src/lib/versioning.mjs';
 
 test('relative and anchored links resolve against the page URL', () => {
 	assert.deepEqual(resolveUrl('../cli/compile/#exit-codes', '/atlas/reference/diagnostics/'), {
@@ -19,4 +27,62 @@ test('sanitiser flags secrets and real addresses but not versions or examples', 
 	assert.deepEqual(ids('op://vault/item/field'), ['secret-store-ref']);
 	assert.deepEqual(ids(`token ghp_${'a'.repeat(36)}`), ['github-token']);
 	assert.deepEqual(ids('path /home/alice/project'), ['home-path']);
+});
+
+test('versions manifest is valid and matches the default DOCS_VERSION', () => {
+	assert.deepEqual(checkManifest(readManifest()), []);
+});
+
+test('manifest validation rejects unsafe or inconsistent entries', () => {
+	const latest = { label: 'v0.16 (latest)', version: 'v0.16', path: '/atlas/', latest: true };
+	const old = { label: 'v0.15', version: 'v0.15', path: '/atlas/v0.15/', latest: false, ref: 'v0.15.0' };
+	assert.deepEqual(validateManifest([latest, old]), []);
+	assert.match(validateManifest([]).join(), /non-empty/);
+	assert.match(validateManifest([old]).join(), /exactly one entry must be latest/);
+	assert.match(validateManifest([latest, { ...old, ref: 'v0.15.0; rm -rf /' }]).join(), /release tag ref/);
+	assert.match(validateManifest([latest, { ...old, ref: 'v0.14.2' }]).join(), /does not belong to v0\.15/);
+	assert.match(validateManifest([latest, { ...old, path: '/atlas/old/' }]).join(), /path must be \/atlas\/v0\.15\//);
+	assert.match(validateManifest([{ ...latest, path: '/atlas/v0.16/' }]).join(), /latest entry must use path/);
+	assert.match(validateManifest([latest, { ...old, version: 'v0.16' }]).join(), /duplicate version/);
+	assert.match(checkManifest([latest], 'v0.15').join(), /defaults DOCS_VERSION to v0\.15/);
+});
+
+test('docs env defaults to the latest build at /atlas/ and guards snapshot bases', () => {
+	assert.deepEqual(resolveDocsEnv({}), { base: '/atlas/', version: 'v0.15', isLatest: true, siteRoot: '/atlas/' });
+	assert.deepEqual(resolveDocsEnv({ DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' }), {
+		base: '/atlas/v0.14/',
+		version: 'v0.14',
+		isLatest: false,
+		siteRoot: '/atlas/',
+	});
+	assert.throws(() => resolveDocsEnv({ DOCS_IS_LATEST: 'false' }), /always serves the latest/);
+	assert.throws(() => resolveDocsEnv({ DOCS_BASE: '/atlas/v0.13/', DOCS_VERSION: 'v0.14' }), /DOCS_BASE must be/);
+	assert.throws(() => resolveDocsEnv({ DOCS_BASE: '/other/' }), /DOCS_BASE must be/);
+	assert.throws(() => resolveDocsEnv({ DOCS_VERSION: '0.15' }), /DOCS_VERSION/);
+	assert.throws(() => resolveDocsEnv({ DOCS_IS_LATEST: 'yes' }), /DOCS_IS_LATEST/);
+});
+
+test('snapshot builds rebase /atlas/ links and skip other versions in link checks', () => {
+	assert.equal(rebaseHref('/atlas/concepts/jdex/#ids', '/atlas/'), '/atlas/concepts/jdex/#ids');
+	assert.equal(rebaseHref('/atlas/concepts/jdex/#ids', '/atlas/v0.14/'), '/atlas/v0.14/concepts/jdex/#ids');
+	assert.equal(rebaseHref('/atlas/v0.14/reference/', '/atlas/v0.14/'), '/atlas/v0.14/reference/');
+	assert.equal(rebaseHref('https://example.org/atlas/', '/atlas/v0.14/'), 'https://example.org/atlas/');
+	const set = [];
+	const ctx = { setProperty: (node, key, value) => set.push([node.tag, key, value]) };
+	const plugin = rebaseLinksHastPlugin('/atlas/v0.14/');
+	plugin.element.visit({ tag: 'a', properties: { href: '/atlas/reference/' } }, ctx);
+	plugin.element.visit({ tag: 'a', properties: { href: 'https://example.org/' } }, ctx);
+	plugin.mdxJsxFlowElement.visit({ tag: 'LinkCard', attributes: [{ name: 'href', value: '/atlas/guides/' }] }, ctx);
+	assert.deepEqual(set, [
+		['a', 'href', '/atlas/v0.14/reference/'],
+		['LinkCard', 'href', '/atlas/v0.14/guides/'],
+	]);
+	const manifest = [
+		{ label: 'latest', version: 'v0.15', path: '/atlas/', latest: true },
+		{ label: 'v0.14', version: 'v0.14', path: '/atlas/v0.14/', latest: false, ref: 'v0.14.2' },
+	];
+	assert.equal(isCrossVersionRoot('/atlas/', '/atlas/v0.14/', manifest), true);
+	assert.equal(isCrossVersionRoot('/atlas/v0.14/', '/atlas/', manifest), true);
+	assert.equal(isCrossVersionRoot('/atlas/', '/atlas/', manifest), false);
+	assert.equal(isCrossVersionRoot('/atlas/concepts/', '/atlas/v0.14/', manifest), false);
 });

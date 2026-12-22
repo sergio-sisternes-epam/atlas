@@ -15,6 +15,40 @@ once manually is the quickest way to see what those paths guarantee. See
 [Use Atlas from an agent](/atlas/getting-started/agent-sessions/).
 :::
 
+## Before and after Atlas
+
+Picture a typical project spread across four systems: an **issue tracker**
+for tickets, a **wiki** for decisions and designs, a **file share** for
+specifications and spreadsheets, and a **code host** for repositories and
+pull requests. The knowledge an agent needs is spread across all four, and
+the links between them live mostly in people's heads.
+
+**Without Atlas**, every session starts cold. To answer "why did we change
+the retry policy?", an agent searches the tracker, opens the wiki, downloads
+the specification and reads the pull request, then spends inference working
+out how they connect. The next session — or the next agent — does the same
+again. The same documents are fetched repeatedly and the same correlations
+are re-derived each time, so every answer costs more tokens and takes longer.
+Nothing learnt along the way survives the session.
+
+**With Atlas**, an agent uses inference **once** to write durable memories:
+what happened, which ticket the decision answered, which pull request
+implemented it and where the evidence lives. Those memories are markdown
+pages in git, linked by typed `relates_to` pointers and checked by
+`atlas compile`. Later sessions start from the memory and follow its
+pointers straight to the relevant pages, so recall is fast and cheap and
+needs no external search index. The original systems are only revisited
+when the memory says the answer is there.
+
+Indexing and search stay an **optional layer on top**. Recall uses plain
+`grep` by default; you can opt into the built-in BM25 ranking (SQLite FTS5)
+or use an external index (such as the optional nanograph engine) over the
+same markdown. Every index is a rebuildable
+projection of the pages, never the source of truth.
+
+The steps below build the smallest version of this: one memory, the gist
+distilled from it and the schema that cues it.
+
 ## Step 1: Create and mount a dedicated store
 
 Create an **empty** repository called `example-atlas` on GitHub, without a

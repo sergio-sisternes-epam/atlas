@@ -57,7 +57,7 @@ The other subcommands accept `--root` and `--json`. `validate` also takes `--con
 
 **Configuration writes.** `activate` and `disable` rewrite the `recall` block of the contract file under the store lock and validate the result; they require SCHEMA 2.0. `activate` sets `version: 1`, `enabled: true` and `preset`. `disable` only sets `enabled: false`. Nothing is committed.
 
-**Deprecated.** `atlas recall index build` is `atlas index build` for the `--root` store, with a `deprecated_command` warning (removal after 0.14.x).
+**Deprecated.** `atlas recall index build` is `atlas index build` for the `--root` store, with a `deprecated_command` warning. The alias will be removed in a future release.
 
 ## Output
 

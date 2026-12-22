@@ -3,13 +3,13 @@ title: Capture evidence
 description: Turn on raw evidence for a store, admit a source with a signed receipt, cite an exact quote from a memory page and verify the chain end to end.
 ---
 
-Raw evidence is the v0.15.0 (draft) capability that keeps the *source* behind a memory: a meeting transcript, an exported thread, an archive. Each capture is an immutable **envelope** (`*.raw.md`), plus an optional Git LFS **payload** (`*.raw.blob`) and a signed **admission receipt** under `.atlas/receipts/`. Memory pages cite captures through `derived_from` edges, and `atlas evidence` reads back only the quoted span, wrapped as untrusted data.
+Raw evidence is the opt-in capability that keeps the *source* behind a memory: a meeting transcript, an exported thread, an archive. Each capture is an immutable **envelope** (`*.raw.md`), plus an optional Git LFS **payload** (`*.raw.blob`) and a signed **admission receipt** under `.atlas/receipts/`. Memory pages cite captures through `derived_from` edges, and `atlas evidence` reads back only the quoted span, wrapped as untrusted data.
 
 This walkthrough was run end to end against a scratch store. The outputs below are real, with paths shortened to `<store>`. For the model, read [Raw evidence](/atlas/concepts/raw-evidence/).
 
 ## Before you start
 
-- **Atlas version.** Every reader and writer of the store must run Atlas v0.15.0 (draft) or later. Turning raw on restamps the contract to `atlas_release: "0.14.0"`, and older readers fail on that stamp. This is the readers-first rule.
+- **Contract support.** Every reader and writer of the store must understand contract 0.14.0. Turning raw on restamps the contract to `atlas_release: "0.14.0"`, and older readers fail on that stamp. This is the readers-first rule.
 - **Git and Git LFS.** The store must be the root of a Git repository with at least one commit, and Git LFS must be installed (`git lfs install`).
 - **`ssh-keygen`.** Needed to verify receipt signatures.
 - **An admission service.** This is the command that scans a source and signs a receipt. Atlas runs `--admission-cmd`, then `$ATLAS_RAW_ADMISSION_CMD`, then an `atlas-raw-admission` command on `PATH`. If none of these exist, ingest fails closed. The admission implementation is not part of this repository.
@@ -34,7 +34,7 @@ There is no CLI writer for capabilities. A steward edits `CONTRACT.json` in a re
 Keep every other key in the contract as it is. Only `atlas_release` changes, and only the `capabilities` block is added.
 
 :::caution[Readers first]
-Do not add a `capabilities` block or restamp to `0.14.0` until every reader and CI job runs Atlas v0.15.0 (draft) or later. A v0.14.1 reader rejects the stamp with critical `schema_v2` / `stamp_shape` findings. The reverse also fails: a `capabilities` block on a `0.13.0` contract gives `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`.
+Do not add a `capabilities` block or restamp to `0.14.0` until every reader and CI job understands contract 0.14.0. A reader that predates it rejects the stamp with critical `schema_v2` / `stamp_shape` findings. The reverse also fails: a `capabilities` block on a `0.13.0` contract gives `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`.
 :::
 
 Add these two lines to the **root** `.gitattributes`, exactly as written (the spacing matters):

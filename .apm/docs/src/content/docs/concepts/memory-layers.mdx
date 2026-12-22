@@ -6,7 +6,7 @@ description: The four Atlas layers — schema, gist, memory and raw — what eac
 import LayerStack from '../../../components/LayerStack.astro';
 
 **SGM(R) is a knowledge compression model**: **S**chema, **G**ist, **M**emory
-and, from v0.15.0, optional **R**aw evidence. Writing upwards progressively
+and optional **R**aw evidence. Writing upwards progressively
 compresses knowledge. A memory summarises the source, a gist distils a claim
 from the memory, and a schema gives a reader just enough context to choose
 between gists.
@@ -25,7 +25,7 @@ source. A page may skip the gist, and index membership never requires a schema.
 | Schema | `schema` | The cue for a subject. It lists the gists of its folder with `kind: related` and is cued by the folder's `index.md`. | Yes, deliberately. |
 | Gist | `gist` | One short claim distilled from one or more same-folder parents, linked with `kind: derived_from`. Its `description` must be present in a parent. | Yes, deliberately. |
 | Memory | `memory`, or a gist-parent type: `experience`, `decision`, `lesson`, `recipe`, `protostar` (`document` is legacy) | The durable, human-readable record. | Yes; it is a written account. |
-| Raw (v0.15.0) | `raw` | An immutable, admitted capture of the source a memory derives from. | **No.** Every retained source is reconstructable byte for byte and verifiable against `content_hash`. |
+| Raw (opt-in) | `raw` | An immutable, admitted capture of the source a memory derives from. | **No.** Every retained source is reconstructable byte for byte and verifiable against `content_hash`. |
 
 The reserved `index.md` of each folder is a **schema cue list**: it is not
 short-term memory, not a table of contents and not a copy of the memories.
@@ -113,7 +113,7 @@ ignored this way.
 
 ## Provenance cardinality
 
-The v0.15.0 contract fixes how many links each layer has:
+The contract fixes how many links each layer has:
 
 | Edge | Cardinality |
 | --- | --- |

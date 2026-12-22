@@ -9,7 +9,7 @@ The outputs below are real captures from a scratch store keyed `example.org/test
 
 ## Before you start
 
-- **Atlas version.** Every reader and writer must run Atlas v0.15.0 (draft) or later. `--apply` stamps `atlas_release: "0.14.0"` and writes `capabilities.jdex`, which older readers reject.
+- **Contract support.** Every reader and writer of the store must understand contract 0.14.0. `--apply` stamps `atlas_release: "0.14.0"` and writes `capabilities.jdex`, which older readers reject. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
 - **Git.** The store root must be a Git repository with at least one commit and a clean working tree.
 - **Steward.** The approver is a steward slug matching `^[a-z0-9][a-z0-9-]*$`, for example `docs-steward`.
 - **Out-of-store paths.** Plans (`--out`) and the staging worktree (`--staging`) must be **outside** the store.

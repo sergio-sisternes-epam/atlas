@@ -220,7 +220,7 @@ root, ok, critical, warnings, info, staging_dir, staging_count, type, path,
 page_count, pages, mesh, recall_index, dry_run, memory_rung
 ```
 
-Stores that opt into v0.15.0 (draft) capabilities also get `capabilities`, `policy`, `jdex`, `raw` and `eligibility` blocks. Each finding has `id`, `path`, `msg` and `severity`. v0.15 findings add `code`, `blocking` and `store_key`. See [Diagnostics](/atlas/reference/diagnostics/) and [Exit codes](/atlas/reference/exit-codes/).
+Stores that opt into contract capabilities also get `capabilities`, `policy`, `jdex`, `raw` and `eligibility` blocks. Each finding has `id`, `path`, `msg` and `severity`. Coded findings (upper-case codes such as `RAW-*` and `JDEX-*`) add `code`, `blocking` and `store_key`. See [Diagnostics](/atlas/reference/diagnostics/) and [Exit codes](/atlas/reference/exit-codes/).
 
 A non-empty `staging/` is a critical `no_answerable_in_staging` finding, so a pull request that leaves staged drafts fails the gate.
 

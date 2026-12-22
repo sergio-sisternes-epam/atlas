@@ -51,7 +51,7 @@ A store is any folder that holds exactly one root contract file. It is usually t
 | JDex registry | you, then `jdex migrate --apply` | yes | Path set by `capabilities.jdex.registry`. Default `00 System/00.00 JDex/jdex.md`. |
 | `mesh.json` | `atlas compile` (not with `--dry-run`) | your choice | Written only when fragments exist and do not conflict. Fragments are `mesh.fragment.json`, `mesh-fragment.json`, `*.mesh.fragment.json`, or `mesh/fragments/*.json` / `mesh/partial/*.json`. |
 | `.atlas-upgrade.lock` | every contract or history writer | never | The store writer lock. A busy lock makes `ingest`, `mv` and `jdex` exit `5`, and `init`, `schema` and `memory-migrate` exit `2`. |
-| `.atlas-index/` | older releases | never | Legacy in-store recall index. Read-only in 0.14.x; new indexes live in the project. |
+| `.atlas-index/` | older releases | never | Legacy in-store recall index. Read-only, and support will be removed in a future release; new indexes live in the project. |
 
 ### Reserved names
 

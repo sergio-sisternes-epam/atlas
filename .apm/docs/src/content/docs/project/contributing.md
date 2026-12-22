@@ -98,7 +98,8 @@ npm run dev          # http://localhost:4321/atlas/
 | `npm run check` | `astro check` (types and content schema), then the source checks: brand tokens, sanitisation and banned domains. |
 | `npm run build` | Production build (the Starlight links validator fails on any broken internal link), then the output checks: every internal link and `#anchor` resolves, sanitisation, banned domains. |
 | `npm run preview` | Serve the built `dist/`. |
-| `npm run test:scripts` | Unit tests for the check scripts. |
+| `npm run test:scripts` | Unit tests for the check scripts and the versioning logic. |
+| `npm run build:snapshots` | After `build`, rebuild each older version from its release tag into `dist/<version>/`. |
 
 `node_modules/`, `dist/` and `.astro/` are ignored both by `.apm/docs/.gitignore`
 and by anchored entries in the root `.gitignore`.
@@ -116,6 +117,10 @@ and by anchored entries in the root `.gitignore`.
 - **Brand tokens only.** Styles reference the Atlas design tokens in
   `src/styles/atlas-tokens.css` (a hash-locked copy of the atlas-style
   tokens); raw colour values in CSS or components fail `check:source`.
+- **Describe today's behaviour.** Do not announce features by release ("new
+  in", "added in", "since"). Version history belongs in the
+  [Changelog](/atlas/project/changelog/) and
+  [Upgrade a store](/atlas/guides/upgrade-a-store/).
 - **Absolute internal links** with the base and a trailing slash, for example
   `/atlas/concepts/jdex/`.
 - **Avoid APM primitive suffixes.** Do not name a page `*.agent.md`,
@@ -131,9 +136,49 @@ only. The deploy job is opt-in: it runs only on a manual dispatch from `main`
 with `publish` set **and** the repository variable `ATLAS_DOCS_PUBLISH` set to
 `true`, and only that job receives `pages: write` and `id-token: write`.
 
+### Versioned documentation
+
+`/atlas/` always serves the latest documentation, built from `main`. Each
+older release is a **snapshot** served from `/atlas/<version>/` (for example
+`/atlas/v0.15/`), and the version menu in the top bar switches between them.
+
+- **One manifest.** `.apm/docs/public/versions.json` lists every published
+  version: `label`, `version` (such as `v0.15`), `path` and `latest`. The
+  latest entry uses `/atlas/` and has no `ref`; every older entry uses
+  `/atlas/<version>/` and a release tag `ref` (such as `v0.15.0`).
+  `npm run check` validates it, and the version menu on every published version
+  reads the latest copy, so older snapshots also list newer releases.
+- **Three build variables.** `astro.config.mjs` reads `DOCS_BASE` (default
+  `/atlas/`), `DOCS_VERSION` (default `v0.15`) and `DOCS_IS_LATEST` (default
+  `true`); the defaults live in `src/lib/versioning.mjs`. A build with `DOCS_IS_LATEST=false` shows a banner saying that the
+  reader is viewing an older version, with a link to the latest docs. Content
+  links stay written as `/atlas/...`; snapshot builds rewrite them to their
+  own base.
+- **No copied Markdown.** `npm run build:snapshots` checks out each older
+  entry's tag in a temporary Git worktree, builds its `.apm/docs` with that
+  entry's base, and copies the result into `dist/<version>/`. The workflow
+  runs it after the latest build, with full history so that tags are
+  available. Permissions and the publish gate stay the same.
+
+To cut a release, move the old latest entry into a snapshot entry and add the
+new latest. For example, when v0.16 ships:
+
+```json
+[
+  { "label": "v0.16 (latest)", "version": "v0.16", "path": "/atlas/", "latest": true },
+  { "label": "v0.15", "version": "v0.15", "path": "/atlas/v0.15/", "latest": false, "ref": "v0.15.0" }
+]
+```
+
+Also update the `DOCS_VERSION` default in `src/lib/versioning.mjs`;
+`npm run test:scripts` and `npm run check` fail until it matches the latest
+entry.
+
 ## Sources
 
 `CONTRIBUTING.md`, `.github/workflows/ci.yml`, `.github/workflows/docs.yml`,
 `.github/workflows/docs-site.yml`, `.gitattributes`, `.gitignore`,
-`.apm/docs/package.json`, `scripts/test_ci_activation.py`,
+`.apm/docs/package.json`, `.apm/docs/public/versions.json`,
+`.apm/docs/src/lib/versioning.mjs`, `.apm/docs/scripts/build-snapshots.mjs`,
+`scripts/test_ci_activation.py`,
 `scripts/test_vally_evals.py`

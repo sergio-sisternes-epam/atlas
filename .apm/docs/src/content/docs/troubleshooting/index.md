@@ -120,7 +120,7 @@ An ignore comment hides the finding from CI as well. Use it only for a deliberat
 
 ## Exit codes at a glance
 
-Commands added in v0.15.0 (draft) share one convention:
+The evidence, move and JDex commands share one convention:
 
 | Exit | Meaning | Typical commands |
 | --- | --- | --- |

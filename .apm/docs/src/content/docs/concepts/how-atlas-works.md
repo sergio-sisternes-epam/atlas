@@ -30,8 +30,8 @@ for attribution.
     │   ├── templates/, schema.d/           page templates and installed overlays
     │   └── <folders>/<pages>.md            memories, gists, schemas, raw envelopes …
     ├── indexes/<driver-type>/<atlas-id>/   derived recall indexes (never committed)
-    ├── indexes/eligibility/<atlas-id>/     derived eligibility manifest (v0.15.0)
-    └── policy/<issuer>/fleet-policy.json   derived fleet-policy cache (v0.15.0)
+    ├── indexes/eligibility/<atlas-id>/     derived eligibility manifest
+    └── policy/<issuer>/fleet-policy.json   derived fleet-policy cache
 ```
 
 | Place | Owns | Changes when |
@@ -45,8 +45,8 @@ for attribution.
 Every store has exactly one contract file at its root: `CONTRACT.json` on new
 stores, or `SCHEMA.json` on shipped 0.13.0-beta stores — never both. It
 declares the structure (free layout, the staging directory, reserved names),
-the compile checks, templates per type, the memory layers, query defaults and,
-from v0.15.0, an optional `capabilities` block. Overlays installed under
+the compile checks, templates per type, the memory layers, query defaults and
+an optional `capabilities` block. Overlays installed under
 `schema.d/` extend it, and compile merges them. Agents never hand-edit the
 contract; they use [`atlas schema`](/atlas/reference/cli/schema/) through path
 `schema`. See [The store contract](/atlas/concepts/store-contract/).
@@ -87,12 +87,12 @@ remote and is not confidential-local-only).
    reference-style markdown links, `relates_to` targets and page contracts.
 5. **Types and indexes.** Check recommended type contracts and `index.md`
    presence and listings.
-6. **Contract 0.14.0 checks** (v0.15.0): capabilities, raw envelopes and
+6. **Contract 0.14.0 checks**: capabilities, raw envelopes and
    payloads, provenance selectors, redirects and cross-store links, JDex
    rules and the fleet-policy decision.
 7. **Publish.** Only when the run is unfocused and has no critical finding:
    publish the recall generation (if a recall profile is enabled), write the
-   eligibility manifest (if v0.15.0 surfaces are active), refresh the
+   eligibility manifest (if contract 0.14.0 surfaces are active), refresh the
    preferred engine's index, and make sure derived indexes are ignored by git.
    `--dry-run` skips every write.
 

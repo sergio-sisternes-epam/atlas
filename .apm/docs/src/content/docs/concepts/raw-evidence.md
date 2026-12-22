@@ -1,12 +1,12 @@
 ---
 title: Raw evidence and provenance
-description: The v0.15.0 raw layer — immutable .raw.md envelopes, Git LFS payloads, signed admission receipts, hashed provenance selectors and why raw never answers recall.
+description: The raw layer — immutable .raw.md envelopes, Git LFS payloads, signed admission receipts, hashed provenance selectors and why raw never answers recall.
 ---
 
 Gists, schemas and memories are deliberately lossy: they are written
 accounts. Sometimes you need the source itself — the transcript a decision
-came from, the PDF a lesson cites. v0.15.0 (draft) adds the **raw** layer for
-that, turning SGM into **SGM(R)**. A raw capture is admitted once, stored
+came from, the PDF a lesson cites. The **raw** layer covers that, turning
+SGM into **SGM(R)**. A raw capture is admitted once, stored
 exactly as admitted, bound to a signed receipt, and cited by memories through
 hashed selectors that tooling — never a model — computes.
 
@@ -180,7 +180,7 @@ Selector rules:
 - An invalid selector is the critical `SELECTOR-INVALID`; it never silently
   resolves to other evidence. Overlapping selections of the same envelope are
   the non-blocking warning `SELECTOR-OVERLAP`.
-- Raw edges are same-store only in v0.15.0; a cross-store raw edge is
+- Raw edges are same-store only; a cross-store raw edge is
   `SELECTOR-INVALID`.
 
 ## Reading evidence safely

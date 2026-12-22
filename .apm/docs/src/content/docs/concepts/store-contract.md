@@ -1,6 +1,6 @@
 ---
 title: The store contract
-description: CONTRACT.json is the single file that defines what a valid store is — its shapes, stamps, schema versions, overlays and the opt-in v0.15.0 capabilities block.
+description: CONTRACT.json is the single file that defines what a valid store is — its shapes, stamps, schema versions, overlays and the opt-in capabilities block.
 ---
 
 Every Atlas store has exactly one **contract file** at its root. It is the
@@ -14,7 +14,7 @@ file in git, changing the rules is itself a reviewable change.
 | File | Used by | Notes |
 | --- | --- | --- |
 | `CONTRACT.json` | Every new store (`atlas init`) and every store migrated to the current shape. | The current write model: memory layers `schema`, `gist`, `memory`. |
-| `SCHEMA.json` | Shipped 0.13.0-beta and 0.13.0-beta.2 stores. | Read for compatibility; layer pair `page`/`frame` or `memory`/`frame`. |
+| `SCHEMA.json` | Legacy stores stamped `0.13.0-beta` or `0.13.0-beta.2`. | Read for compatibility; layer pair `page`/`frame` or `memory`/`frame`. |
 
 Both present, or neither, is the critical finding `schema_present`, and so is
 either file being a symlink. Move a legacy store forward with
@@ -29,11 +29,11 @@ and fails with `stamp_shape` when they disagree.
 
 | Stamp | Shape | Written by |
 | --- | --- | --- |
-| absent or `0.13.0-beta` on `SCHEMA.json` | shipped beta | no longer written |
-| `0.13.0-beta.2` | in-beta | no longer written |
+| absent or `0.13.0-beta` on `SCHEMA.json` | shipped beta | not written; read for compatibility |
+| `0.13.0-beta.2` | in-beta | not written; read for compatibility |
 | `0.13.0-beta.3`, `0.13.0-beta.4`, `0.13.0-beta.7` | current | accepted on read only |
 | `0.13.0` | current | `atlas init`, `memory-migrate apply --batch contract-file` |
-| `0.14.0` | current plus `capabilities` (contract 0.14.0, Atlas v0.15.0) | only tooling that also writes a capabilities block, such as `atlas jdex migrate --apply` |
+| `0.14.0` | current plus `capabilities` (contract 0.14.0) | only tooling that also writes a capabilities block, such as `atlas jdex migrate --apply` |
 
 Only the operator-chosen `atlas memory-migrate --operation apply --batch
 restamp` moves an older accepted stamp to `0.13.0`; nothing else rewrites a
@@ -60,7 +60,7 @@ Installing something is never activation.
 | `types` | `recommended` types and an optional `unconstrained` list. Types are recommended, not closed. |
 | `memory` | `layers` (fixed per shape), optional `rung` (`info`, `warn`, `error`) and `legacy_types` (`["document"]`). |
 | `query` | Local query defaults: `default_mode`, `search_engine` (`grep` by default), `fallback`, `staging_visible: false`. |
-| `capabilities` | Optional, v0.15.0: the `raw` and `jdex` capability switches. |
+| `capabilities` | Optional: the `raw` and `jdex` capability switches. |
 
 Every key is described in the [CONTRACT.json reference](/atlas/reference/contract/).
 
@@ -74,9 +74,9 @@ can contribute an Atlas overlay (a `contributions/<id>/` folder); installing
 the package with the APM CLI never changes a store — mounting the overlay is a
 separate `schema install` on a store you name.
 
-## The v0.15.0 `capabilities` block
+## The `capabilities` block
 
-Contract 0.14.0 adds one optional block:
+Contract 0.14.0 defines one optional block:
 
 ```json
 {
@@ -112,11 +112,12 @@ Rules that keep this safe:
 - **Stamp together.** A capabilities block requires `atlas_release: "0.14.0"`
   (otherwise `stamp_shape`); an invalid block is `schema_v2`.
 - **Readers first.** A store must not add a capabilities block or restamp to
-  `0.14.0` until every reader and writer of that store runs Atlas v0.15.0 or
-  later. Atlas 0.14.1 rejects a 0.14.0 contract — a `capabilities` key is a
-  critical `schema_v2` and the `0.14.0` stamp a critical `stamp_shape`
-  (forward compatibility is explicitly not provided) — while v0.15.0 accepts
-  every valid 0.13.0 contract unchanged.
+  `0.14.0` until every reader and writer of that store understands contract
+  0.14.0. Readers that predate it reject a 0.14.0 contract — a `capabilities`
+  key is a critical `schema_v2` and the `0.14.0` stamp a critical
+  `stamp_shape` (forward compatibility is explicitly not provided) — while
+  current readers accept every valid 0.13.0 contract unchanged. See
+  [Upgrade a store](/atlas/guides/upgrade-a-store/).
 - **No silent downgrade.** A capability must not be disabled while the store
   still holds dependent content (raw envelopes, a JDex registry, redirects)
   unless a validated migration removes or converts it. Turning JDex off after
@@ -129,14 +130,14 @@ service issuing signed receipts for the store's security domain, server-side
 upload and receipt verification, the two `.gitattributes` lines, and a
 coordinated Git and LFS backup). JDex is switched on by the migration itself.
 
-## When v0.15.0 checks run
+## When capability checks run
 
 A store "activates" the contract 0.14.0 surfaces — the eligibility manifest,
 the extra JSON keys in compile output and the fleet-policy decision — when any
 of these is true: it has a `capabilities` block, it has
 `.atlas/redirects.yaml`, it contains raw files, or a fleet-policy binding
-resolves. A 0.13.0 store with none of these keeps byte-identical 0.14.x
-outputs.
+resolves. A 0.13.0 store with none of these produces the same outputs as a
+plain 0.13.0 store, with none of the extra keys.
 
 ## Related pages
 

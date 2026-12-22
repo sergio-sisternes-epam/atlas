@@ -8,15 +8,16 @@ hero:
     dark: ../../assets/atlas-mark-on-dark.svg
     light: ../../assets/atlas-mark.svg
     alt: The Atlas signal mark
+  # Relative links so the hero follows the versioned base (/atlas/ or /atlas/vX.Y/).
   actions:
     - text: Get started
-      link: /atlas/getting-started/install/
+      link: getting-started/install/
       icon: right-arrow
     - text: Why Atlas exists
-      link: /atlas/concepts/why-atlas/
+      link: concepts/why-atlas/
       variant: minimal
     - text: CLI reference
-      link: /atlas/reference/cli/
+      link: reference/cli/
       variant: minimal
 ---
 
@@ -30,8 +31,8 @@ frontmatter. A single contract file (`CONTRACT.json`) says what a valid page
 looks like, and a Python CLI checks every change against it. Agents write the
 pages; `atlas compile` decides whether the store is green; `atlas recall`
 finds what the store already knows. Nothing is hidden in an opaque vector
-database, and every answer can be traced back to a file, a commit and, from
-v0.15.0, a hashed quote of the original evidence.
+database, and every answer can be traced back to a file, a commit and, where raw evidence
+is enabled, a hashed quote of the original evidence.
 
 <CardGrid>
 	<Card title="Git-native truth" icon="seti:git">
@@ -89,11 +90,11 @@ soon as it has an answer or explicitly open the raw source to verify it.
 
 Read [SGM(R) memory layers](/atlas/concepts/memory-layers/) for the rules each
 layer must satisfy, and [Raw evidence and provenance](/atlas/concepts/raw-evidence/)
-for how v0.15.0 binds a memory to a hashed selection of its source.
+for how Atlas binds a memory to a hashed selection of its source.
 
-## New in v0.15.0 (draft)
+## Opt-in capabilities
 
-The v0.15.0 line targets store contract `0.14.0`. Every addition is opt-in:
+These capabilities use store contract `0.14.0`. Each one is opt-in:
 store outputs are unchanged for stores that do not enable `capabilities.raw`
 or `capabilities.jdex`.
 

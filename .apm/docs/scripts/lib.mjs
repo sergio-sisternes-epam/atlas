@@ -2,10 +2,12 @@
 import { readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveDocsEnv } from '../src/lib/versioning.mjs';
 
 export const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DIST_DIR = join(SITE_DIR, 'dist');
-export const BASE = '/atlas/';
+// Matches the base the site was built with (see astro.config.mjs).
+export const BASE = resolveDocsEnv(process.env).base;
 export const TEXT_EXT = /\.(md|mdx|astro|ts|mjs|js|css|json|svg|html|txt|xml|yml|yaml)$/i;
 
 /** Every regular file under `dir`, skipping dependency and build caches. */

@@ -3,7 +3,7 @@ title: atlas compile and atlas validate
 description: The hard gate for an Atlas store — options, ordered pipeline, what it writes, JSON output and exit codes.
 ---
 
-`atlas compile` is the gate every write ends on: a store change is not "stored" until compile exits `0`. It checks the contract file, that `staging/` is empty, every page's frontmatter, type, body and links, page contracts, memory layers, and — on stores using contract 0.14.0 features (v0.15.0, draft) — raw evidence, provenance edges, redirects, JDex rules and fleet policy. When the store is green it also publishes derived artefacts. `atlas validate` is the same command: both call one implementation with identical options. See [Compile and recall](/atlas/concepts/compile-and-recall/) for the concepts and [Compile failures](/atlas/troubleshooting/compile-failures/) for fixes.
+`atlas compile` is the gate every write ends on: a store change is not "stored" until compile exits `0`. It checks the contract file, that `staging/` is empty, every page's frontmatter, type, body and links, page contracts, memory layers, and — on stores using contract 0.14.0 features — raw evidence, provenance edges, redirects, JDex rules and fleet policy. When the store is green it also publishes derived artefacts. `atlas validate` is the same command: both call one implementation with identical options. See [Compile and recall](/atlas/concepts/compile-and-recall/) for the concepts and [Compile failures](/atlas/troubleshooting/compile-failures/) for fixes.
 
 ## Synopsis
 

@@ -5,6 +5,12 @@ name: Atlas docs (Astro)
 # skill; the consumer-install job in ci.yml asserts that on every PR.
 # Publishing is opt-in: the deploy job only runs on a manual dispatch from main
 # with publish=true AND the repository variable ATLAS_DOCS_PUBLISH set to "true".
+#
+# Versioning: /atlas/ is built from this checkout (latest). Every older version
+# listed in .apm/docs/public/versions.json (with a release tag `ref`) is rebuilt
+# from that tag into /atlas/<version>/ by scripts/build-snapshots.mjs, so old
+# Markdown is never duplicated on main. Build env: DOCS_BASE, DOCS_VERSION and
+# DOCS_IS_LATEST (see .apm/docs/astro.config.mjs).
 
 on:
   pull_request:
@@ -46,6 +52,8 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          # Full history brings the release tags that version snapshots are built from.
+          fetch-depth: 0
 
       - name: Docs site stays inside .apm/docs
         working-directory: .
@@ -82,6 +90,11 @@ jobs:
         # astro build validates every internal link (starlight-links-validator),
         # then check:dist re-verifies links, anchors, sanitisation and banned domains.
         run: npm run build
+
+      - name: Build version snapshots
+        # Rebuilds each older version from its release tag into dist/<version>/.
+        # A no-op while versions.json lists only the latest version.
+        run: npm run build:snapshots
 
       - name: Upload preview artefact
         if: github.event_name == 'pull_request'

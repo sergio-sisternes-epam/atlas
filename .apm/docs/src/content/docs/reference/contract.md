@@ -7,8 +7,8 @@ Every Atlas store has exactly one contract file at its root. That file is normal
 
 The conceptual background is in [the store contract](/atlas/concepts/store-contract/). This page is the key-by-key reference.
 
-:::note[Versions]
-The Atlas package is 0.14.2. Contract 0.14.0 adds the optional `capabilities` block. It is read by v0.15.0 (draft) readers, which this repository already ships. `atlas init` still writes `atlas_release: "0.13.0"`.
+:::note[Contract versions]
+Contract 0.14.0 defines the optional `capabilities` block. `atlas init` writes `atlas_release: "0.13.0"`; only tooling that also writes a `capabilities` block stamps `0.14.0`.
 :::
 
 ## CONTRACT.json or SCHEMA.json
@@ -239,7 +239,7 @@ No other keys are allowed (`unevaluatedProperties: false`). See [atlas recall](/
 
 ## capabilities
 
-`capabilities` is the only addition in store contract 0.14.0. It is optional. An absent block, or an absent `raw` or `jdex` key, means that capability is disabled with the defaults below. Values may be stricter (lower) than the defaults, never higher. The block is validated against `capabilities-v1.schema.json` on both 1.0 and 2.0 stores, and allows no other keys. Validation failures are critical `schema_v2`, for example `capabilities.raw.inline_max_bytes: 300000 is greater than the maximum of 262144`.
+`capabilities` is the only key that distinguishes store contract 0.14.0 from 0.13.0. It is optional. An absent block, or an absent `raw` or `jdex` key, means that capability is disabled with the defaults below. Values may be stricter (lower) than the defaults, never higher. The block is validated against `capabilities-v1.schema.json` on both 1.0 and 2.0 stores, and allows no other keys. Validation failures are critical `schema_v2`, for example `capabilities.raw.inline_max_bytes: 300000 is greater than the maximum of 262144`.
 
 ### capabilities.raw
 
@@ -289,7 +289,7 @@ The contract decides only whether a store is technically valid. All four raw/JDe
 Two rules govern `0.14.0`:
 
 - **Capabilities need the new stamp.** A contract with a `capabilities` key and any `atlas_release` other than `"0.14.0"` fails `stamp_shape` with `a capabilities block requires atlas_release '0.14.0' (found …); restamp required`. A `0.14.0` stamp without capabilities is valid.
-- **Readers first.** A store must not add a `capabilities` block or restamp to `0.14.0` until every reader and writer of that store runs Atlas v0.15.0 or later. Earlier readers fail such a store: v0.14.1 reports `schema_v2` for the unknown `capabilities` key and `stamp_shape` for the `0.14.0` stamp. A v0.15.0 reader accepts every valid `0.13.0` contract unchanged.
+- **Readers first.** A store must not add a `capabilities` block or restamp to `0.14.0` until every reader and writer of that store understands contract 0.14.0. Readers that predate it fail such a store, reporting `schema_v2` for the unknown `capabilities` key and `stamp_shape` for the `0.14.0` stamp. Current readers accept every valid `0.13.0` contract unchanged. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
 
 A store must also not disable a capability while it still holds content that depends on it (raw envelopes, a JDex registry, redirects), unless a validated migration removes or converts that content.
 

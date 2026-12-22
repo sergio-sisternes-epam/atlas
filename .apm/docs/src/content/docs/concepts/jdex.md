@@ -1,12 +1,12 @@
 ---
 title: JDex numbering
-description: The v0.15.0 JDex capability — Johnny.Decimal addresses, the registry, zero slots, inboxes and archives, redirects, identity invariants and the receipt-backed migration lifecycle.
+description: The JDex capability — Johnny.Decimal addresses, the registry, zero slots, inboxes and archives, redirects, identity invariants and the receipt-backed migration lifecycle.
 ---
 
 A free-layout store lets every team invent its own folders. That is fine for
 one store and painful for a fleet: nobody can guess where knowledge lives,
 links break when folders are renamed, and archives pile up. The **JDex**
-capability (v0.15.0, draft) organises a store with
+capability organises a store with
 [Johnny.Decimal](https://johnnydecimal.com/) addresses owned by a registry,
 moves content only through transactional, redirect-recording tools, and
 migrates existing stores through a plan → apply → verify → publish lifecycle
@@ -122,8 +122,8 @@ Closed IDs and `XX.09 Archive/` subtrees leave the default recall set; pass
 
 ## Identity and redirects
 
-JDex identity is **path-first**: there is no mandatory UUID registry in
-v0.15.0. To keep paths trustworthy, every move goes through
+JDex identity is **path-first**: there is no mandatory UUID
+registry. To keep paths trustworthy, every move goes through
 [`atlas mv`](/atlas/reference/cli/mv/) (or a migration), which rewrites
 frontmatter path scalars and inline and reference-style links, and appends to
 the tracked, store-local `.atlas/redirects.yaml`:

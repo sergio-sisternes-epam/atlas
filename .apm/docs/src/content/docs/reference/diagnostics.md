@@ -11,8 +11,8 @@ Most codes come from `atlas compile` (and its alias `atlas validate`). The rest 
 
 Compile prints findings in three buckets: `critical`, `warnings` and `info`. Two shapes exist side by side:
 
-- **0.14.1 findings** use lower-case snake-case ids. The shape is `{"id", "path", "msg"}`, sometimes with `severity` or extra keys.
-- **v0.15.0 (draft) findings** use upper-case kebab-case codes. The shape is `{"id", "code", "severity", "blocking", "path", "msg", "store_key"}`. `id` repeats `code` so older consumers keep working. `blocking` defaults to `true` for `critical` and `false` otherwise. `JDEX-RULE` findings also carry `jd_code`.
+- **Core findings** use lower-case snake-case ids. The shape is `{"id", "path", "msg"}`, sometimes with `severity` or extra keys.
+- **Coded findings** (such as the `RAW-*`, `SELECTOR-*`, `REDIRECT-*` and `JDEX-*` families) use upper-case kebab-case codes. The shape is `{"id", "code", "severity", "blocking", "path", "msg", "store_key"}`. `id` repeats `code` so older consumers keep working. `blocking` defaults to `true` for `critical` and `false` otherwise. `JDEX-RULE` findings also carry `jd_code`.
 
 The exit status follows from the buckets:
 
@@ -57,7 +57,7 @@ A page can suppress a finding about itself with an HTML comment. The id is case-
 | `frontmatter`, `okf_compliance`, `not_just_links`, `internal_links`, `relates_to`, `page_contract` | Always. The comment goes in the page the finding is about. `<!-- atlas-ignore: frontmatter -->` also silences `okf_compliance`. |
 | `schema_cue_claim`, `legacy_document`, `missing_gist`, `gist_parent`, `frame_members` | Only while `compile.allow_inline_ignores` is `true`, which is the default. Folder-scoped findings, such as `frame_members` on a folder, cannot be ignored because there is no page to hold the comment. |
 
-No other code, including every v0.15.0 upper-case code, can be ignored inline.
+No other code, including every upper-case code, can be ignored inline.
 
 ## Contract and stamp findings
 
@@ -152,7 +152,7 @@ Compile also refreshes the preferred recall index and git ignore entries. These 
 | `atlas_index_ignore_failed` | warning (non-blocking) | compile | The legacy `.atlas-index/` entry could not be written. | Add it yourself, or remove the legacy folder. |
 | `eligibility_manifest` | info | compile | The eligibility manifest under `.atlas/indexes/eligibility/` could not be written (`eligibility manifest not written: …`). Recall recomputes eligibility, so this is never fatal. | Check permissions on `.atlas/indexes/`. |
 
-## RAW-* evidence findings (v0.15.0 draft)
+## RAW-* evidence findings
 
 These codes run when the store has raw files or `capabilities.raw.enabled` is `true`. `RAW-MUTATED` also runs when every raw file has been deleted, because published history still binds. `atlas evidence verify` and `atlas evidence inspect` report the same codes. See [raw evidence](/atlas/concepts/raw-evidence/).
 
@@ -171,7 +171,7 @@ These codes run when the store has raw files or `capabilities.raw.enabled` is `t
 | `RAW-ORPHAN` | warning (non-blocking) | compile, evidence verify | No memory page has a `derived_from` edge to the capture. Or a `.raw.blob` is not referenced by any envelope in its folder. | Write a memory page that cites the capture, or accept the warning. |
 | `RAW-STAGED` | info | none | Listed in the contract's diagnostics table; the CLI has no code path that emits it. | Not applicable. |
 
-## SELECTOR-* provenance findings (v0.15.0 draft)
+## SELECTOR-* provenance findings
 
 These check every `relates_to` entry of kind `derived_from` that targets a `*.raw.md` envelope.
 
@@ -180,7 +180,7 @@ These check every `relates_to` entry of kind `derived_from` that targets a `*.ra
 | `SELECTOR-INVALID` | critical | compile, evidence verify | One of: a cross-store raw edge; the target envelope is missing or invalid; `target_hash` is missing or differs from `content_hash`; the representation is wrong or missing while a range is given; a range is inverted, out of bounds or half-given; a page range has no `extraction.page_map`; `heading` is not inside the range; or `quote_hash` does not match the selected lines. | Recompute the selector with `atlas evidence selector`. |
 | `SELECTOR-OVERLAP` | warning (non-blocking) | compile, evidence verify | Two edges on one page select overlapping lines of the same capture. | Merge the edges if they make the same claim. |
 
-## REDIRECT-* and LINK-INTO-INBOX (v0.15.0 draft)
+## REDIRECT-* and LINK-INTO-INBOX
 
 `.atlas/redirects.yaml` is validated on every compile. `atlas mv` refuses with the same codes (exit 3, or exit 4 for a malformed write).
 
@@ -194,7 +194,7 @@ These check every `relates_to` entry of kind `derived_from` that targets a `*.ra
 | `REDIRECT-CHAIN` | warning (non-blocking) | compile | A redirect needs more than one hop (`… needs N hops (flatten on next move)`). | Nothing. The next `atlas mv` flattens it. |
 | `LINK-INTO-INBOX` | critical | compile, mv | An `atlas://` reference from another store (or to another store) targets a `.01 Inbox` path. Or an active redirect publishes an inbox address. Or `mv` would move a page with inbound cross-store references into an inbox. Always checked. A referring page that is `sensitivity: restricted` in another store is counted but never named (`a withheld restricted page in another mesh store`). | Give the item a permanent JDex ID first. |
 
-## JDEX-* policy findings (v0.15.0 draft)
+## JDEX-* policy findings
 
 Compile emits at most one policy finding per store. They are evaluated in the order REGRESSION → REQUIRED → POLICY-UNKNOWN → PENDING. See [fleet policy](/atlas/concepts/fleet-policy/) and [policy unknown](/atlas/troubleshooting/policy-unknown/).
 
@@ -301,8 +301,8 @@ These appear in the `warnings`, `info` or `code` fields of recall, index, graph 
 
 | Code | Level | Emitted by | Meaning |
 |---|---|---|---|
-| `legacy_index_location` | warning | recall, graph | Reading a deprecated index under `.atlas-index/`. Rebuild with `atlas index build` to move it to `.atlas/indexes/`. Legacy support is removed after 0.14.x. |
-| `deprecated_command` | warning | `atlas recall index build` | Deprecated: use `atlas index build`. Removal after 0.14.x. |
+| `legacy_index_location` | warning | recall, graph | Reading a deprecated index under `.atlas-index/`. Rebuild with `atlas index build` to move it to `.atlas/indexes/`. Legacy support will be removed in a future release. |
+| `deprecated_command` | warning | `atlas recall index build` | Deprecated: use `atlas index build`. The alias will be removed in a future release. |
 | `engine_unavailable_here` | warning | `atlas index set` | The chosen engine is unavailable on this machine, so recall falls back (nanograph → bm25 → grep). |
 | `preferred_engine_ignored` | info | recall, `atlas index set` | A SCHEMA 2.0 recall profile is authoritative, so the preferred engine was not applied. |
 | `env_overrides` | info | `atlas index set/unset` | `ATLAS_RECALL_ENGINE` overrides `atlas-mesh.json` in this environment. |
