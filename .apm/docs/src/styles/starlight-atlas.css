@@ -162,14 +162,41 @@ h1#_top,
 	border-radius: var(--radius-sm);
 }
 
-/* Tables: quiet rules, muted header fill. */
+/* Tables: quiet surfaces, borders, and readable wrapping. */
 .sl-markdown-content table {
 	font-size: var(--text-small);
 	line-height: var(--leading-small);
+	background-color: var(--color-surface);
+	border: var(--border);
+	border-collapse: collapse;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+	padding: var(--space-2) var(--space-3);
+	border: var(--border);
 }
 
 .sl-markdown-content th {
 	background-color: var(--color-surface-raised);
+}
+
+.sl-markdown-content tbody tr:nth-child(even) {
+	background-color: var(--color-surface-raised);
+}
+
+@media (min-width: 40rem) {
+	.sl-markdown-content table {
+		display: table;
+		width: 100%;
+		table-layout: auto;
+	}
+
+	.sl-markdown-content th,
+	.sl-markdown-content td {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
 }
 
 /* Search matches get a soft selection fill; text stays in the text colour. */
