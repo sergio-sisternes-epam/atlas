@@ -1,0 +1,14 @@
+# Derived Atlas state: rebuilt by `atlas compile` / `atlas index build`, never committed.
+# (`atlas` also adds these to .git/info/exclude; listing them here keeps every clone clean.)
+/.atlas/indexes/
+/.atlas-index/
+/.atlas/policy/
+atlas-mesh.json.lock*
+
+# Local mount checkouts created by `atlas mount` / `atlas resolve`.
+/.atlas/github.com/
+
+# Editor and OS noise.
+.DS_Store
+*.swp
+__pycache__/

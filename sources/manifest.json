@@ -1,0 +1,2204 @@
+{
+  "manifest_version": 1,
+  "purpose": "Bidirectional Python <-> Rust <-> requirement <-> parity traceability for the Atlas v0.15.0 native CLI port.",
+  "source": {
+    "repository": "sergio-sisternes-epam/atlas",
+    "commit": "aa2177163476fce17dce9419290bd0ff9d484a04",
+    "branch": "feat/v0.15.0-rust-cli",
+    "pr_stack": [
+      {
+        "pr": 84,
+        "head": "feat/v0.15.0-sgmr-raw-and-jdex",
+        "base": "main",
+        "title": "SGM(R) raw primitive + JDex (store contract 0.14.0)"
+      },
+      {
+        "pr": 85,
+        "head": "feat/v0.15.0-astro-docs",
+        "base": "feat/v0.15.0-sgmr-raw-and-jdex",
+        "title": "Astro/Starlight documentation site"
+      },
+      {
+        "pr": 86,
+        "head": "feat/v0.15.0-rust-cli",
+        "base": "feat/v0.15.0-astro-docs",
+        "title": "experimental native Rust Atlas CLI (atlas-rs), parallel-run parity, release pipeline and docs"
+      }
+    ],
+    "package_version": "0.14.2"
+  },
+  "requirements": {
+    "R84-DV": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-W3": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-COMPAT": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-RAW": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-ADM": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-EVD": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-ISO": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-JDX": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-MV": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-JMIG": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R84-JARC": "requirements/pr84-sgmr-raw-and-jdex.md",
+    "R85-SITE": "requirements/pr85-astro-docs-site.md",
+    "R85-GUARD": "requirements/pr85-astro-docs-site.md",
+    "R85-DEPLOY": "requirements/pr85-astro-docs-site.md",
+    "R85-HYG": "requirements/pr85-astro-docs-site.md",
+    "R86-COEX": "requirements/pr86-rust-cli-coexistence-and-release.md",
+    "R86-PAR": "requirements/pr86-rust-cli-coexistence-and-release.md",
+    "R86-CI": "requirements/pr86-rust-cli-coexistence-and-release.md",
+    "R86-REL": "requirements/pr86-rust-cli-coexistence-and-release.md",
+    "R86-INST": "requirements/pr86-rust-cli-coexistence-and-release.md",
+    "R86-VER": "requirements/pr86-rust-cli-coexistence-and-release.md",
+    "R86-PRIV": "requirements/pr86-rust-cli-coexistence-and-release.md"
+  },
+  "commands": [
+    {
+      "command": "atlas validate",
+      "click": "scripts/atlas_cli/cli.py:36",
+      "python": [
+        "scripts/atlas_cli/commands/validate.py:1108 run"
+      ],
+      "rust": "rust/src/commands/validate.rs:54 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:39",
+      "parity_cases": 27,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-RAW",
+        "R84-ISO",
+        "R84-JDX",
+        "R84-COMPAT"
+      ]
+    },
+    {
+      "command": "atlas compile",
+      "click": "scripts/atlas_cli/cli.py:85",
+      "python": [
+        "scripts/atlas_cli/commands/validate.py:1108 run"
+      ],
+      "rust": "rust/src/commands/validate.rs:54 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:39",
+      "parity_cases": 19,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-RAW",
+        "R84-ISO",
+        "R84-JDX",
+        "R84-COMPAT"
+      ]
+    },
+    {
+      "command": "atlas id",
+      "click": "scripts/atlas_cli/cli.py:134",
+      "python": [
+        "scripts/atlas_cli/commands/idcmd.py:9 run"
+      ],
+      "rust": "rust/src/commands/idcmd.rs:8 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:40",
+      "parity_cases": 5,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas auth",
+      "click": "scripts/atlas_cli/cli.py:142",
+      "python": [
+        "scripts/atlas_cli/commands/authcmd.py:11 run"
+      ],
+      "rust": "rust/src/commands/authcmd.rs:12 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:41",
+      "parity_cases": 7,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas mount",
+      "click": "scripts/atlas_cli/cli.py:153",
+      "python": [
+        "scripts/atlas_cli/commands/mount.py:39 run"
+      ],
+      "rust": "rust/src/commands/mount.rs:25 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:42",
+      "parity_cases": 7,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas resolve",
+      "click": "scripts/atlas_cli/cli.py:172",
+      "python": [
+        "scripts/atlas_cli/commands/resolve.py:19 run"
+      ],
+      "rust": "rust/src/commands/resolve.rs:21 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:43",
+      "parity_cases": 5,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas init",
+      "click": "scripts/atlas_cli/cli.py:181",
+      "python": [
+        "scripts/atlas_cli/commands/init.py:100 run"
+      ],
+      "rust": "rust/src/commands/init.rs:116 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:44",
+      "parity_cases": 7,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas store init",
+      "click": "scripts/atlas_cli/cli.py:206",
+      "python": [
+        "scripts/atlas_cli/commands/storecmd.py:87 run_init"
+      ],
+      "rust": "rust/src/commands/storecmd.rs:89 run_init",
+      "rust_dispatch": "rust/src/commands/mod.rs:45",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas store rehost",
+      "click": "scripts/atlas_cli/cli.py:235",
+      "python": [
+        "scripts/atlas_cli/commands/storecmd.py:111 run_rehost"
+      ],
+      "rust": "rust/src/commands/storecmd.rs:133 run_rehost",
+      "rust_dispatch": "rust/src/commands/mod.rs:46",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas migrate",
+      "click": "scripts/atlas_cli/cli.py:261",
+      "python": [
+        "scripts/atlas_cli/commands/migrate.py:12 run"
+      ],
+      "rust": "rust/src/commands/migrate.rs:53 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:47",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas memory-migrate",
+      "click": "scripts/atlas_cli/cli.py:280",
+      "python": [
+        "scripts/atlas_cli/commands/memory_migrate.py:620 run"
+      ],
+      "rust": "rust/src/commands/memory_migrate.rs:45 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:48",
+      "parity_cases": 5,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas promote",
+      "click": "scripts/atlas_cli/cli.py:311",
+      "python": [
+        "scripts/atlas_cli/commands/promote.py:113 run"
+      ],
+      "rust": "rust/src/commands/promote.rs:147 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:49",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas schema new",
+      "click": "scripts/atlas_cli/cli.py:345",
+      "python": [
+        "scripts/atlas_cli/commands/schema_cmd.py:60 run_new"
+      ],
+      "rust": "rust/src/commands/schema_cmd.rs:106 run_new",
+      "rust_dispatch": "rust/src/commands/mod.rs:50",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas schema install",
+      "click": "scripts/atlas_cli/cli.py:355",
+      "python": [
+        "scripts/atlas_cli/commands/schema_cmd.py:141 run_install"
+      ],
+      "rust": "rust/src/commands/schema_cmd.rs:201 run_install",
+      "rust_dispatch": "rust/src/commands/mod.rs:51",
+      "parity_cases": 5,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas schema uninstall",
+      "click": "scripts/atlas_cli/cli.py:365",
+      "python": [
+        "scripts/atlas_cli/commands/schema_cmd.py:270 run_uninstall"
+      ],
+      "rust": "rust/src/commands/schema_cmd.rs:344 run_uninstall",
+      "rust_dispatch": "rust/src/commands/mod.rs:52",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas schema memory-rung",
+      "click": "scripts/atlas_cli/cli.py:374",
+      "python": [
+        "scripts/atlas_cli/commands/schema_cmd.py:402 run_memory_rung"
+      ],
+      "rust": "rust/src/commands/schema_cmd.rs:514 run_memory_rung",
+      "rust_dispatch": "rust/src/commands/mod.rs:53",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas schema upgrade",
+      "click": "scripts/atlas_cli/cli.py:389",
+      "python": [
+        "scripts/atlas_cli/commands/schema_cmd.py:477 run_upgrade"
+      ],
+      "rust": "rust/src/commands/schema_cmd.rs:573 run_upgrade",
+      "rust_dispatch": "rust/src/commands/mod.rs:54",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall run",
+      "click": "scripts/atlas_cli/cli.py:414",
+      "python": [
+        "scripts/atlas_cli/commands/search.py:639 run_scoped"
+      ],
+      "rust": "rust/src/commands/search.rs:825 run_scoped",
+      "rust_dispatch": "rust/src/commands/mod.rs:55",
+      "parity_cases": 25,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-ISO"
+      ]
+    },
+    {
+      "command": "atlas recall profiles",
+      "click": "scripts/atlas_cli/cli.py:483",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:100 run_profiles"
+      ],
+      "rust": "rust/src/commands/recall.rs:145 run_profiles",
+      "rust_dispatch": "rust/src/commands/mod.rs:56",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall show",
+      "click": "scripts/atlas_cli/cli.py:490",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:144 run_show"
+      ],
+      "rust": "rust/src/commands/recall.rs:201 run_show",
+      "rust_dispatch": "rust/src/commands/mod.rs:57",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall status",
+      "click": "scripts/atlas_cli/cli.py:497",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:174 run_status"
+      ],
+      "rust": "rust/src/commands/recall.rs:241 run_status",
+      "rust_dispatch": "rust/src/commands/mod.rs:58",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall validate",
+      "click": "scripts/atlas_cli/cli.py:504",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:226 run_validate"
+      ],
+      "rust": "rust/src/commands/recall.rs:333 run_validate",
+      "rust_dispatch": "rust/src/commands/mod.rs:59",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall activate",
+      "click": "scripts/atlas_cli/cli.py:512",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:278 run_activate"
+      ],
+      "rust": "rust/src/commands/recall.rs:406 run_activate",
+      "rust_dispatch": "rust/src/commands/mod.rs:60",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall disable",
+      "click": "scripts/atlas_cli/cli.py:520",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:310 run_disable"
+      ],
+      "rust": "rust/src/commands/recall.rs:436 run_disable",
+      "rust_dispatch": "rust/src/commands/mod.rs:61",
+      "parity_cases": 1,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas recall index build",
+      "click": "scripts/atlas_cli/cli.py:532",
+      "python": [
+        "scripts/atlas_cli/commands/recall.py:335 run_index_build"
+      ],
+      "rust": "rust/src/commands/recall.rs:462 run_index_build",
+      "rust_dispatch": "rust/src/commands/mod.rs:62",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-ISO"
+      ]
+    },
+    {
+      "command": "atlas index set",
+      "click": "scripts/atlas_cli/cli.py:549",
+      "python": [
+        "scripts/atlas_cli/commands/index.py:592 run_set"
+      ],
+      "rust": "rust/src/commands/index.rs:958 run_set",
+      "rust_dispatch": "rust/src/commands/mod.rs:63",
+      "parity_cases": 6,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas index unset",
+      "click": "scripts/atlas_cli/cli.py:561",
+      "python": [
+        "scripts/atlas_cli/commands/index.py:601 run_unset"
+      ],
+      "rust": "rust/src/commands/index.rs:983 run_unset",
+      "rust_dispatch": "rust/src/commands/mod.rs:64",
+      "parity_cases": 1,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas index show",
+      "click": "scripts/atlas_cli/cli.py:571",
+      "python": [
+        "scripts/atlas_cli/commands/index.py:678 run_show"
+      ],
+      "rust": "rust/src/commands/index.rs:1127 run_show",
+      "rust_dispatch": "rust/src/commands/mod.rs:65",
+      "parity_cases": 6,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas index status",
+      "click": "scripts/atlas_cli/cli.py:580",
+      "python": [
+        "scripts/atlas_cli/commands/index.py:728 run_status"
+      ],
+      "rust": "rust/src/commands/index.rs:1270 run_status",
+      "rust_dispatch": "rust/src/commands/mod.rs:66",
+      "parity_cases": 5,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas index build",
+      "click": "scripts/atlas_cli/cli.py:588",
+      "python": [
+        "scripts/atlas_cli/commands/index.py:434 run_build"
+      ],
+      "rust": "rust/src/commands/index.rs:750 run_build",
+      "rust_dispatch": "rust/src/commands/mod.rs:67",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-ISO"
+      ]
+    },
+    {
+      "command": "atlas graph nodes",
+      "click": "scripts/atlas_cli/cli.py:609",
+      "python": [
+        "scripts/atlas_cli/commands/graph.py:112 run_nodes"
+      ],
+      "rust": "rust/src/commands/graph.rs:165 run_nodes",
+      "rust_dispatch": "rust/src/commands/mod.rs:68",
+      "parity_cases": 5,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas graph edges",
+      "click": "scripts/atlas_cli/cli.py:633",
+      "python": [
+        "scripts/atlas_cli/commands/graph.py:141 run_edges"
+      ],
+      "rust": "rust/src/commands/graph.rs:188 run_edges",
+      "rust_dispatch": "rust/src/commands/mod.rs:69",
+      "parity_cases": 6,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas graph neighbours",
+      "click": "scripts/atlas_cli/cli.py:660",
+      "python": [
+        "scripts/atlas_cli/commands/graph.py:169 run_neighbours"
+      ],
+      "rust": "rust/src/commands/graph.rs:232 run_neighbours",
+      "rust_dispatch": "rust/src/commands/mod.rs:70",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas graph drivers",
+      "click": "scripts/atlas_cli/cli.py:707",
+      "python": [
+        "scripts/atlas_cli/commands/graph.py:274 run_drivers"
+      ],
+      "rust": "rust/src/commands/graph.rs:389 run_drivers",
+      "rust_dispatch": "rust/src/commands/mod.rs:71",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas graph export",
+      "click": "scripts/atlas_cli/cli.py:715",
+      "python": [
+        "scripts/atlas_cli/commands/graph.py:246 run_export"
+      ],
+      "rust": "rust/src/commands/graph.rs:355 run_export",
+      "rust_dispatch": "rust/src/commands/mod.rs:72",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR"
+      ]
+    },
+    {
+      "command": "atlas ingest",
+      "click": "scripts/atlas_cli/cli.py:732",
+      "python": [
+        "scripts/atlas_cli/commands/ingest.py:272 run"
+      ],
+      "rust": "rust/src/commands/ingest.rs:655 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:73",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-ADM",
+        "R84-RAW"
+      ]
+    },
+    {
+      "command": "atlas evidence show",
+      "click": "scripts/atlas_cli/cli.py:777",
+      "python": [
+        "scripts/atlas_cli/commands/evidence.py:124 show"
+      ],
+      "rust": "rust/src/commands/evidence.rs:208 show",
+      "rust_dispatch": "rust/src/commands/mod.rs:74",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-EVD"
+      ]
+    },
+    {
+      "command": "atlas evidence selector",
+      "click": "scripts/atlas_cli/cli.py:788",
+      "python": [
+        "scripts/atlas_cli/commands/evidence.py:256 selector"
+      ],
+      "rust": "rust/src/commands/evidence.rs:428 selector",
+      "rust_dispatch": "rust/src/commands/mod.rs:75",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-EVD"
+      ]
+    },
+    {
+      "command": "atlas evidence inspect",
+      "click": "scripts/atlas_cli/cli.py:800",
+      "python": [
+        "scripts/atlas_cli/commands/evidence.py:336 inspect"
+      ],
+      "rust": "rust/src/commands/evidence.rs:583 inspect",
+      "rust_dispatch": "rust/src/commands/mod.rs:76",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-EVD"
+      ]
+    },
+    {
+      "command": "atlas evidence verify",
+      "click": "scripts/atlas_cli/cli.py:810",
+      "python": [
+        "scripts/atlas_cli/commands/evidence.py:425 verify"
+      ],
+      "rust": "rust/src/commands/evidence.rs:757 verify",
+      "rust_dispatch": "rust/src/commands/mod.rs:77",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-EVD"
+      ]
+    },
+    {
+      "command": "atlas mv",
+      "click": "scripts/atlas_cli/cli.py:820",
+      "python": [
+        "scripts/atlas_cli/commands/mv.py:467 run"
+      ],
+      "rust": "rust/src/commands/mv.rs:1007 run",
+      "rust_dispatch": "rust/src/commands/mod.rs:78",
+      "parity_cases": 7,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-MV"
+      ]
+    },
+    {
+      "command": "atlas jdex migrate",
+      "click": "scripts/atlas_cli/cli.py:841",
+      "python": [
+        "scripts/atlas_cli/commands/jdex_cmd.py:742 migrate_rollback",
+        "scripts/atlas_cli/commands/jdex_cmd.py:390 migrate_apply",
+        "scripts/atlas_cli/commands/jdex_cmd.py:652 migrate_publish",
+        "scripts/atlas_cli/commands/jdex_cmd.py:334 migrate_dry_run"
+      ],
+      "rust": "rust/src/commands/jdex_cmd.rs:615 migrate",
+      "rust_dispatch": "rust/src/commands/mod.rs:79",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-JMIG"
+      ]
+    },
+    {
+      "command": "atlas jdex compliance",
+      "click": "scripts/atlas_cli/cli.py:871",
+      "python": [
+        "scripts/atlas_cli/commands/jdex_cmd.py:982 compliance"
+      ],
+      "rust": "rust/src/commands/jdex_cmd.rs:893 compliance",
+      "rust_dispatch": "rust/src/commands/mod.rs:80",
+      "parity_cases": 2,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-JDX"
+      ]
+    },
+    {
+      "command": "atlas jdex check",
+      "click": "scripts/atlas_cli/cli.py:885",
+      "python": [
+        "scripts/atlas_cli/commands/jdex_cmd.py:1069 check"
+      ],
+      "rust": "rust/src/commands/jdex_cmd.rs:1069 check",
+      "rust_dispatch": "rust/src/commands/mod.rs:81",
+      "parity_cases": 3,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-JDX"
+      ]
+    },
+    {
+      "command": "atlas jdex verify",
+      "click": "scripts/atlas_cli/cli.py:895",
+      "python": [
+        "scripts/atlas_cli/commands/jdex_cmd.py:1087 verify"
+      ],
+      "rust": "rust/src/commands/jdex_cmd.rs:1117 verify",
+      "rust_dispatch": "rust/src/commands/mod.rs:82",
+      "parity_cases": 1,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-JMIG"
+      ]
+    },
+    {
+      "command": "atlas jdex archive",
+      "click": "scripts/atlas_cli/cli.py:904",
+      "python": [
+        "scripts/atlas_cli/commands/jdex_cmd.py:1264 archive"
+      ],
+      "rust": "rust/src/commands/jdex_cmd.rs:1186 archive",
+      "rust_dispatch": "rust/src/commands/mod.rs:83",
+      "parity_cases": 4,
+      "parity_help_cases": 1,
+      "requirements": [
+        "R86-COEX",
+        "R86-PAR",
+        "R84-JARC"
+      ]
+    }
+  ],
+  "modules": [
+    {
+      "python": "scripts/atlas_cli/core/auth.py",
+      "python_lines": 139,
+      "rust": "rust/src/core/auth.rs",
+      "rust_lines": 126,
+      "shared_entry_points": [
+        "env_token (py:71 rs:59)",
+        "gh_token (py:88 rs:78)",
+        "interactive_login (py:100 rs:88)",
+        "resolve_auth (py:112 rs:99)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 4
+    },
+    {
+      "python": "scripts/atlas_cli/core/authstore.py",
+      "python_lines": 79,
+      "rust": "rust/src/core/authstore.rs",
+      "rust_lines": 159,
+      "shared_entry_points": [
+        "auth_path (py:13 rs:32)",
+        "load (py:19 rs:41)",
+        "save (py:34 rs:73)",
+        "upsert_host (py:41 rs:101)",
+        "lookup (py:52 rs:124)",
+        "remove_host (py:70 rs:147)"
+      ],
+      "shared_public_names": 6,
+      "python_public_functions": 6
+    },
+    {
+      "python": "scripts/atlas_cli/core/capabilities.py",
+      "python_lines": 179,
+      "rust": "rust/src/core/capabilities.rs",
+      "rust_lines": 252,
+      "shared_entry_points": [
+        "contract_path (py:61 rs:64)",
+        "locked_contract (py:66 rs:73)",
+        "contract_codes (py:75 rs:87)",
+        "finding (py:89 rs:113)",
+        "has_capabilities (py:115 rs:139)",
+        "effective (py:119 rs:156)"
+      ],
+      "shared_public_names": 10,
+      "python_public_functions": 10
+    },
+    {
+      "python": "scripts/atlas_cli/core/claimtext.py",
+      "python_lines": 503,
+      "rust": "rust/src/core/claimtext.rs",
+      "rust_lines": 643,
+      "shared_entry_points": [
+        "normalise_claim_text (py:308 rs:421)",
+        "normalised_contains (py:324 rs:437)",
+        "is_navigation_line (py:365 rs:454)",
+        "navigation_only_lines (py:411 rs:516)",
+        "evidence_text (py:479 rs:584)"
+      ],
+      "shared_public_names": 5,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/core/compile_v015.py",
+      "python_lines": 236,
+      "rust": "rust/src/core/compile_v015.rs",
+      "rust_lines": 338,
+      "shared_entry_points": [
+        "mesh_context (py:45 rs:46)",
+        "link_findings (py:63 rs:69)",
+        "run (py:136 rs:167)",
+        "write_eligibility (py:228 rs:301)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 4
+    },
+    {
+      "python": "scripts/atlas_cli/core/driver_overlay.py",
+      "python_lines": 252,
+      "rust": "rust/src/core/driver_overlay.rs",
+      "rust_lines": 248,
+      "shared_entry_points": [
+        "normalise_machine (py:52 rs:76)",
+        "current_platform (py:85 rs:101)",
+        "platform_label (py:91 rs:106)",
+        "describe_all (py:245 rs:179)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 9
+    },
+    {
+      "python": "scripts/atlas_cli/core/eligibility.py",
+      "python_lines": 361,
+      "rust": "rust/src/core/eligibility.rs",
+      "rust_lines": 559,
+      "shared_entry_points": [
+        "compute (py:153 rs:256)",
+        "digest (py:261 rs:393)",
+        "allowed_paths (py:266 rs:406)",
+        "manifest_path (py:283 rs:443)",
+        "write (py:296 rs:465)",
+        "read (py:310 rs:475)"
+      ],
+      "shared_public_names": 8,
+      "python_public_functions": 8
+    },
+    {
+      "python": "scripts/atlas_cli/core/engine_preference.py",
+      "python_lines": 377,
+      "rust": "rust/src/core/engine_preference.rs",
+      "rust_lines": 553,
+      "shared_entry_points": [
+        "allowed_text (py:77 rs:104)",
+        "schema_default (py:88 rs:124)",
+        "resolve_engine (py:94 rs:141)",
+        "fallback_note (py:138 rs:208)",
+        "failure_note (py:147 rs:216)",
+        "effective_engine (py:151 rs:221)"
+      ],
+      "shared_public_names": 10,
+      "python_public_functions": 10
+    },
+    {
+      "python": "scripts/atlas_cli/core/fleet_policy.py",
+      "python_lines": 618,
+      "rust": "rust/src/core/fleet_policy.rs",
+      "rust_lines": 1100,
+      "shared_entry_points": [
+        "parse_instant (py:54 rs:77)",
+        "parse_now (py:64 rs:92)",
+        "resolve_binding (py:111 rs:208)",
+        "validate_document (py:199 rs:357)",
+        "load_state (py:435 rs:695)",
+        "migration_evidence (py:507 rs:806)"
+      ],
+      "shared_public_names": 9,
+      "python_public_functions": 9
+    },
+    {
+      "python": "scripts/atlas_cli/core/frontmatter.py",
+      "python_lines": 224,
+      "rust": "rust/src/core/frontmatter.rs",
+      "rust_lines": 314,
+      "shared_entry_points": [
+        "split_fm (py:25 rs:88)",
+        "split_fm_v2 (py:123 rs:216)",
+        "read_page (py:202 rs:243)",
+        "leftover_prose (py:212 rs:256)",
+        "is_just_links (py:222 rs:267)"
+      ],
+      "shared_public_names": 5,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/core/gitcmd.py",
+      "python_lines": 137,
+      "rust": "rust/src/core/gitcmd.rs",
+      "rust_lines": 380,
+      "shared_entry_points": [
+        "git (py:22 rs:155)",
+        "out (py:41 rs:188)",
+        "is_repo (py:45 rs:193)",
+        "head_commit (py:59 rs:214)",
+        "head_tree (py:66 rs:221)",
+        "git_dir (py:73 rs:228)"
+      ],
+      "shared_public_names": 12,
+      "python_public_functions": 12
+    },
+    {
+      "python": "scripts/atlas_cli/core/github_driver.py",
+      "python_lines": 155,
+      "rust": "rust/src/core/github_driver.rs",
+      "rust_lines": 207,
+      "shared_entry_points": [
+        "github_hostname (py:16 rs:12)",
+        "host_is_github (py:28 rs:28)",
+        "ruleset_targets_branch (py:33 rs:37)",
+        "ruleset_payload (py:41 rs:53)",
+        "protect_atlas_branch (py:70 rs:94)"
+      ],
+      "shared_public_names": 5,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/core/gitops.py",
+      "python_lines": 827,
+      "rust": "rust/src/core/gitops.rs",
+      "rust_lines": 1099,
+      "shared_entry_points": [
+        "has_git (py:21 rs:23)",
+        "run_git (py:25 rs:63)",
+        "git_root (py:49 rs:67)",
+        "is_dirty (py:56 rs:75)",
+        "current_branch (py:61 rs:80)",
+        "is_empty_repository (py:69 rs:90)"
+      ],
+      "shared_public_names": 28,
+      "python_public_functions": 28
+    },
+    {
+      "python": "scripts/atlas_cli/core/graph.py",
+      "python_lines": 623,
+      "rust": "rust/src/core/graph.rs",
+      "rust_lines": 1034,
+      "shared_entry_points": [
+        "load_source (py:48 rs:80)",
+        "relation_vocabulary (py:100 rs:166)",
+        "normalise_text (py:111 rs:186)",
+        "scalar_fields (py:124 rs:196)",
+        "parse_where (py:133 rs:208)",
+        "where_matches (py:146 rs:229)"
+      ],
+      "shared_public_names": 22,
+      "python_public_functions": 22
+    },
+    {
+      "python": "scripts/atlas_cli/core/identity.py",
+      "python_lines": 94,
+      "rust": "rust/src/core/identity.rs",
+      "rust_lines": 227,
+      "shared_entry_points": [
+        "normalise (py:20 rs:106)",
+        "parse_pointer (py:24 rs:110)",
+        "fold_host (py:66 rs:166)"
+      ],
+      "shared_public_names": 3,
+      "python_public_functions": 3
+    },
+    {
+      "python": "scripts/atlas_cli/core/ignore_guard.py",
+      "python_lines": 349,
+      "rust": "rust/src/core/ignore_guard.rs",
+      "rust_lines": 533,
+      "shared_entry_points": [
+        "is_warning (py:83 rs:108)",
+        "guard_index (py:220 rs:359)",
+        "guard_indexes (py:234 rs:370)",
+        "ensure_mesh_lock_ignored (py:263 rs:392)",
+        "ensure_index_ignored (py:308 rs:463)",
+        "ensure_indexes_ignored (py:317 rs:468)"
+      ],
+      "shared_public_names": 7,
+      "python_public_functions": 7
+    },
+    {
+      "python": "scripts/atlas_cli/core/index_location.py",
+      "python_lines": 481,
+      "rust": "rust/src/core/index_location.rs",
+      "rust_lines": 659,
+      "shared_entry_points": [
+        "require_directory (py:95 rs:95)",
+        "clear_cache (py:121 rs:149)",
+        "safe_id_path (py:125 rs:154)",
+        "mesh_match (py:160 rs:219)",
+        "mounted_store_at_or_above (py:215 rs:284)",
+        "is_store (py:228 rs:295)"
+      ],
+      "shared_public_names": 18,
+      "python_public_functions": 18
+    },
+    {
+      "python": "scripts/atlas_cli/core/index_publish.py",
+      "python_lines": 226,
+      "rust": "rust/src/core/index_publish.rs",
+      "rust_lines": 340,
+      "shared_entry_points": [
+        "new_name (py:56 rs:72)",
+        "fsync_path (py:60 rs:77)",
+        "fsync_tree (py:79 rs:97)",
+        "write_json_atomic (py:88 rs:117)",
+        "publish_dir (py:107 rs:146)",
+        "clean_temp (py:115 rs:164)"
+      ],
+      "shared_public_names": 12,
+      "python_public_functions": 12
+    },
+    {
+      "python": "scripts/atlas_cli/core/jdex.py",
+      "python_lines": 593,
+      "rust": "rust/src/core/jdex.rs",
+      "rust_lines": 1150,
+      "shared_entry_points": [
+        "extract_index_block (py:94 rs:141)",
+        "parse_registry_text (py:118 rs:249)",
+        "registry_rel (py:166 rs:329)",
+        "registry_path (py:170 rs:334)",
+        "load_registry (py:177 rs:344)",
+        "system_root (py:198 rs:385)"
+      ],
+      "shared_public_names": 21,
+      "python_public_functions": 21
+    },
+    {
+      "python": "scripts/atlas_cli/core/jsonutil.py",
+      "python_lines": 49,
+      "rust": "rust/src/core/jsonutil.rs",
+      "rust_lines": 219,
+      "shared_entry_points": [
+        "loads_strict (py:35 rs:86)",
+        "load_strict (py:44 rs:171)"
+      ],
+      "shared_public_names": 2,
+      "python_public_functions": 3
+    },
+    {
+      "python": "scripts/atlas_cli/core/markdown_links.py",
+      "python_lines": 71,
+      "rust": "rust/src/core/markdown_links.rs",
+      "rust_lines": 154,
+      "shared_entry_points": [
+        "reference_destinations (py:14 rs:49)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/core/mesh.py",
+      "python_lines": 225,
+      "rust": "rust/src/core/mesh.rs",
+      "rust_lines": 367,
+      "shared_entry_points": [
+        "discover_fragments (py:21 rs:51)",
+        "validate_entry (py:80 rs:140)",
+        "consolidate (py:103 rs:179)"
+      ],
+      "shared_public_names": 3,
+      "python_public_functions": 3
+    },
+    {
+      "python": "scripts/atlas_cli/core/mesh_recall.py",
+      "python_lines": 394,
+      "rust": "rust/src/core/mesh_recall.rs",
+      "rust_lines": 589,
+      "shared_entry_points": [
+        "parse_rrf_k (py:82 rs:56)",
+        "resolve_settings (py:96 rs:70)",
+        "tier_of (py:165 rs:154)",
+        "fuse (py:170 rs:180)",
+        "withhold (py:228 rs:283)",
+        "store_search (py:233 rs:288)"
+      ],
+      "shared_public_names": 8,
+      "python_public_functions": 8
+    },
+    {
+      "python": "scripts/atlas_cli/core/mesh_scope.py",
+      "python_lines": 876,
+      "rust": "rust/src/core/mesh_scope.rs",
+      "rust_lines": 1366,
+      "shared_entry_points": [
+        "encode_path (py:183 rs:263)",
+        "decode_path (py:197 rs:302)",
+        "node_id (py:202 rs:311)",
+        "parse_node_id (py:210 rs:325)",
+        "is_host_shaped (py:235 rs:349)",
+        "mesh_hosts (py:241 rs:355)"
+      ],
+      "shared_public_names": 15,
+      "python_public_functions": 15
+    },
+    {
+      "python": "scripts/atlas_cli/core/meshfile.py",
+      "python_lines": 592,
+      "rust": "rust/src/core/meshfile.rs",
+      "rust_lines": 1365,
+      "shared_entry_points": [
+        "find_project_root (py:121 rs:313)",
+        "mesh_path (py:129 rs:323)",
+        "load (py:133 rs:331)",
+        "load_for_location (py:147 rs:346)",
+        "strip_recall (py:182 rs:383)",
+        "recall_block_errors (py:194 rs:411)"
+      ],
+      "shared_public_names": 23,
+      "python_public_functions": 24
+    },
+    {
+      "python": "scripts/atlas_cli/core/overlay.py",
+      "python_lines": 545,
+      "rust": "rust/src/core/overlay.rs",
+      "rust_lines": 719,
+      "shared_entry_points": [
+        "extension_key (py:58 rs:66)",
+        "overlay_dir (py:75 rs:78)",
+        "overlay_path (py:79 rs:82)",
+        "receipt_path (py:83 rs:86)",
+        "validate_id (py:87 rs:90)",
+        "validate_type_name (py:93 rs:97)"
+      ],
+      "shared_public_names": 21,
+      "python_public_functions": 21
+    },
+    {
+      "python": "scripts/atlas_cli/core/owned_lock.py",
+      "python_lines": 379,
+      "rust": "rust/src/core/owned_lock.rs",
+      "rust_lines": 553,
+      "shared_entry_points": [],
+      "shared_public_names": 0,
+      "python_public_functions": 0
+    },
+    {
+      "python": "scripts/atlas_cli/core/paths.py",
+      "python_lines": 300,
+      "rust": "rust/src/core/paths.rs",
+      "rust_lines": 449,
+      "shared_entry_points": [
+        "store_root (py:26 rs:146)",
+        "has_contract_file (py:32 rs:153)",
+        "skipping_symlinks (py:47 rs:162)",
+        "mesh_walks (py:59 rs:168)",
+        "is_symlink_entry (py:76 rs:177)",
+        "mesh_symlink (py:84 rs:183)"
+      ],
+      "shared_public_names": 18,
+      "python_public_functions": 18
+    },
+    {
+      "python": "scripts/atlas_cli/core/projection.py",
+      "python_lines": 369,
+      "rust": "rust/src/core/projection.rs",
+      "rust_lines": 521,
+      "shared_entry_points": [
+        "eligible_paths (py:77 rs:111)",
+        "projection_inputs (py:122 rs:169)",
+        "inputs_digest (py:179 rs:227)",
+        "cheap_fingerprint (py:184 rs:249)",
+        "content_digest (py:232 rs:295)",
+        "normalise_target (py:253 rs:316)"
+      ],
+      "shared_public_names": 11,
+      "python_public_functions": 11
+    },
+    {
+      "python": "scripts/atlas_cli/core/provenance.py",
+      "python_lines": 287,
+      "rust": "rust/src/core/provenance.rs",
+      "rust_lines": 496,
+      "shared_entry_points": [
+        "page_meta (py:38 rs:48)",
+        "resolve_target (py:53 rs:69)",
+        "raw_edges (py:71 rs:90)",
+        "line_range (py:128 rs:171)",
+        "selected_bytes (py:186 rs:265)",
+        "validate_selector (py:192 rs:278)"
+      ],
+      "shared_public_names": 7,
+      "python_public_functions": 7
+    },
+    {
+      "python": "scripts/atlas_cli/core/raw.py",
+      "python_lines": 895,
+      "rust": "rust/src/core/raw.rs",
+      "rust_lines": 1691,
+      "shared_entry_points": [
+        "load_yaml (py:107 rs:94)",
+        "sha256_hex (py:134 rs:148)",
+        "sha256_tag (py:138 rs:152)",
+        "split_envelope (py:142 rs:170)",
+        "parse_envelope (py:161 rs:187)",
+        "unsafe_path (py:181 rs:225)"
+      ],
+      "shared_public_names": 25,
+      "python_public_functions": 25
+    },
+    {
+      "python": "scripts/atlas_cli/core/recall.py",
+      "python_lines": 342,
+      "rust": "rust/src/core/recall.rs",
+      "rust_lines": 528,
+      "shared_entry_points": [
+        "run_recall (py:88 rs:160)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 2
+    },
+    {
+      "python": "scripts/atlas_cli/core/recall_config.py",
+      "python_lines": 326,
+      "rust": "rust/src/core/recall_config.rs",
+      "rust_lines": 418,
+      "shared_entry_points": [
+        "validate_against (py:123 rs:121)",
+        "fts5_available (py:137 rs:128)",
+        "driver_supported (py:150 rs:136)",
+        "default_recall_block (py:161 rs:154)",
+        "list_profiles (py:200 rs:200)",
+        "resolve_profile (py:214 rs:218)"
+      ],
+      "shared_public_names": 12,
+      "python_public_functions": 13
+    },
+    {
+      "python": "scripts/atlas_cli/core/recall_index.py",
+      "python_lines": 588,
+      "rust": "rust/src/core/recall_index.rs",
+      "rust_lines": 871,
+      "shared_entry_points": [
+        "index_root (py:47 rs:104)",
+        "legacy_root (py:51 rs:108)",
+        "current_pointer (py:59 rs:114)",
+        "has_new_index (py:86 rs:147)",
+        "load_current (py:134 rs:225)",
+        "active_generation (py:142 rs:233)"
+      ],
+      "shared_public_names": 17,
+      "python_public_functions": 17
+    },
+    {
+      "python": "scripts/atlas_cli/core/receipts.py",
+      "python_lines": 121,
+      "rust": "rust/src/core/receipts.rs",
+      "rust_lines": 263,
+      "shared_entry_points": [
+        "jcs (py:24 rs:19)",
+        "signed_bytes (py:51 rs:47)",
+        "schema (py:61 rs:59)",
+        "schema_errors (py:66 rs:66)",
+        "verify_signature (py:73 rs:137)",
+        "fingerprint (py:112 rs:214)"
+      ],
+      "shared_public_names": 6,
+      "python_public_functions": 6
+    },
+    {
+      "python": "scripts/atlas_cli/core/redirects.py",
+      "python_lines": 245,
+      "rust": "rust/src/core/redirects.rs",
+      "rust_lines": 548,
+      "shared_entry_points": [
+        "is_inbox_path (py:38 rs:73)",
+        "path_problem (py:42 rs:77)",
+        "load (py:60 rs:124)",
+        "dump (py:83 rs:203)",
+        "save (py:93 rs:236)",
+        "resolve (py:121 rs:291)"
+      ],
+      "shared_public_names": 9,
+      "python_public_functions": 9
+    },
+    {
+      "python": "scripts/atlas_cli/core/retrieve.py",
+      "python_lines": 138,
+      "rust": "rust/src/core/retrieve.rs",
+      "rust_lines": 236,
+      "shared_entry_points": [
+        "is_exit_value (py:14 rs:15)",
+        "is_exit_page (py:18 rs:21)",
+        "is_visible (py:23 rs:25)",
+        "build_incoming (py:31 rs:40)",
+        "adjacent (py:43 rs:60)",
+        "neighbourhood (py:62 rs:91)"
+      ],
+      "shared_public_names": 7,
+      "python_public_functions": 7
+    },
+    {
+      "python": "scripts/atlas_cli/core/schema.py",
+      "python_lines": 458,
+      "rust": "rust/src/core/schema.rs",
+      "rust_lines": 534,
+      "shared_entry_points": [
+        "find_contract_path (py:47 rs:64)",
+        "contract_filename (py:92 rs:108)",
+        "load_schema (py:97 rs:115)",
+        "is_unstamped_full_beta2_init (py:144 rs:139)",
+        "compute_stamp_shape (py:161 rs:154)",
+        "required_root_fields (py:238 rs:221)"
+      ],
+      "shared_public_names": 18,
+      "python_public_functions": 18
+    },
+    {
+      "python": "scripts/atlas_cli/core/schema_upgrade.py",
+      "python_lines": 289,
+      "rust": "rust/src/core/schema_upgrade.rs",
+      "rust_lines": 420,
+      "shared_entry_points": [
+        "acquire_store_lock (py:77 rs:66)",
+        "release_store_lock (py:92 rs:82)",
+        "lock_held_message (py:103 rs:95)",
+        "preview (py:133 rs:118)",
+        "apply (py:224 rs:294)"
+      ],
+      "shared_public_names": 5,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/core/translate.py",
+      "python_lines": 23,
+      "rust": "rust/src/core/translate.rs",
+      "rust_lines": 25,
+      "shared_entry_points": [
+        "remote_url (py:9 rs:6)",
+        "git_env (py:17 rs:18)"
+      ],
+      "shared_public_names": 2,
+      "python_public_functions": 2
+    },
+    {
+      "python": "scripts/atlas_cli/core/xref.py",
+      "python_lines": 102,
+      "rust": "rust/src/core/xref.rs",
+      "rust_lines": 195,
+      "shared_entry_points": [
+        "members (py:48 rs:71)",
+        "refs_in (py:60 rs:102)",
+        "inbound (py:90 rs:148)",
+        "member_root (py:98 rs:161)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 4
+    },
+    {
+      "python": "scripts/atlas_cli/core/drivers/fts5.py",
+      "python_lines": 150,
+      "rust": "rust/src/core/drivers/fts5.rs",
+      "rust_lines": 254,
+      "shared_entry_points": [
+        "query_tokens (py:30 rs:30)",
+        "escape_query (py:56 rs:59)",
+        "search (py:67 rs:90)",
+        "search_eligible (py:131 rs:202)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 4
+    },
+    {
+      "python": "scripts/atlas_cli/core/drivers/nanograph.py",
+      "python_lines": 793,
+      "rust": "rust/src/core/drivers/nanograph.rs",
+      "rust_lines": 1225,
+      "shared_entry_points": [
+        "query_ident (py:79 rs:59)",
+        "infer_init_project_dir (py:83 rs:72)",
+        "scrub_generation (py:103 rs:102)",
+        "generate_queries (py:138 rs:174)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/core/drivers/scan.py",
+      "python_lines": 62,
+      "rust": "rust/src/core/drivers/scan.rs",
+      "rust_lines": 143,
+      "shared_entry_points": [
+        "tokenise (py:13 rs:27)",
+        "score_page (py:17 rs:40)",
+        "search (py:39 rs:73)"
+      ],
+      "shared_public_names": 3,
+      "python_public_functions": 3
+    },
+    {
+      "python": "scripts/atlas_cli/core/drivers/subprocess_env.py",
+      "python_lines": 81,
+      "rust": "rust/src/core/drivers/subprocess_env.rs",
+      "rust_lines": 102,
+      "shared_entry_points": [
+        "set_test_passthrough_prefixes (py:54 rs:48)",
+        "reset_test_passthrough (py:60 rs:52)",
+        "denied (py:65 rs:57)",
+        "external_driver_env (py:70 rs:63)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 4
+    },
+    {
+      "python": "scripts/atlas_cli/core/drivers/tgrep.py",
+      "python_lines": 322,
+      "rust": "rust/src/core/drivers/tgrep.rs",
+      "rust_lines": 451,
+      "shared_entry_points": [
+        "find_binary (py:43 rs:41)",
+        "capability (py:48 rs:46)",
+        "index_dir (py:74 rs:84)",
+        "legacy_index_dir (py:81 rs:88)",
+        "run_argv (py:107 rs:139)",
+        "ensure_index (py:169 rs:219)"
+      ],
+      "shared_public_names": 7,
+      "python_public_functions": 7
+    },
+    {
+      "python": "scripts/atlas_cli/commands/authcmd.py",
+      "python_lines": 63,
+      "rust": "rust/src/commands/authcmd.rs",
+      "rust_lines": 121,
+      "shared_entry_points": [
+        "run (py:11 rs:12)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/commands/evidence.py",
+      "python_lines": 465,
+      "rust": "rust/src/commands/evidence.rs",
+      "rust_lines": 834,
+      "shared_entry_points": [
+        "tokens (py:39 rs:38)",
+        "effective_budget (py:51 rs:57)",
+        "show (py:124 rs:208)",
+        "selector (py:256 rs:428)",
+        "backlinks (py:322 rs:547)",
+        "inspect (py:336 rs:583)"
+      ],
+      "shared_public_names": 7,
+      "python_public_functions": 7
+    },
+    {
+      "python": "scripts/atlas_cli/commands/graph.py",
+      "python_lines": 296,
+      "rust": "rust/src/commands/graph.rs",
+      "rust_lines": 458,
+      "shared_entry_points": [
+        "run_nodes (py:112 rs:165)",
+        "run_edges (py:141 rs:188)",
+        "run_neighbours (py:169 rs:232)",
+        "run_export (py:246 rs:355)",
+        "run_drivers (py:274 rs:389)"
+      ],
+      "shared_public_names": 5,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/commands/idcmd.py",
+      "python_lines": 33,
+      "rust": "rust/src/commands/idcmd.rs",
+      "rust_lines": 31,
+      "shared_entry_points": [
+        "run (py:9 rs:8)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/commands/index.py",
+      "python_lines": 806,
+      "rust": "rust/src/commands/index.rs",
+      "rust_lines": 1435,
+      "shared_entry_points": [
+        "unavailable_warning (py:292 rs:433)",
+        "run_build (py:434 rs:750)",
+        "run_set (py:592 rs:958)",
+        "run_unset (py:601 rs:983)",
+        "run_show (py:678 rs:1127)",
+        "run_status (py:728 rs:1270)"
+      ],
+      "shared_public_names": 6,
+      "python_public_functions": 9
+    },
+    {
+      "python": "scripts/atlas_cli/commands/ingest.py",
+      "python_lines": 632,
+      "rust": "rust/src/commands/ingest.rs",
+      "rust_lines": 1281,
+      "shared_entry_points": [
+        "admission_command (py:64 rs:147)",
+        "append_derived_from (py:102 rs:256)",
+        "run (py:272 rs:655)"
+      ],
+      "shared_public_names": 3,
+      "python_public_functions": 3
+    },
+    {
+      "python": "scripts/atlas_cli/commands/init.py",
+      "python_lines": 200,
+      "rust": "rust/src/commands/init.rs",
+      "rust_lines": 245,
+      "shared_entry_points": [
+        "run (py:100 rs:116)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/commands/jdex_cmd.py",
+      "python_lines": 1339,
+      "rust": "rust/src/commands/jdex_cmd.rs",
+      "rust_lines": 1400,
+      "shared_entry_points": [
+        "compliance (py:982 rs:893)",
+        "check (py:1069 rs:1069)",
+        "verify (py:1087 rs:1117)",
+        "archive (py:1264 rs:1186)"
+      ],
+      "shared_public_names": 4,
+      "python_public_functions": 13
+    },
+    {
+      "python": "scripts/atlas_cli/commands/memory_migrate.py",
+      "python_lines": 1295,
+      "rust": "rust/src/commands/memory_migrate.rs",
+      "rust_lines": 1584,
+      "shared_entry_points": [
+        "run (py:620 rs:45)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/commands/migrate.py",
+      "python_lines": 101,
+      "rust": "rust/src/commands/migrate.rs",
+      "rust_lines": 180,
+      "shared_entry_points": [
+        "run (py:12 rs:53)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/commands/mount.py",
+      "python_lines": 420,
+      "rust": "rust/src/commands/mount.rs",
+      "rust_lines": 506,
+      "shared_entry_points": [
+        "default_mount (py:35 rs:21)",
+        "run (py:39 rs:25)"
+      ],
+      "shared_public_names": 2,
+      "python_public_functions": 2
+    },
+    {
+      "python": "scripts/atlas_cli/commands/mv.py",
+      "python_lines": 558,
+      "rust": "rust/src/commands/mv.rs",
+      "rust_lines": 1242,
+      "shared_entry_points": [
+        "plan_move (py:241 rs:509)",
+        "execute (py:414 rs:880)",
+        "run (py:467 rs:1007)"
+      ],
+      "shared_public_names": 3,
+      "python_public_functions": 3
+    },
+    {
+      "python": "scripts/atlas_cli/commands/promote.py",
+      "python_lines": 219,
+      "rust": "rust/src/commands/promote.rs",
+      "rust_lines": 274,
+      "shared_entry_points": [
+        "run (py:113 rs:147)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    },
+    {
+      "python": "scripts/atlas_cli/commands/recall.py",
+      "python_lines": 354,
+      "rust": "rust/src/commands/recall.rs",
+      "rust_lines": 464,
+      "shared_entry_points": [
+        "run_profiles (py:100 rs:145)",
+        "run_show (py:144 rs:201)",
+        "run_status (py:174 rs:241)",
+        "run_validate (py:226 rs:333)",
+        "run_activate (py:278 rs:406)",
+        "run_disable (py:310 rs:436)"
+      ],
+      "shared_public_names": 7,
+      "python_public_functions": 8
+    },
+    {
+      "python": "scripts/atlas_cli/commands/resolve.py",
+      "python_lines": 75,
+      "rust": "rust/src/commands/resolve.rs",
+      "rust_lines": 86,
+      "shared_entry_points": [
+        "default_mount (py:15 rs:13)",
+        "run (py:19 rs:21)"
+      ],
+      "shared_public_names": 2,
+      "python_public_functions": 2
+    },
+    {
+      "python": "scripts/atlas_cli/commands/schema_cmd.py",
+      "python_lines": 502,
+      "rust": "rust/src/commands/schema_cmd.rs",
+      "rust_lines": 623,
+      "shared_entry_points": [
+        "run_new (py:60 rs:106)",
+        "run_install (py:141 rs:201)",
+        "run_uninstall (py:270 rs:344)",
+        "run_memory_rung (py:402 rs:514)",
+        "run_upgrade (py:477 rs:573)"
+      ],
+      "shared_public_names": 5,
+      "python_public_functions": 5
+    },
+    {
+      "python": "scripts/atlas_cli/commands/search.py",
+      "python_lines": 1000,
+      "rust": "rust/src/commands/search.rs",
+      "rust_lines": 1459,
+      "shared_entry_points": [
+        "run_scoped (py:639 rs:825)",
+        "search (py:682 rs:889)",
+        "render (py:908 rs:1281)"
+      ],
+      "shared_public_names": 3,
+      "python_public_functions": 4
+    },
+    {
+      "python": "scripts/atlas_cli/commands/storecmd.py",
+      "python_lines": 567,
+      "rust": "rust/src/commands/storecmd.rs",
+      "rust_lines": 731,
+      "shared_entry_points": [
+        "run_init (py:87 rs:89)",
+        "run_rehost (py:111 rs:133)"
+      ],
+      "shared_public_names": 2,
+      "python_public_functions": 2
+    },
+    {
+      "python": "scripts/atlas_cli/commands/validate.py",
+      "python_lines": 1532,
+      "rust": "rust/src/commands/validate.rs",
+      "rust_lines": 588,
+      "shared_entry_points": [
+        "run (py:1108 rs:54)"
+      ],
+      "shared_public_names": 1,
+      "python_public_functions": 1
+    }
+  ],
+  "rust_only_modules": [
+    {
+      "rust": "rust/src/cli/mod.rs",
+      "lines": 841
+    },
+    {
+      "rust": "rust/src/cli/spec.rs",
+      "lines": 714
+    },
+    {
+      "rust": "rust/src/cli/textwrap.rs",
+      "lines": 183
+    },
+    {
+      "rust": "rust/src/commands/jdex_migrate.rs",
+      "lines": 1481
+    },
+    {
+      "rust": "rust/src/commands/mod.rs",
+      "lines": 86
+    },
+    {
+      "rust": "rust/src/commands/mv_yaml.rs",
+      "lines": 424
+    },
+    {
+      "rust": "rust/src/commands/validate_checks.rs",
+      "lines": 1447
+    },
+    {
+      "rust": "rust/src/core/drivers/mod.rs",
+      "lines": 7
+    },
+    {
+      "rust": "rust/src/core/jsonschema.rs",
+      "lines": 611
+    },
+    {
+      "rust": "rust/src/core/mod.rs",
+      "lines": 47
+    },
+    {
+      "rust": "rust/src/core/pydt.rs",
+      "lines": 310
+    },
+    {
+      "rust": "rust/src/core/pyval.rs",
+      "lines": 261
+    },
+    {
+      "rust": "rust/src/core/raw_util.rs",
+      "lines": 261
+    },
+    {
+      "rust": "rust/src/core/recall_filters.rs",
+      "lines": 74
+    },
+    {
+      "rust": "rust/src/main.rs",
+      "lines": 33
+    },
+    {
+      "rust": "rust/src/out.rs",
+      "lines": 87
+    },
+    {
+      "rust": "rust/src/pyjson.rs",
+      "lines": 254
+    },
+    {
+      "rust": "rust/src/pyyaml.rs",
+      "lines": 488
+    },
+    {
+      "rust": "rust/src/pyyaml_dump.rs",
+      "lines": 1151
+    },
+    {
+      "rust": "rust/src/util.rs",
+      "lines": 167
+    }
+  ],
+  "python_only_modules": [
+    {
+      "python": "scripts/atlas_cli/experimental_rust.py",
+      "role": "engine selector / parallel-run launcher (no Rust counterpart by design)"
+    },
+    {
+      "python": "scripts/atlas.py",
+      "role": "shim entry; routes to experimental_rust.dispatch when ATLAS_CLI_ENGINE or ATLAS_EXPERIMENTAL_RUST is set",
+      "rust_counterpart": "rust/src/main.rs"
+    },
+    {
+      "python": "scripts/atlas_cli/__main__.py",
+      "role": "python -m atlas_cli entry; same engine selector",
+      "rust_counterpart": "rust/src/main.rs"
+    },
+    {
+      "python": "scripts/atlas_cli/schemas/*.json",
+      "role": "JSON Schemas; embedded into Rust via include_str! in rust/src/core/jsonschema.rs and rust/src/core/meshfile.rs"
+    }
+  ],
+  "tests": {
+    "parity_suite": {
+      "file": "scripts/test_rust_parity.py",
+      "total": 309,
+      "parity_cases": 296,
+      "launcher_tests": 13,
+      "help_cases": 56,
+      "verified_run": "309 passed in 64.60s (local re-run at this commit)"
+    },
+    "rust_unit_tests": {
+      "attributes": 143,
+      "ignored": 1,
+      "runnable": 142,
+      "by_file": {
+        "rust/src/cli/mod.rs": 5,
+        "rust/src/cli/textwrap.rs": 2,
+        "rust/src/commands/index.rs": 1,
+        "rust/src/commands/ingest.rs": 1,
+        "rust/src/commands/jdex_cmd.rs": 4,
+        "rust/src/commands/jdex_migrate.rs": 2,
+        "rust/src/commands/memory_migrate.rs": 2,
+        "rust/src/commands/migrate.rs": 1,
+        "rust/src/commands/mv.rs": 2,
+        "rust/src/commands/mv_yaml.rs": 2,
+        "rust/src/commands/search.rs": 2,
+        "rust/src/commands/validate_checks.rs": 5,
+        "rust/src/core/capabilities.rs": 1,
+        "rust/src/core/claimtext.rs": 1,
+        "rust/src/core/compile_v015.rs": 2,
+        "rust/src/core/driver_overlay.rs": 1,
+        "rust/src/core/drivers/fts5.rs": 2,
+        "rust/src/core/drivers/nanograph.rs": 2,
+        "rust/src/core/drivers/scan.rs": 2,
+        "rust/src/core/drivers/subprocess_env.rs": 1,
+        "rust/src/core/drivers/tgrep.rs": 1,
+        "rust/src/core/eligibility.rs": 2,
+        "rust/src/core/engine_preference.rs": 1,
+        "rust/src/core/fleet_policy.rs": 3,
+        "rust/src/core/frontmatter.rs": 3,
+        "rust/src/core/gitcmd.rs": 3,
+        "rust/src/core/github_driver.rs": 2,
+        "rust/src/core/gitops.rs": 4,
+        "rust/src/core/graph.rs": 3,
+        "rust/src/core/identity.rs": 1,
+        "rust/src/core/ignore_guard.rs": 2,
+        "rust/src/core/index_location.rs": 3,
+        "rust/src/core/index_publish.rs": 2,
+        "rust/src/core/jdex.rs": 2,
+        "rust/src/core/jsonschema.rs": 2,
+        "rust/src/core/jsonutil.rs": 1,
+        "rust/src/core/markdown_links.rs": 1,
+        "rust/src/core/mesh.rs": 1,
+        "rust/src/core/mesh_recall.rs": 2,
+        "rust/src/core/mesh_scope.rs": 5,
+        "rust/src/core/meshfile.rs": 5,
+        "rust/src/core/overlay.rs": 2,
+        "rust/src/core/owned_lock.rs": 3,
+        "rust/src/core/paths.rs": 2,
+        "rust/src/core/projection.rs": 1,
+        "rust/src/core/provenance.rs": 2,
+        "rust/src/core/pydt.rs": 2,
+        "rust/src/core/pyval.rs": 1,
+        "rust/src/core/raw.rs": 4,
+        "rust/src/core/raw_util.rs": 2,
+        "rust/src/core/recall_config.rs": 2,
+        "rust/src/core/recall_filters.rs": 1,
+        "rust/src/core/recall_index.rs": 2,
+        "rust/src/core/receipts.rs": 2,
+        "rust/src/core/redirects.rs": 1,
+        "rust/src/core/retrieve.rs": 1,
+        "rust/src/core/schema.rs": 2,
+        "rust/src/core/schema_upgrade.rs": 2,
+        "rust/src/core/xref.rs": 1,
+        "rust/src/out.rs": 1,
+        "rust/src/pyjson.rs": 3,
+        "rust/src/pyyaml.rs": 3,
+        "rust/src/pyyaml_dump.rs": 11,
+        "rust/src/util.rs": 2
+      }
+    },
+    "replay_harness": {
+      "calls": 635,
+      "test_files": 43,
+      "provenance": "operator-reported replay run; no committed artefact at this commit",
+      "mechanism": "ATLAS_CLI_ENGINE=parallel + ATLAS_PARALLEL_DIFF_LOG=<jsonl>"
+    }
+  },
+  "reverse_index": {
+    "python_file_to_commands": {
+      "scripts/atlas_cli/commands/authcmd.py": [
+        "atlas auth"
+      ],
+      "scripts/atlas_cli/commands/evidence.py": [
+        "atlas evidence inspect",
+        "atlas evidence selector",
+        "atlas evidence show",
+        "atlas evidence verify"
+      ],
+      "scripts/atlas_cli/commands/graph.py": [
+        "atlas graph drivers",
+        "atlas graph edges",
+        "atlas graph export",
+        "atlas graph neighbours",
+        "atlas graph nodes"
+      ],
+      "scripts/atlas_cli/commands/idcmd.py": [
+        "atlas id"
+      ],
+      "scripts/atlas_cli/commands/index.py": [
+        "atlas index build",
+        "atlas index set",
+        "atlas index show",
+        "atlas index status",
+        "atlas index unset"
+      ],
+      "scripts/atlas_cli/commands/ingest.py": [
+        "atlas ingest"
+      ],
+      "scripts/atlas_cli/commands/init.py": [
+        "atlas init"
+      ],
+      "scripts/atlas_cli/commands/jdex_cmd.py": [
+        "atlas jdex archive",
+        "atlas jdex check",
+        "atlas jdex compliance",
+        "atlas jdex migrate",
+        "atlas jdex verify"
+      ],
+      "scripts/atlas_cli/commands/memory_migrate.py": [
+        "atlas memory-migrate"
+      ],
+      "scripts/atlas_cli/commands/migrate.py": [
+        "atlas migrate"
+      ],
+      "scripts/atlas_cli/commands/mount.py": [
+        "atlas mount"
+      ],
+      "scripts/atlas_cli/commands/mv.py": [
+        "atlas mv"
+      ],
+      "scripts/atlas_cli/commands/promote.py": [
+        "atlas promote"
+      ],
+      "scripts/atlas_cli/commands/recall.py": [
+        "atlas recall activate",
+        "atlas recall disable",
+        "atlas recall index build",
+        "atlas recall profiles",
+        "atlas recall show",
+        "atlas recall status",
+        "atlas recall validate"
+      ],
+      "scripts/atlas_cli/commands/resolve.py": [
+        "atlas resolve"
+      ],
+      "scripts/atlas_cli/commands/schema_cmd.py": [
+        "atlas schema install",
+        "atlas schema memory-rung",
+        "atlas schema new",
+        "atlas schema uninstall",
+        "atlas schema upgrade"
+      ],
+      "scripts/atlas_cli/commands/search.py": [
+        "atlas recall run"
+      ],
+      "scripts/atlas_cli/commands/storecmd.py": [
+        "atlas store init",
+        "atlas store rehost"
+      ],
+      "scripts/atlas_cli/commands/validate.py": [
+        "atlas compile",
+        "atlas validate"
+      ]
+    },
+    "rust_file_to_commands": {
+      "rust/src/commands/authcmd.rs": [
+        "atlas auth"
+      ],
+      "rust/src/commands/evidence.rs": [
+        "atlas evidence inspect",
+        "atlas evidence selector",
+        "atlas evidence show",
+        "atlas evidence verify"
+      ],
+      "rust/src/commands/graph.rs": [
+        "atlas graph drivers",
+        "atlas graph edges",
+        "atlas graph export",
+        "atlas graph neighbours",
+        "atlas graph nodes"
+      ],
+      "rust/src/commands/idcmd.rs": [
+        "atlas id"
+      ],
+      "rust/src/commands/index.rs": [
+        "atlas index build",
+        "atlas index set",
+        "atlas index show",
+        "atlas index status",
+        "atlas index unset"
+      ],
+      "rust/src/commands/ingest.rs": [
+        "atlas ingest"
+      ],
+      "rust/src/commands/init.rs": [
+        "atlas init"
+      ],
+      "rust/src/commands/jdex_cmd.rs": [
+        "atlas jdex archive",
+        "atlas jdex check",
+        "atlas jdex compliance",
+        "atlas jdex migrate",
+        "atlas jdex verify"
+      ],
+      "rust/src/commands/memory_migrate.rs": [
+        "atlas memory-migrate"
+      ],
+      "rust/src/commands/migrate.rs": [
+        "atlas migrate"
+      ],
+      "rust/src/commands/mount.rs": [
+        "atlas mount"
+      ],
+      "rust/src/commands/mv.rs": [
+        "atlas mv"
+      ],
+      "rust/src/commands/promote.rs": [
+        "atlas promote"
+      ],
+      "rust/src/commands/recall.rs": [
+        "atlas recall activate",
+        "atlas recall disable",
+        "atlas recall index build",
+        "atlas recall profiles",
+        "atlas recall show",
+        "atlas recall status",
+        "atlas recall validate"
+      ],
+      "rust/src/commands/resolve.rs": [
+        "atlas resolve"
+      ],
+      "rust/src/commands/schema_cmd.rs": [
+        "atlas schema install",
+        "atlas schema memory-rung",
+        "atlas schema new",
+        "atlas schema uninstall",
+        "atlas schema upgrade"
+      ],
+      "rust/src/commands/search.rs": [
+        "atlas recall run"
+      ],
+      "rust/src/commands/storecmd.rs": [
+        "atlas store init",
+        "atlas store rehost"
+      ],
+      "rust/src/commands/validate.rs": [
+        "atlas compile",
+        "atlas validate"
+      ]
+    },
+    "requirement_to_commands": {
+      "R84-ADM": [
+        "atlas ingest"
+      ],
+      "R84-COMPAT": [
+        "atlas validate",
+        "atlas compile"
+      ],
+      "R84-EVD": [
+        "atlas evidence show",
+        "atlas evidence selector",
+        "atlas evidence inspect",
+        "atlas evidence verify"
+      ],
+      "R84-ISO": [
+        "atlas validate",
+        "atlas compile",
+        "atlas recall run",
+        "atlas recall index build",
+        "atlas index build"
+      ],
+      "R84-JARC": [
+        "atlas jdex archive"
+      ],
+      "R84-JDX": [
+        "atlas validate",
+        "atlas compile",
+        "atlas jdex compliance",
+        "atlas jdex check"
+      ],
+      "R84-JMIG": [
+        "atlas jdex migrate",
+        "atlas jdex verify"
+      ],
+      "R84-MV": [
+        "atlas mv"
+      ],
+      "R84-RAW": [
+        "atlas validate",
+        "atlas compile",
+        "atlas ingest"
+      ],
+      "R86-COEX": [
+        "atlas validate",
+        "atlas compile",
+        "atlas id",
+        "atlas auth",
+        "atlas mount",
+        "atlas resolve",
+        "atlas init",
+        "atlas store init",
+        "atlas store rehost",
+        "atlas migrate",
+        "atlas memory-migrate",
+        "atlas promote",
+        "atlas schema new",
+        "atlas schema install",
+        "atlas schema uninstall",
+        "atlas schema memory-rung",
+        "atlas schema upgrade",
+        "atlas recall run",
+        "atlas recall profiles",
+        "atlas recall show",
+        "atlas recall status",
+        "atlas recall validate",
+        "atlas recall activate",
+        "atlas recall disable",
+        "atlas recall index build",
+        "atlas index set",
+        "atlas index unset",
+        "atlas index show",
+        "atlas index status",
+        "atlas index build",
+        "atlas graph nodes",
+        "atlas graph edges",
+        "atlas graph neighbours",
+        "atlas graph drivers",
+        "atlas graph export",
+        "atlas ingest",
+        "atlas evidence show",
+        "atlas evidence selector",
+        "atlas evidence inspect",
+        "atlas evidence verify",
+        "atlas mv",
+        "atlas jdex migrate",
+        "atlas jdex compliance",
+        "atlas jdex check",
+        "atlas jdex verify",
+        "atlas jdex archive"
+      ],
+      "R86-PAR": [
+        "atlas validate",
+        "atlas compile",
+        "atlas id",
+        "atlas auth",
+        "atlas mount",
+        "atlas resolve",
+        "atlas init",
+        "atlas store init",
+        "atlas store rehost",
+        "atlas migrate",
+        "atlas memory-migrate",
+        "atlas promote",
+        "atlas schema new",
+        "atlas schema install",
+        "atlas schema uninstall",
+        "atlas schema memory-rung",
+        "atlas schema upgrade",
+        "atlas recall run",
+        "atlas recall profiles",
+        "atlas recall show",
+        "atlas recall status",
+        "atlas recall validate",
+        "atlas recall activate",
+        "atlas recall disable",
+        "atlas recall index build",
+        "atlas index set",
+        "atlas index unset",
+        "atlas index show",
+        "atlas index status",
+        "atlas index build",
+        "atlas graph nodes",
+        "atlas graph edges",
+        "atlas graph neighbours",
+        "atlas graph drivers",
+        "atlas graph export",
+        "atlas ingest",
+        "atlas evidence show",
+        "atlas evidence selector",
+        "atlas evidence inspect",
+        "atlas evidence verify",
+        "atlas mv",
+        "atlas jdex migrate",
+        "atlas jdex compliance",
+        "atlas jdex check",
+        "atlas jdex verify",
+        "atlas jdex archive"
+      ]
+    }
+  }
+}
