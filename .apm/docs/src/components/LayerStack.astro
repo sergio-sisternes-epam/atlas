@@ -1,0 +1,60 @@
+---
+/**
+ * The SGM(R) stack as a quiet, token-styled visual. Order is top (schema)
+ * to bottom (raw); recall walks downward, distillation climbs upward.
+ */
+interface Layer {
+	name: string;
+	title: string;
+	note: string;
+	signal?: boolean;
+}
+
+interface Props {
+	layers?: Layer[];
+}
+
+const defaults: Layer[] = [
+	{
+		name: 'schema',
+		title: 'Cue for a whole folder of knowledge.',
+		note: 'type: schema · listed by index.md · relates_to gists with kind: related',
+		signal: true,
+	},
+	{
+		name: 'gist',
+		title: 'A short claim distilled from one or more memories.',
+		note: 'type: gist · relates_to same-folder parents with kind: derived_from',
+	},
+	{
+		name: 'memory',
+		title: 'The durable, human-readable record.',
+		note: 'type: memory, or a gist-parent type: experience, decision, lesson, recipe, protostar (document is legacy)',
+	},
+	{
+		name: 'raw',
+		title: 'Immutable, admitted evidence. Never a recall result.',
+		note: 'type: raw · *.raw.md envelopes, *.raw.blob LFS pointers, signed receipts (v0.15.0)',
+	},
+];
+
+const { layers = defaults } = Astro.props;
+---
+
+<div class="atlas-layers not-content" role="list" aria-label="SGM(R) layers, top to bottom">
+	{
+		layers.map((layer) => (
+			<div class:list={['atlas-layer', { 'atlas-layer--signal': layer.signal }]} role="listitem">
+				<span class="atlas-layer__name">{layer.name}</span>
+				<span class="atlas-layer__body">
+					{layer.title}
+					<small>{layer.note}</small>
+				</span>
+			</div>
+		))
+	}
+	<div class="atlas-layers__axis" aria-hidden="true">
+		<span>Recall walks down: schema → gist → memory</span>
+		<span>Distillation climbs up: raw → memory → gist → schema</span>
+	</div>
+</div>

@@ -1,0 +1,139 @@
+---
+title: Contributing
+description: How to set up, validate and propose changes to Atlas, and how to work on this documentation site under .apm/docs.
+---
+
+Atlas welcomes issues and pull requests. This page summarises the
+repository's `CONTRIBUTING.md` and documents the documentation site itself.
+
+## Issues and pull requests
+
+- Use the issue templates in `.github/ISSUE_TEMPLATE/` for bugs and feature
+  requests. Report vulnerabilities through a
+  [private security advisory](https://github.com/sergio-sisternes-epam/atlas/security/advisories/new),
+  never a public issue.
+- External substantive work needs a linked issue first.
+- A human must approve the scope before an agent implements a change (except
+  maintainer-authored small docs or maintenance). The pull request author owns
+  any agent-generated diff.
+
+## Local setup and validation
+
+Use Python 3.10 or newer and APM CLI 0.30.0 or newer:
+
+```bash
+python3 -m pip install -r scripts/requirements.txt
+apm marketplace add sergio-sisternes-epam/atlas-marketplace --name atlas
+```
+
+Validate every change with the repository test suite and the release-surface
+check:
+
+```bash
+python3 scripts/run_tests.py
+python3 scripts/release_readiness.py
+```
+
+Skill evals are Vally specs in `.apm/evals/`. `scripts/test_vally_evals.py`
+checks their structure without the `vally` binary; lint them locally with:
+
+```bash
+vally lint --strict -e .apm/evals/triggers.eval.yaml
+vally lint --strict -e .apm/evals/behavior.eval.yaml
+```
+
+Do not run live `vally eval` trials in CI.
+
+## What CI checks
+
+The **Atlas CI** workflow runs on every pull request:
+
+| Job | What it proves |
+| --- | --- |
+| Python tests | `scripts/run_tests.py` and the release-version surfaces. |
+| APM package integrity | `apm audit --no-policy --no-drift` over the committed primitives. |
+| Consumer install | Installs the checked-out package into a disposable consumer for the `agent-skills` target and the stable multi-runtime set, asserts `SKILL.md` is present, and fails if `site/`, any eval spec or any part of the docs site was installed; then `apm audit --ci --no-policy --no-fail-fast`. |
+| No site/ on main (docs-branch guard) | The default branch is `main`, no `site/` or `DOCS_BRANCH*` files are tracked, and `docs-site.yml` stays a stub. |
+| Release readiness decision | Records `pr-validated` or `blocked` from the jobs above. |
+
+## The documentation site
+
+This site is an [Astro](https://astro.build/) +
+[Starlight](https://starlight.astro.build/) project.
+
+### Why it lives in `.apm/docs`
+
+APM installs a root-`SKILL.md` package by copying its **whole tree** into the
+consumer, except `.apm/`, and it has no ignore file. Anything placed in
+`docs/` or `site/` would therefore ship to every consumer. `.apm/docs/` uses
+the same mechanism that keeps `.apm/evals/` out of consumer installs, and
+three guards make sure it stays that way:
+
+1. The **Consumer install** CI job fails if any `astro.config.*`,
+   `content.config.ts` or `src/content/docs` path appears in a consumer
+   install.
+2. The **Atlas docs (Astro)** workflow's first step fails if any Astro
+   source is tracked outside `.apm/docs/`.
+3. `scripts/test_ci_activation.py` asserts both of the above, plus the
+   `.apm/docs/ export-ignore` line in `.gitattributes`, as part of the
+   Python test suite.
+
+The `docs-site.yml` workflow stays the dispatch-only stub that the
+docs-branch guard requires; this site does not use the `site/` directory or
+the orphan `docs` branch.
+
+### Run it locally
+
+You need Node.js 22.12 or newer (`.apm/docs/.nvmrc`) and npm.
+
+```bash
+cd .apm/docs
+npm ci
+npm run dev          # http://localhost:4321/atlas/
+```
+
+| Script | What it does |
+| --- | --- |
+| `npm run dev` | Development server with hot reload. |
+| `npm run check` | `astro check` (types and content schema), then the source checks: brand tokens, sanitisation and banned domains. |
+| `npm run build` | Production build (the Starlight links validator fails on any broken internal link), then the output checks: every internal link and `#anchor` resolves, sanitisation, banned domains. |
+| `npm run preview` | Serve the built `dist/`. |
+| `npm run test:scripts` | Unit tests for the check scripts. |
+
+`node_modules/`, `dist/` and `.astro/` are ignored both by `.apm/docs/.gitignore`
+and by anchored entries in the root `.gitignore`.
+
+### Writing rules
+
+- **Ground everything.** Every command, option, field, diagnostic code and
+  exit code must come from the repository: `SKILL.md`, `references/`,
+  `scripts/atlas_cli/` and `CHANGELOG.md`. Run the CLI's `--help` rather than
+  guessing. End each page with a `## Sources` section.
+- **British English**, plain and precise.
+- **Synthetic data only.** No real IP addresses, tokens, secrets, personal
+  e-mail addresses or home-directory paths; use `example.org` and
+  `example-org` identifiers. `npm run check` and `npm run build` enforce this.
+- **Brand tokens only.** Styles reference the Atlas design tokens in
+  `src/styles/atlas-tokens.css` (a hash-locked copy of the atlas-style
+  tokens); raw colour values in CSS or components fail `check:source`.
+- **Absolute internal links** with the base and a trailing slash, for example
+  `/atlas/concepts/jdex/`.
+- **Avoid APM primitive suffixes.** Do not name a page `*.agent.md`,
+  `*.instructions.md`, `*.context.md`, `*.memory.md` or `*.prompt.md`.
+
+### Building and publishing in CI
+
+The **Atlas docs (Astro)** workflow (`.github/workflows/docs.yml`) runs on
+pull requests and pushes to `main` that touch `.apm/docs/**`: it installs
+with `npm ci`, runs `test:scripts`, `check` and `build`, and uploads the
+built site as a preview artefact on pull requests. It has `contents: read`
+only. The deploy job is opt-in: it runs only on a manual dispatch from `main`
+with `publish` set **and** the repository variable `ATLAS_DOCS_PUBLISH` set to
+`true`, and only that job receives `pages: write` and `id-token: write`.
+
+## Sources
+
+`CONTRIBUTING.md`, `.github/workflows/ci.yml`, `.github/workflows/docs.yml`,
+`.github/workflows/docs-site.yml`, `.gitattributes`, `.gitignore`,
+`.apm/docs/package.json`, `scripts/test_ci_activation.py`,
+`scripts/test_vally_evals.py`

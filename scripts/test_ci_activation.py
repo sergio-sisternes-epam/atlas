@@ -28,6 +28,8 @@ CI_REQUIREMENTS = ROOT / "scripts/requirements-ci.txt"
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 DOCS_SITE_WORKFLOW = ROOT / ".github/workflows/docs-site.yml"
+DOCS_WORKFLOW = ROOT / ".github/workflows/docs.yml"
+DOCS_SITE_ROOT = ROOT / ".apm/docs"
 GITATTRIBUTES = ROOT / ".gitattributes"
 
 
@@ -436,11 +438,68 @@ class DocsBranchGuardContractTests(unittest.TestCase):
         self.assertNotIn("uses:", text)
 
     def test_guarded_workflows_have_no_continue_on_error(self) -> None:
-        for workflow in (CI_WORKFLOW, RELEASE_WORKFLOW, DOCS_SITE_WORKFLOW):
+        for workflow in (CI_WORKFLOW, RELEASE_WORKFLOW, DOCS_SITE_WORKFLOW, DOCS_WORKFLOW):
             with self.subTest(workflow=workflow.name):
                 self.assertNotIn(
                     "continue-on-error", workflow.read_text(encoding="utf-8")
                 )
+
+
+class AstroDocsSiteContractTests(unittest.TestCase):
+    """The Astro docs site lives under .apm/docs and never reaches consumers."""
+
+    def test_site_sources_live_only_in_the_apm_subtree(self) -> None:
+        # APM copies a root-SKILL.md package's whole tree except .apm/.
+        self.assertTrue((DOCS_SITE_ROOT / "astro.config.mjs").is_file())
+        self.assertTrue((DOCS_SITE_ROOT / "package-lock.json").is_file())
+        reachable = []
+        for parent, directories, files in os.walk(ROOT, followlinks=False):
+            directories[:] = [
+                name
+                for name in directories
+                if name not in {".git", ".apm", "apm_modules", "node_modules"}
+            ]
+            reachable.extend(
+                Path(parent, name).relative_to(ROOT).as_posix()
+                for name in files
+                if name.startswith("astro.config.") or name == "content.config.ts"
+            )
+        self.assertEqual([], reachable)
+        self.assertIn(
+            ".apm/docs/ export-ignore",
+            GITATTRIBUTES.read_text(encoding="utf-8").splitlines(),
+        )
+
+    def test_docs_workflow_is_read_only_pinned_and_publish_gated(self) -> None:
+        text = DOCS_WORKFLOW.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(text)
+        self.assertEqual({"contents": "read"}, workflow["permissions"])
+        triggers = workflow_triggers(workflow)
+        for event in ("pull_request", "push"):
+            self.assertIn(".apm/docs/**", triggers[event]["paths"])
+        self.assertEqual(["main"], triggers["push"]["branches"])
+        build = workflow["jobs"]["build"]
+        self.assertNotIn("permissions", build)
+        self.assertEqual(".apm/docs", build["defaults"]["run"]["working-directory"])
+        runs = [step.get("run", "") for step in build["steps"]]
+        for command in ("npm ci", "npm run test:scripts", "npm run check", "npm run build"):
+            self.assertIn(command, runs)
+        deploy = workflow["jobs"]["deploy"]
+        self.assertEqual("build", deploy["needs"])
+        self.assertEqual({"pages": "write", "id-token": "write"}, deploy["permissions"])
+        for gate in (
+            "github.event_name == 'workflow_dispatch'",
+            "github.ref == 'refs/heads/main'",
+            "inputs.publish",
+            "vars.ATLAS_DOCS_PUBLISH == 'true'",
+        ):
+            self.assertIn(gate, deploy["if"])
+        self.assertEqual(1, text.count("pages: write"))
+        external_use = re.compile(r"^\s*(?:-\s+)?uses:\s+(\S+)", re.MULTILINE)
+        refs = external_use.findall(text)
+        self.assertTrue(refs)
+        for ref in refs:
+            self.assertRegex(ref, r"^[^@\s]+@[0-9a-f]{40}$")
 
 
 def workflow_step(workflow: Path, job: str, name: str) -> dict:
@@ -730,6 +789,74 @@ class WorkflowStepExecutionTests(unittest.TestCase):
 
     def _stub_step(self) -> dict:
         return workflow_step(CI_WORKFLOW, "no-site-guard", "Docs workflow on main stays a stub")
+
+    def test_consumer_install_fails_when_the_docs_site_leaks(self) -> None:
+        self._stub(
+            "apm",
+            'if [ "$1" = install ]; then\n'
+            "  mkdir -p .agents/skills/atlas\n"
+            "  touch .agents/skills/atlas/SKILL.md\n"
+            '  if [ -n "$LEAK" ]; then mkdir -p "$(dirname "$LEAK")"; touch "$LEAK"; fi\n'
+            "fi\n",
+        )
+        step = workflow_step(
+            CI_WORKFLOW, "consumer", "Install checked-out package into a disposable consumer"
+        )
+        for index, (leak, expected_exit) in enumerate(
+            (
+                ("", 0),
+                ("apm_modules/pkg/.apm/docs/astro.config.mjs", 0),
+                (".agents/skills/atlas/.apm/docs/astro.config.mjs", 1),
+                (".agents/skills/atlas/src/content.config.ts", 1),
+                (".github/skills/atlas/src/content/docs/index.md", 1),
+            )
+        ):
+            with self.subTest(leak=leak):
+                runner_temp = self.temp / f"runner-{index}"
+                runner_temp.mkdir()
+                result = self._run(
+                    step,
+                    {
+                        "RUNNER_TEMP": str(runner_temp),
+                        "GITHUB_WORKSPACE": str(ROOT),
+                        "TARGETS": "agent-skills",
+                        "LEAK": leak,
+                    },
+                )
+                self.assertEqual(
+                    expected_exit, result.returncode, result.stdout + result.stderr
+                )
+                if expected_exit:
+                    self.assertIn(
+                        "::error title=Docs site installed into consumer::", result.stdout
+                    )
+                else:
+                    self.assertNotIn("::error", result.stdout)
+
+    def test_docs_confinement_step_rejects_astro_sources_outside_apm_docs(self) -> None:
+        step = workflow_step(DOCS_WORKFLOW, "build", "Docs site stays inside .apm/docs")
+        for files, expected_exit in (
+            ((".apm/docs/astro.config.mjs", ".apm/docs/src/content/docs/index.md"), 0),
+            (("docs/astro.config.mjs",), 1),
+            (("website/src/content/docs/guide.md",), 1),
+            (("site2/src/content.config.ts",), 1),
+        ):
+            with self.subTest(files=files):
+                repo = self._repo(files)
+                result = self._run(step, {}, cwd=repo)
+                self.assertEqual(
+                    expected_exit, result.returncode, result.stdout + result.stderr
+                )
+                if expected_exit:
+                    self.assertIn(
+                        "::error title=Docs site outside .apm/docs::", result.stdout
+                    )
+                    self.assertIn(f"{files[0]}\n", result.stdout)
+                else:
+                    self.assertIn(
+                        "docs_confinement=pass\n", self.summary.read_text(encoding="utf-8")
+                    )
+                shutil.rmtree(repo)
 
     def test_docs_stub_guard_passes_for_repository_stub(self) -> None:
         result = self._run(self._stub_step(), {})

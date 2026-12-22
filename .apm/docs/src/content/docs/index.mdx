@@ -1,0 +1,104 @@
+---
+title: Atlas
+description: Atlas is a distributed Semantic Knowledge Network built on git and markdown, with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.
+template: splash
+hero:
+  tagline: A Semantic Knowledge Network built from technologies LLMs already know — git and markdown — with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.
+  image:
+    dark: ../../assets/atlas-mark-on-dark.svg
+    light: ../../assets/atlas-mark.svg
+    alt: The Atlas signal mark
+  actions:
+    - text: Get started
+      link: /atlas/getting-started/install/
+      icon: right-arrow
+    - text: Why Atlas exists
+      link: /atlas/concepts/why-atlas/
+      variant: minimal
+    - text: CLI reference
+      link: /atlas/reference/cli/
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import LayerStack from '../../components/LayerStack.astro';
+
+## Knowledge that lives in git, not in a black box
+
+An Atlas store is an ordinary git repository of markdown pages with YAML
+frontmatter. A single contract file (`CONTRACT.json`) says what a valid page
+looks like, and a Python CLI checks every change against it. Agents write the
+pages; `atlas compile` decides whether the store is green; `atlas recall`
+finds what the store already knows. Nothing is hidden in an opaque vector
+database, and every answer can be traced back to a file, a commit and, from
+v0.15.0, a hashed quote of the original evidence.
+
+<CardGrid>
+	<Card title="Git-native truth" icon="seti:git">
+		Pages are markdown files in a repository you already own. History,
+		review, branching and backup are plain git.
+	</Card>
+	<Card title="Deterministic compile" icon="approve-check">
+		`atlas compile` validates the contract, frontmatter, links and layer
+		rules, and exits `0`, `1` or `2`. CI can gate on it.
+	</Card>
+	<Card title="Deterministic recall" icon="magnifier">
+		`grep` by default, SQLite FTS5 (`bm25`) when you opt in, and tiered
+		Reciprocal Rank Fusion across a multi-store mesh.
+	</Card>
+	<Card title="Agent-operable" icon="puzzle">
+		Installed as an APM skill. `SKILL.md` routes an agent to one guided path
+		per intent before it touches a store.
+	</Card>
+</CardGrid>
+
+## The SGM(R) memory model
+
+Atlas organises claim-bearing knowledge in four optional layers. Recall walks
+down from the cheapest cue to the full record and stops as soon as the level
+in hand answers. Evidence sits underneath, immutable and outside ordinary
+recall.
+
+<LayerStack />
+
+Read [SGM(R) memory layers](/atlas/concepts/memory-layers/) for the rules each
+layer must satisfy, and [Raw evidence and provenance](/atlas/concepts/raw-evidence/)
+for how v0.15.0 binds a memory to a hashed selection of its source.
+
+## New in v0.15.0 (draft)
+
+The v0.15.0 line targets store contract `0.14.0`. Every addition is opt-in:
+store outputs are unchanged for stores that do not enable `capabilities.raw`
+or `capabilities.jdex`.
+
+<CardGrid>
+	<LinkCard
+		title="Raw evidence"
+		href="/atlas/concepts/raw-evidence/"
+		description="*.raw.md envelopes, Git LFS payloads, signed admission receipts, atlas ingest and atlas evidence."
+	/>
+	<LinkCard
+		title="JDex numbering"
+		href="/atlas/concepts/jdex/"
+		description="Johnny.Decimal addresses, a registry, transactional atlas mv, redirects and receipt-backed migrations."
+	/>
+	<LinkCard
+		title="Mesh and privacy"
+		href="/atlas/concepts/mesh-and-privacy/"
+		description="atlas:// references, mesh membership, restricted pages withheld from every mesh view."
+	/>
+	<LinkCard
+		title="Fleet policy"
+		href="/atlas/concepts/fleet-policy/"
+		description="Policy bindings, digest pinning, a 14-day last-known-good cache and fail-closed compliance."
+	/>
+</CardGrid>
+
+## Where to go next
+
+<CardGrid>
+	<LinkCard title="Install Atlas" href="/atlas/getting-started/install/" description="Install the skill with the APM CLI and check the prerequisites." />
+	<LinkCard title="Quickstart" href="/atlas/getting-started/quickstart/" description="Initialise a store, write a page, compile green and recall it." />
+	<LinkCard title="How Atlas works" href="/atlas/concepts/how-atlas-works/" description="Stores, contract, compile, recall and the agent path router." />
+	<LinkCard title="Troubleshooting" href="/atlas/troubleshooting/" description="Runbooks for compile failures, evidence, policy and moves." />
+</CardGrid>

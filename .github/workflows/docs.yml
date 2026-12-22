@@ -1,0 +1,123 @@
+name: Atlas docs (Astro)
+
+# Builds and checks the Astro Starlight docs site that lives under .apm/docs.
+# APM never copies .apm/ into consumers, so the site source never ships with the
+# skill; the consumer-install job in ci.yml asserts that on every PR.
+# Publishing is opt-in: the deploy job only runs on a manual dispatch from main
+# with publish=true AND the repository variable ATLAS_DOCS_PUBLISH set to "true".
+
+on:
+  pull_request:
+    paths:
+      - ".apm/docs/**"
+      - ".github/workflows/docs.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".apm/docs/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Deploy the built site to GitHub Pages (also requires vars.ATLAS_DOCS_PUBLISH == 'true')
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('atlas-docs-pr-{0}', github.ref) || 'atlas-docs-pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and check docs site
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .apm/docs
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Docs site stays inside .apm/docs
+        working-directory: .
+        run: |
+          if ! hits="$(git ls-files -- ':(glob)**/astro.config.*' ':(glob)**/content.config.ts' ':(glob)**/src/content/docs/**')"; then
+            echo "::error title=Docs confinement::git ls-files failed; failing closed."
+            exit 1
+          fi
+          outside="$(printf '%s\n' "$hits" | grep -v -e '^\.apm/docs/' -e '^$' || true)"
+          if [ -n "$outside" ]; then
+            printf '%s\n' "$outside"
+            echo "::error title=Docs site outside .apm/docs::Astro sources must live under .apm/docs so APM never installs them into consumers."
+            exit 1
+          fi
+          echo "docs_confinement=pass" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .apm/docs/.nvmrc
+          cache: npm
+          cache-dependency-path: .apm/docs/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test docs check scripts
+        run: npm run test:scripts
+
+      - name: Type, brand and sanitisation checks
+        run: npm run check
+
+      - name: Build documentation
+        # astro build validates every internal link (starlight-links-validator),
+        # then check:dist re-verifies links, anchors, sanitisation and banned domains.
+        run: npm run build
+
+      - name: Upload preview artefact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: atlas-docs-site
+          path: .apm/docs/dist
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Pages artefact
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          inputs.publish &&
+          vars.ATLAS_DOCS_PUBLISH == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: .apm/docs/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.ATLAS_DOCS_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

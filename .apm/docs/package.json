@@ -1,0 +1,34 @@
+{
+  "name": "atlas-docs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Sources of the Atlas documentation site. Lives under .apm/docs so APM never installs it into consumers.",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "start": "astro dev",
+    "build": "astro build && npm run check:dist",
+    "preview": "astro preview",
+    "astro": "astro",
+    "check": "astro check && npm run check:source",
+    "check:source": "node scripts/check-brand.mjs && node scripts/check-sanitise.mjs --source && node scripts/check-no-microsoft.mjs --source",
+    "check:dist": "node scripts/check-links.mjs && node scripts/check-sanitise.mjs --dist && node scripts/check-no-microsoft.mjs --dist",
+    "test:scripts": "node --test scripts/checks.test.mjs"
+  },
+  "dependencies": {
+    "@astrojs/sitemap": "3.7.8",
+    "@astrojs/starlight": "0.43.4",
+    "astro": "7.5.3",
+    "sharp": "0.35.6",
+    "starlight-links-validator": "0.27.2",
+    "starlight-llms-txt": "0.12.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "typescript": "5.9.3"
+  }
+}

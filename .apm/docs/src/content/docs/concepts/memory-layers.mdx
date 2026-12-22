@@ -1,0 +1,152 @@
+---
+title: SGM(R) memory layers
+description: The four Atlas layers — schema, gist, memory and raw — what each is for, the rules compile enforces between them, and how knowledge is promoted and distilled.
+---
+
+import LayerStack from '../../../components/LayerStack.astro';
+
+Atlas organises claim-bearing knowledge as **SGM**: **S**chema, **G**ist and
+**M**emory. v0.15.0 adds an optional fourth, evidential layer underneath —
+**R**aw — which makes the model **SGM(R)**. The layers are *progressive
+disclosure*: recall reads the cheapest layer that answers and only goes
+deeper when it must. They are optional: a page may skip the gist, and index
+membership never requires a schema.
+
+<LayerStack />
+
+## What each layer is for
+
+| Layer | `type` | Purpose | Lossy? |
+| --- | --- | --- | --- |
+| Schema | `schema` | The cue for a subject. It lists the gists of its folder with `kind: related` and is cued by the folder's `index.md`. | Yes, deliberately. |
+| Gist | `gist` | One short claim distilled from one or more same-folder parents, linked with `kind: derived_from`. Its `description` must be present in a parent. | Yes, deliberately. |
+| Memory | `memory`, or a gist-parent type: `experience`, `decision`, `lesson`, `recipe`, `protostar` (`document` is legacy) | The durable, human-readable record. | Yes; it is a written account. |
+| Raw (v0.15.0) | `raw` | An immutable, admitted capture of the source a memory derives from. | **No.** Every retained source is reconstructable byte for byte and verifiable against `content_hash`. |
+
+The reserved `index.md` of each folder is a **schema cue list**: it is not
+short-term memory, not a table of contents and not a copy of the memories.
+`hub.md` pages (work hubs) sit outside the memory walk.
+
+:::note[Suffixes are search handles]
+On a `CONTRACT.json` store the suffixes `.schema.md`, `.gist.md` and
+`.memory.md` only make files easy to find; frontmatter `type` is
+authoritative. Raw envelopes are the exception that proves the rule: their
+`.raw.md` suffix is also a discovery handle, and `type: raw` is still what
+counts.
+:::
+
+## Reading: recall walks down
+
+Recall cues schemas from the `index.md` listing, then walks schema → gist →
+memory and **stops as soon as the level in hand answers**. A schema often
+answers "what do we know about release engineering?"; a gist answers "what
+did we decide about pinning?"; only a detailed question needs the memory.
+Raw evidence is never an ordinary recall result: it is read explicitly with
+[`atlas evidence`](/atlas/reference/cli/evidence/), under a token budget, when
+someone needs to check the source.
+
+## Writing: distillation climbs up
+
+Knowledge enters at the bottom and is distilled upwards:
+
+1. **Raw → memory.** A source is admitted as a raw capture with
+   [`atlas ingest`](/atlas/reference/cli/ingest/). A memory cites the exact
+   lines it relies on through a `derived_from` edge whose selector and
+   `quote_hash` are computed by `atlas evidence selector` — never by a model.
+2. **Memory → gist.** A gist states one claim and lists its same-folder
+   parents with `kind: derived_from`. Its `description` must be found in one
+   of those parents after whitespace and common markdown normalisation, so a
+   gist cannot drift from its evidence.
+3. **Gist → schema.** A same-folder schema lists the gist with
+   `kind: related`.
+4. **Schema → index.** The folder's `index.md` cues the schema.
+
+When a memory is added or contradicted, path `remember` cascades the change to
+the owning gist and schema. If a live branch changes subject, remember adds a
+new suffixed schema linked to the prior one and cued by the index.
+
+## The rules compile enforces
+
+On the current `CONTRACT.json` shape:
+
+| Finding | Severity | Rule |
+| --- | --- | --- |
+| `schema_folder` | critical | Every gist is referenced by a same-folder `type: schema` page through `relates_to` with `kind: related`. A second schema in a folder is legal; a schema-only folder is not a failure. |
+| `schema_missing_from_index` | critical | Every `type: schema` page is cued by its folder's `index.md`. |
+| `stale_upper_page` | critical | A gist's `description` must be a normalised substring of one of its `derived_from` memory parents. |
+| `schema_cue_claim` | only when `compile.structure.mode` is not `off` (the default): critical for `error`, warning for `warn` | Verbatim memory prose copied into schema link-list items. Can be silenced per page with an inline ignore when `compile.allow_inline_ignores` is true. |
+| `missing_gist` | memory rung | A memory-type page (`experience`, `decision`, `lesson`, `recipe`, `document`, `memory`, `page`) that no valid gist derives from. `protostar` is exempt. |
+| `gist_parent` | memory rung | A gist needs one or more same-folder parents, none of them a gist, all of a gist-parent type, no duplicates. |
+| `legacy_document` | memory rung | `type: document` is a legacy durable object; migrate with path `memory-migrate`. Never rewritten automatically. |
+| `frame_members` | memory rung | Shipped-beta `SCHEMA.json` stores only: a folder with gists has exactly one `frame` listing exactly those gists. |
+
+Gist normalisation strips blockquote prefixes, replaces inline links with
+their labels, removes bold markers and collapses whitespace, while protecting
+inline code.
+
+### The memory rung
+
+The four "memory rung" findings take their severity from `memory.rung` in the
+contract:
+
+| `memory.rung` | Severity of `missing_gist`, `gist_parent`, `legacy_document`, `frame_members` | Effect on exit code |
+| --- | --- | --- |
+| absent or `info` (default) | `info` | none |
+| `warn` | `warning` | exit `1` |
+| `error` | `critical` | exit `2` |
+
+Change it with [`atlas schema memory-rung --set info|warn|error`](/atlas/reference/cli/schema/).
+A malformed `memory` block raises a critical `memory_rung` finding and the
+ladder falls back to `info`.
+
+:::tip[Inline ignores]
+A page can opt out of a memory-rung or `schema_cue_claim` finding with an
+HTML comment such as `<!-- atlas-ignore: missing_gist -->`, as long as
+`compile.allow_inline_ignores` is `true` (the value `atlas init` writes).
+Directory-scoped findings such as a folder-level `frame_members` cannot be
+ignored this way.
+:::
+
+## Provenance cardinality
+
+The v0.15.0 contract fixes how many links each layer has:
+
+| Edge | Cardinality |
+| --- | --- |
+| schema → gist | 1..N for populated coverage |
+| gist → memory | 1..N same-folder parents |
+| memory → raw | 0..N; cross-folder within the store is allowed |
+| raw backlinks | computed, never stored |
+
+A memory can therefore exist without any raw evidence (most do), and one raw
+capture can support several memories.
+
+## Capabilities and models
+
+Whether a store is SGM or SGM(R), free-layout or JDex-organised, is decided by
+two independent capability switches in `CONTRACT.json`:
+
+| `capabilities.raw` | `capabilities.jdex` | Model |
+| --- | --- | --- |
+| off | off | free-layout SGM |
+| on | off | free-layout SGM(R) |
+| off | on | JDex-organised SGM |
+| on | on | JDex-organised SGM(R) |
+
+All four are technically valid. Whether JDex is *required* for a store is a
+fleet-policy question, never a contract one. See
+[JDex numbering](/atlas/concepts/jdex/) and
+[Fleet policy](/atlas/concepts/fleet-policy/).
+
+## Related pages
+
+- [Author knowledge](/atlas/guides/author-knowledge/) — valid examples of each layer.
+- [Raw evidence and provenance](/atlas/concepts/raw-evidence/)
+- [Page types and frontmatter](/atlas/reference/page-types/)
+
+## Sources
+
+`SKILL.md`, `references/paths/atlas-memorise.md`, `references/templates/`,
+`scripts/atlas_cli/commands/validate.py`, `scripts/atlas_cli/core/claimtext.py`,
+`references/contracts/0.14.0/CONTRACT.json` (`capability_matrix`, `provenance`),
+`CHANGELOG.md`
