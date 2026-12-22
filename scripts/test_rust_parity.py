@@ -17,9 +17,12 @@ Both engines run, one after the other, in the *same absolute* workspace path
 run. Path-derived values (``local/<name>-<hash>`` ids, absolute roots in JSON)
 therefore agree without rewriting, and neither engine sees the other's writes.
 
-Normalisation (applied to stdout, stderr and text files alike):
+Normalisation:
 
 * ``atlas-rs`` (the binary's program name in usage text) reads as ``atlas.py``;
+* Click 8.1 and 8.2+ usage-error spelling is compared equivalently; empty
+  group help may also move from stdout/exit 0 to stderr/exit 2;
+* the remaining normalisations apply to stdout, stderr and text files alike;
 * the workspace path reads as ``<WS>``;
 * ISO date-times within 15 minutes of the wall clock read as ``<NOW>``
   (``migrate``/``promote``/eligibility stamps; fixed fixture and ``--now``
@@ -838,6 +841,13 @@ def _udiff(a: str, b: str, label: str) -> str:
 def compare(case: Case, py: Result, rs: Result) -> list[str]:
     """Human-readable parity failures (empty list = parity)."""
     problems: list[str] = []
+    if (
+        case.name in {"no-arguments", "usage-group-without-command"}
+        and (py.exit_code, rs.exit_code) == (2, 0)
+        and not py.stdout and not rs.stderr
+        and py.stderr.startswith("Usage: ") and py.stderr == rs.stdout
+    ):
+        py = Result(0, py.stderr, "", py.snapshot)
     if py.exit_code != rs.exit_code:
         problems.append(f"exit code: python={py.exit_code} rust={rs.exit_code}")
     py_ok, py_json = er.loads_json(py.stdout) if "--json" in case.args else (False, None)
@@ -848,7 +858,11 @@ def compare(case: Case, py: Result, rs: Result) -> list[str]:
             problems.append("stdout JSON differs at: " + ", ".join(paths) + "\n" + _udiff(json.dumps(py_json, indent=2), json.dumps(rs_json, indent=2), "stdout.json"))
     elif py.stdout != rs.stdout:
         problems.append("stdout differs:\n" + _udiff(py.stdout, rs.stdout, "stdout"))
-    if case.stderr == "exact" and py.stderr != rs.stderr:
+    py_err, rs_err = py.stderr, rs.stderr
+    if py.exit_code == rs.exit_code == 2:
+        py_err = er.normalise_click_usage_error(py_err)
+        rs_err = er.normalise_click_usage_error(rs_err)
+    if case.stderr == "exact" and py_err != rs_err:
         problems.append("stderr differs:\n" + _udiff(py.stderr, rs.stderr, "stderr"))
     elif case.stderr == "nonempty" and bool(py.stderr.strip()) != bool(rs.stderr.strip()):
         problems.append(f"stderr presence differs: python={bool(py.stderr.strip())} rust={bool(rs.stderr.strip())}")
@@ -860,6 +874,25 @@ def compare(case: Case, py: Result, rs: Result) -> list[str]:
                 + json.dumps({k: d[k] for k in ("only_python", "only_rust", "content_differs", "truncated")}, indent=2)
             )
     return problems
+
+
+class ClickCompatibility(unittest.TestCase):
+    def test_usage_error_spelling_only(self) -> None:
+        old = "Usage: atlas.py [OPTIONS]\nTry 'atlas.py -h' for help.\n\nError: No such option: --bogus\n"
+        new = "Usage: atlas.py [OPTIONS]\nTry 'atlas.py --help' for help.\n\nError: No such option '--bogus'.\n"
+        case = C("usage-unknown-option", "--bogus")
+        self.assertEqual(compare(case, Result(2, "", new, {}), Result(2, "", old, {})), [])
+        self.assertTrue(compare(case, Result(2, "", new.replace("--bogus", "--other"), {}), Result(2, "", old, {})))
+        self.assertEqual(er.normalise_click_usage_error("Try 'atlas.py --help' for help.\n"), "Try 'atlas.py --help' for help.\n")
+
+    def test_empty_group_help_still_requires_identical_content(self) -> None:
+        case = C("no-arguments")
+        py = Result(2, "", "Usage: atlas.py\n", {})
+        rs = Result(0, "Usage: atlas.py\n", "", {})
+        self.assertEqual(compare(case, py, rs), [])
+        self.assertTrue(compare(case, py, Result(0, "different\n", "", {})))
+        self.assertTrue(compare(case, Result(2, "", "", {}), Result(0, "", "", {})))
+        self.assertTrue(compare(C("another-case"), py, rs))
 
 
 # ---------------------------------------------------------------------------
@@ -1116,7 +1149,11 @@ class ExperimentalLauncher(unittest.TestCase):
         if found is None:
             self.skipTest("no atlas-rs binary")
         for args in (("--version",), ("--help",), ("id", "github.com/acme/alpha", "--json"), ("id",), ("--bogus",)):
-            rep = self.report(self.atlas(*args, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found)).stderr)
+            plain = self.atlas(*args)
+            proc = self.atlas(*args, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found))
+            self.assertEqual((proc.returncode, proc.stdout), (plain.returncode, plain.stdout))
+            self.assertTrue(proc.stderr.startswith(plain.stderr))
+            rep = self.report(proc.stderr)
             self.assertEqual(rep["status"], "match", rep)
 
 

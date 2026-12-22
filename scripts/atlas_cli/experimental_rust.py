@@ -20,6 +20,8 @@ Engines:
     single ``atlas-parity: {...}`` line, or is appended to
     ``ATLAS_PARALLEL_DIFF_LOG`` (JSON Lines) when that is set, leaving stderr
     exactly Python's.
+    Click-version-specific usage-error punctuation is normalised in the
+    comparison, but not in the forwarded output.
 
 Parallel mode never lets both engines mutate the same tree. The command line is
 parsed with the Python CLI's own Click definitions (``resilient_parsing``) and
@@ -538,6 +540,14 @@ def normalise_prog(text: str, prog: str) -> str:
     return _PROG_RE.sub(lambda _m: prog, text)
 
 
+def normalise_click_usage_error(text: str) -> str:
+    """Normalise Click 8.1 and 8.2+ usage-error spelling."""
+    if not text.startswith("Usage: "):
+        return text
+    text = re.sub(r"(?m)^(Try '[^'\n]+) --help(' for help\.)$", r"\1 -h\2", text)
+    return re.sub(r"(?m)^Error: No such option '(-{1,2}[\w-]+)'\.$", r"Error: No such option: \1", text)
+
+
 def normalise_paths(text: str, replacements: Sequence[tuple[str, str]]) -> str:
     """Replace each path (also in its JSON-escaped form) by its counterpart."""
     for old, new in replacements:
@@ -875,7 +885,10 @@ def run_parallel(argv: Sequence[str], *, prog: str, python_cmd: Sequence[str], p
         report["mode"] = "isolated" if iso is not None else "shared-tree"
         report["exit_code_equal"] = _exit_code(py.code) == _exit_code(rs.code)
         report["stdout_equal"] = py_out == rs_out
-        report["stderr_equal"] = py_err == rs_err
+        if _exit_code(py.code) == _exit_code(rs.code) == 2:
+            report["stderr_equal"] = normalise_click_usage_error(py_err) == normalise_click_usage_error(rs_err)
+        else:
+            report["stderr_equal"] = py_err == rs_err
         ok_py, j_py = loads_json(py_out)
         ok_rs, j_rs = loads_json(rs_out)
         if ok_py and ok_rs:
