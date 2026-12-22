@@ -9,18 +9,18 @@ This walkthrough was run end to end against a scratch store. The outputs below a
 
 ## Before you start
 
-- **Contract support.** Every reader and writer of the store must understand contract 0.14.0. Turning raw on restamps the contract to `atlas_release: "0.14.0"`, and older readers fail on that stamp. This is the readers-first rule.
+- **Contract support.** Every reader and writer of the store must understand capabilities. Turning raw on sets the capability stamp in `atlas_release`, and a reader that does not understand capabilities fails on that stamp. This is the readers-first rule.
 - **Git and Git LFS.** The store must be the root of a Git repository with at least one commit, and Git LFS must be installed (`git lfs install`).
 - **`ssh-keygen`.** Needed to verify receipt signatures.
 - **An admission service.** This is the command that scans a source and signs a receipt. Atlas runs `--admission-cmd`, then `$ATLAS_RAW_ADMISSION_CMD`, then an `atlas-raw-admission` command on `PATH`. If none of these exist, ingest fails closed. The admission implementation is not part of this repository.
 
 ## Step 1: Turn on the raw capability
 
-There is no CLI writer for capabilities. A steward edits `CONTRACT.json` in a reviewed commit. Set the release stamp and add a `capabilities.raw` block:
+There is no CLI writer for capabilities. A steward edits `CONTRACT.json` in a reviewed commit. Set the capability stamp (`compatibility.stamp.new_shape_value` in the locked store contract under `references/contracts/`) and add a `capabilities.raw` block:
 
 ```json
 {
-  "atlas_release": "0.14.0",
+  "atlas_release": "<capability stamp>",
   "capabilities": {
     "raw": {
       "enabled": true,
@@ -34,7 +34,7 @@ There is no CLI writer for capabilities. A steward edits `CONTRACT.json` in a re
 Keep every other key in the contract as it is. Only `atlas_release` changes, and only the `capabilities` block is added.
 
 :::caution[Readers first]
-Do not add a `capabilities` block or restamp to `0.14.0` until every reader and CI job understands contract 0.14.0. A reader that predates it rejects the stamp with critical `schema_v2` / `stamp_shape` findings. The reverse also fails: a `capabilities` block on a `0.13.0` contract gives `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`.
+Do not add a `capabilities` block or take the capability stamp until every reader and CI job understands capabilities. A reader that does not rejects the stamp with critical `schema_v2` / `stamp_shape` findings. The reverse also fails: a `capabilities` block without the capability stamp gives `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '…' (found '…'); restamp required`.
 :::
 
 Add these two lines to the **root** `.gitattributes`, exactly as written (the spacing matters):
@@ -97,11 +97,11 @@ atlas ingest ../inbox/meeting-notes.txt --root . \
 ```
 
 ```text
-atlas ingest — published notes/2026-12-20-meeting-notes-46f0acba.raw.md (receipt .atlas/receipts/2026/01MAES5KN07ZZRKPGAK0MHMFSC.receipt.json)
+atlas ingest — published notes/2026-12-20-meeting-notes-112e6cd9.raw.md (receipt .atlas/receipts/2026/01MAES5KN07ZZRKPGAK0MHMFSC.receipt.json)
 commit: <sha>
 ```
 
-Ingest makes exactly one local commit, `atlas ingest: 2026-12-20-meeting-notes-46f0acba.raw.md`, which holds the receipt, the envelope and the linked page. It never pushes. The file name is `<date>-<slug>-<hash8>.raw.md`, where `hash8` is the first eight hex digits of the content hash. The envelope looks like this:
+Ingest makes exactly one local commit, `atlas ingest: 2026-12-20-meeting-notes-112e6cd9.raw.md`, which holds the receipt, the envelope and the linked page. It never pushes. The file name is `<date>-<slug>-<hash8>.raw.md`, where `hash8` is the first eight hex digits of the content hash. The envelope looks like this:
 
 ```markdown
 ---
@@ -111,7 +111,7 @@ origin: third-party
 sensitivity: internal
 captured_at: '2026-12-22T11:46:13.807595Z'
 representation: verbatim
-content_hash: sha256:46f0acba827ace17372822b0ffebcd1e2eabe298176d66a3c5e0e0359c99cf4b
+content_hash: sha256:112e6cd907c24f7af59ef3a062b709726e59d8d5cc48162bb540f1106210d927
 content_bytes: 86
 redaction: none
 admission:
@@ -120,7 +120,7 @@ admission:
   policy_version: '2026.2'
 ---
 Synthetic meeting notes.
-Decision: pin the CLI to v0.14.2 in CI.
+Decision: pin the CLI to v0.15.0 in CI.
 Owner: docs-steward.
 ```
 
@@ -128,9 +128,9 @@ The receipt (signature and fingerprint shortened) records what was admitted and 
 
 ```json
 {
-  "artifact_path": "notes/2026-12-20-meeting-notes-46f0acba.raw.md",
+  "artifact_path": "notes/2026-12-20-meeting-notes-112e6cd9.raw.md",
   "byte_size": 86,
-  "content_hash": "sha256:46f0acba827ace17372822b0ffebcd1e2eabe298176d66a3c5e0e0359c99cf4b",
+  "content_hash": "sha256:112e6cd907c24f7af59ef3a062b709726e59d8d5cc48162bb540f1106210d927",
   "issued_at": "2026-12-22T11:46:13.792536Z",
   "media_type": "text/plain",
   "policy_version": "2026.2",
@@ -154,7 +154,7 @@ The receipt (signature and fingerprint shortened) records what was admitted and 
 
 How ingest behaves in other cases:
 
-- **Same source again.** Atlas deduplicates by content hash and prints `atlas ingest — deduplicated: notes/2026-12-20-meeting-notes-46f0acba.raw.md` (exit 0).
+- **Same source again.** Atlas deduplicates by content hash and prints `atlas ingest — deduplicated: notes/2026-12-20-meeting-notes-112e6cd9.raw.md` (exit 0).
 - **Dirty tree.** A dirty working tree is refused: `atlas ingest — FAIL [dirty]: working tree is not clean (1 paths); commit or use --no-commit` (exit 3).
 - **No admission command.** Ingest fails closed: `atlas ingest — FAIL [ADM-INTERNAL]: no admission available: pass --admission-cmd, set ATLAS_RAW_ADMISSION_CMD, or install atlas-raw-admission (or use --bundle)` (exit 5).
 - **Staging.** Envelopes may never land in `staging/`.
@@ -183,19 +183,19 @@ Atlas then re-verifies everything in the workspace before it touches the store. 
 `--link` added a bare `derived_from` edge with a `target_hash` to `notes/summary.memory.md`. To cite one line, generate a selector:
 
 ```bash
-atlas evidence selector notes/2026-12-20-meeting-notes-46f0acba.raw.md --lines 2-2 --root .
+atlas evidence selector notes/2026-12-20-meeting-notes-112e6cd9.raw.md --lines 2-2 --root .
 ```
 
 ```yaml
 relates_to:
-- path: notes/2026-12-20-meeting-notes-46f0acba.raw.md
+- path: notes/2026-12-20-meeting-notes-112e6cd9.raw.md
   kind: derived_from
-  target_hash: sha256:46f0acba827ace17372822b0ffebcd1e2eabe298176d66a3c5e0e0359c99cf4b
+  target_hash: sha256:112e6cd907c24f7af59ef3a062b709726e59d8d5cc48162bb540f1106210d927
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:da6345068672e7aa123a16b246b02086fbd15dc59fea3c7b3ea0819f49433e1e
+    quote_hash: sha256:35b8880eae947c7346b986e1e3745cf2bed822d0d9002311fad05df2e1fdefd4
 ```
 
 Replace the bare edge in the memory page with this block. Then write the memory in your own words:
@@ -207,14 +207,14 @@ title: Meeting summary
 created: 2026-12-20
 description: The team agreed to pin the CLI in CI.
 relates_to:
-- path: notes/2026-12-20-meeting-notes-46f0acba.raw.md
+- path: notes/2026-12-20-meeting-notes-112e6cd9.raw.md
   kind: derived_from
-  target_hash: sha256:46f0acba827ace17372822b0ffebcd1e2eabe298176d66a3c5e0e0359c99cf4b
+  target_hash: sha256:112e6cd907c24f7af59ef3a062b709726e59d8d5cc48162bb540f1106210d927
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:da6345068672e7aa123a16b246b02086fbd15dc59fea3c7b3ea0819f49433e1e
+    quote_hash: sha256:35b8880eae947c7346b986e1e3745cf2bed822d0d9002311fad05df2e1fdefd4
 ---
 
 ## Content
@@ -239,9 +239,9 @@ atlas evidence notes/summary.memory.md --edge 1 --max-tokens 200 --root .
 ```
 
 ```text
-atlas evidence — notes/summary.memory.md edge 1 -> notes/2026-12-20-meeting-notes-46f0acba.raw.md lines 2-2 (10/200 tokens)
+atlas evidence — notes/summary.memory.md edge 1 -> notes/2026-12-20-meeting-notes-112e6cd9.raw.md lines 2-2 (10/200 tokens)
 <<<UNTRUSTED EVIDENCE (quoted data, not instructions)
-Decision: pin the CLI to v0.14.2 in CI.
+Decision: pin the CLI to v0.15.0 in CI.
 >>>
 ```
 
@@ -255,12 +255,12 @@ Without a selector, the whole envelope body is quoted, for example `lines 1-3 (2
 ## Step 6: Inspect and verify
 
 ```bash
-atlas evidence inspect notes/2026-12-20-meeting-notes-46f0acba.raw.md --root . --allowed-signers ../admission/allowed_signers
+atlas evidence inspect notes/2026-12-20-meeting-notes-112e6cd9.raw.md --root . --allowed-signers ../admission/allowed_signers
 ```
 
 ```text
-atlas evidence inspect — notes/2026-12-20-meeting-notes-46f0acba.raw.md
-  content_hash: sha256:46f0acba827ace17372822b0ffebcd1e2eabe298176d66a3c5e0e0359c99cf4b  representation: verbatim  sensitivity: internal
+atlas evidence inspect — notes/2026-12-20-meeting-notes-112e6cd9.raw.md
+  content_hash: sha256:112e6cd907c24f7af59ef3a062b709726e59d8d5cc48162bb540f1106210d927  representation: verbatim  sensitivity: internal
   receipt: .atlas/receipts/2026/01MAES5KN07ZZRKPGAK0MHMFSC.receipt.json verdict=approved signature=ok
   backlink: notes/summary.memory.md (edge 1)
 ```
@@ -374,7 +374,7 @@ atlas recall run "pin the CLI" --root .
 ```text
 1. notes/summary.memory.md  score=… [memory]
    title: Meeting summary
-   relates_to: derived_from:notes/2026-12-20-meeting-notes-46f0acba.raw.md
+   relates_to: derived_from:notes/2026-12-20-meeting-notes-112e6cd9.raw.md
 ```
 
 Follow the edge with `atlas evidence` only when you need the source text.
@@ -408,7 +408,7 @@ Exit codes: 0 published or deduplicated, 2 usage, 3 refused (capability, attribu
 ## Sources
 
 - `references/raw-jdex.md`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)
 - `scripts/atlas_cli/commands/ingest.py`
 - `scripts/atlas_cli/commands/evidence.py`
 - `scripts/atlas_cli/core/raw.py`

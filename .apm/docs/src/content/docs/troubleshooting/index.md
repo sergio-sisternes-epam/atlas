@@ -14,7 +14,7 @@ Most Atlas problems show up first as a compile finding or as a refused write. Fi
 | `[relates_to] …: relates_to broken path: …` | Edge path not relative to the store root, or target moved | [Compile failures](/atlas/troubleshooting/compile-failures/#relates_to) |
 | `[no_answerable_in_staging] …: staging is not empty` | Unpromoted files in `staging/` | [Compile failures](/atlas/troubleshooting/compile-failures/#no_answerable_in_staging) |
 | `[schema_folder] …: gist … is not listed by any same-folder type=schema page` | New gist without a schema edge | [Compile failures](/atlas/troubleshooting/compile-failures/#schema_folder-and-other-schema-findings) |
-| `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '0.14.0'` | Capabilities added without the stamp | [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities) |
+| `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '…'` | Capabilities added without the capability stamp | [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities) |
 | `.atlas-upgrade.lock present: …` | Another writer is running or was interrupted | [Upgrade a store](/atlas/guides/upgrade-a-store/#the-writer-lock) |
 | `[RAW-ATTRIBUTES] .gitattributes: root .gitattributes must contain the exact line …` | Raw capability on, attributes missing | [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/#raw-attributes) |
 | `[RAW-PAYLOAD-MISSING] …: payload … is not a Git LFS pointer` | A hydrated `.raw.blob` was edited, or the blob is untracked | [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/#raw-payload-missing) |
@@ -96,7 +96,7 @@ internal_links	decisions/retry-delay.memory.md	broken link: ceiling.md
 internal_links	decisions/retry-delay.memory.md	broken link: ./backoff.md
 ```
 
-Findings sit in three arrays: `critical`, `warnings` and `info`. The array a finding sits in gives its severity. Core findings carry `id`, `path` and `msg`. Rung-controlled findings, such as `missing_gist`, also carry `severity`. Contract 0.14.0 findings (`RAW-*`, `SELECTOR-*`, `JDEX-*`, `REDIRECT-*`, `LINK-INTO-INBOX`) use the full shape, where `id` duplicates `code`:
+Findings sit in three arrays: `critical`, `warnings` and `info`. The array a finding sits in gives its severity. Core findings carry `id`, `path` and `msg`. Rung-controlled findings, such as `missing_gist`, also carry `severity`. Capability findings (`RAW-*`, `SELECTOR-*`, `JDEX-*`, `REDIRECT-*`, `LINK-INTO-INBOX`) use the full shape, where `id` duplicates `code`:
 
 ```json
 {"id":"RAW-ATTRIBUTES","code":"RAW-ATTRIBUTES","severity":"critical","blocking":true,"path":".gitattributes","msg":"root .gitattributes must contain the exact line '*.raw.md   -filter -text'","store_key":"store"}
@@ -112,7 +112,7 @@ Fix the cause, then re-run compile. Where a finding is a deliberate exception on
 <!-- atlas-ignore: not_just_links -->
 ```
 
-The comment works for per-page core checks: `frontmatter`, `okf_compliance`, `not_just_links`, `internal_links`, `relates_to` and `page_contract`. It also works for schema-cue and memory-rung findings reported against a file. Setting `compile.allow_inline_ignores: false` in the contract switches off ignores for the schema-cue and memory-rung findings only; the per-page core checks still honour the comment. Contract 0.14.0 findings (`RAW-*`, `JDEX-*`, `LINK-INTO-INBOX`) cannot be ignored inline.
+The comment works for per-page core checks: `frontmatter`, `okf_compliance`, `not_just_links`, `internal_links`, `relates_to` and `page_contract`. It also works for schema-cue and memory-rung findings reported against a file. Setting `compile.allow_inline_ignores: false` in the contract switches off ignores for the schema-cue and memory-rung findings only; the per-page core checks still honour the comment. Capability findings (`RAW-*`, `JDEX-*`, `LINK-INTO-INBOX`) cannot be ignored inline.
 
 :::caution
 An ignore comment hides the finding from CI as well. Use it only for a deliberate, reviewed exception, never to make a red build green.
@@ -139,5 +139,5 @@ The evidence, move and JDex commands share one convention:
 - `scripts/atlas_cli/commands/validate.py`
 - `scripts/atlas_cli/core/capabilities.py`
 - `scripts/atlas_cli/core/compile_v015.py`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)
 - `SKILL.md`

@@ -9,7 +9,7 @@ The outputs below are real captures from a scratch store keyed `example.org/test
 
 ## Before you start
 
-- **Contract support.** Every reader and writer of the store must understand contract 0.14.0. `--apply` stamps `atlas_release: "0.14.0"` and writes `capabilities.jdex`, which older readers reject. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
+- **Contract support.** Every reader and writer of the store must understand capabilities. `--apply` sets the capability stamp in `atlas_release` and writes `capabilities.jdex`, which a reader without capability support rejects. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
 - **Git.** The store root must be a Git repository with at least one commit and a clean working tree.
 - **Steward.** The approver is a steward slug matching `^[a-z0-9][a-z0-9-]*$`, for example `docs-steward`.
 - **Out-of-store paths.** Plans (`--out`) and the staging worktree (`--staging`) must be **outside** the store.
@@ -174,7 +174,7 @@ It then builds the migration in the staging worktree:
 
 - moves the files and keeps raw blob ids identical
 - writes the registry and `.atlas/redirects.yaml`
-- sets `capabilities.jdex` and stamps `atlas_release: "0.14.0"`
+- sets `capabilities.jdex` and the capability stamp in `atlas_release`
 - runs `compile --migration-check`
 
 Finally it commits on `atlas-migration/<migration_id>` with the message `atlas jdex migrate: <id> (approved by docs-steward)` and tags the pre-migration commit `atlas-migration/pre-jdex-<migration_id>`.

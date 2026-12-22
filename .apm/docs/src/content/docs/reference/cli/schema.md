@@ -29,7 +29,7 @@ atlas schema upgrade [--root <store>] [--to 2.0] [--apply | --dry-run] [--json]
 | `--root TEXT` | all | current directory | Atlas store root. |
 | `--claim TEXT` | `new` | — | Claimed folder prefix (repeatable). |
 | `--force` | `install` | off | Overwrite an existing overlay (required if its required keys changed). |
-| `--set [info\|warn\|error]` | `memory-rung` | required | `memory.rung` severity for `legacy_document`/`missing_gist`/`gist_parent`/`frame_members`. |
+| `--set [info\|warn\|error]` | `memory-rung` | required | `memory.rung` severity for `legacy_document`/`missing_gist`/`gist_parent`. |
 | `--to TEXT` | `upgrade` | `2.0` | Target version; only `2.0` is accepted. |
 | `--apply / --dry-run` | `upgrade` | `--dry-run` | Write SCHEMA 2.0 and the compatibility overlay, or preview. |
 | `--json` | all | off | Machine-readable output. |
@@ -42,7 +42,7 @@ atlas schema upgrade [--root <store>] [--to 2.0] [--apply | --dry-run] [--json]
 **install**:
 
 1. Reads the overlay and validates `contribution_id`.
-2. On a SCHEMA 2.0 host, validates the contribution envelope. An accepted extension slot adds a note that the store then needs Atlas ≥ 0.13.1 to compile.
+2. On a SCHEMA 2.0 host, validates the contribution envelope. An accepted extension slot adds a note that the store then needs an Atlas release that supports extension slots to compile.
 3. Checks the `templates.by_type` names, which must be kebab-case.
 4. Refuses to replace an existing overlay whose required-keys fingerprint changed (or which is unreadable) unless `--force` is given.
 5. Copies `templates/<type>.md` for each type the overlay adds, but never over an existing template.

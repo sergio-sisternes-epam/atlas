@@ -135,7 +135,7 @@ Text output prints `atlas jdex <verb> — ok|FAIL[: error]`, then whichever of `
   "counts": {"JDEX-MIGRATION-PENDING": 1},
   "plan_digest": null,
   "revision": "033bbd958f5876e8a90a25132a780cfb8410109c",
-  "tool_version": "atlas 0.14.2 / jdex 0.1.1",
+  "tool_version": "atlas 0.15.0 / jdex 0.1.1",
   "time": "2027-01-15T09:00:00Z"
 }
 ```

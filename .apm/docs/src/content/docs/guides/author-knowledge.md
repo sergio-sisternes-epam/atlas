@@ -110,7 +110,7 @@ why longer and shorter ceilings were rejected.
 
 Gist rules:
 
-- **Parents.** Each `derived_from` parent must be a `memory`, `experience`, `decision`, `lesson`, `recipe`, `document` or `protostar` page in the same folder. A parent may never be another gist, a schema or a frame. A shared cluster gist lists every parent.
+- **Parents.** Each `derived_from` parent must be a `memory`, `experience`, `decision`, `lesson`, `recipe`, `document` or `protostar` page in the same folder. A parent may never be another gist or a schema. A shared cluster gist lists every parent.
 - **Description match.** A non-empty gist `description` must appear in the body or description of at least one parent. The match is exact after whitespace and common markup are normalised. If you edit the parent and the sentence disappears, compile reports `stale_upper_page`.
 - **No placeholder gists.** Never write a title-only gist just to clear `missing_gist`. That finding is informational by default.
 
@@ -372,10 +372,6 @@ relates_to:
 
 A protostar also links its origin page with `kind: derived_from`. `document` is a legacy durable type: compile reports `legacy_document` (info) and suggests moving toward memory and gist through path `memory-migrate`.
 
-:::note[Frames]
-`frame` pages belong to the older `SCHEMA.json` beta shapes. Frame rules (`frame_members`) run only when the contract is not on the current stamp. On current `CONTRACT.json` stores, use `type: schema` pages as shown above.
-:::
-
 ## Sources
 
 - `references/templates/memory.md`
@@ -388,7 +384,6 @@ A protostar also links its origin page with `kind: derived_from`. `document` is 
 - `references/templates/work.md`
 - `references/templates/protostar.md`
 - `references/templates/document.md`
-- `references/templates/frame.md`
 - `references/paths/remember.md`
 - `references/paths/schema.md`
 - `scripts/atlas_cli/commands/validate.py`

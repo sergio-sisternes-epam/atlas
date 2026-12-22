@@ -23,7 +23,7 @@ See [Install](/atlas/getting-started/install/).
 
 ```text
 $ atlas --version
-atlas, version 0.14.2
+atlas, version 0.15.0
 ```
 
 `--version` and `--help` are accepted at the top level. `-h` is an alias for `--help` on every command and group. The top-level help ends with the gate legend: `Exit: 0 ok/non-blocking dependency warnings · 1 actionable warnings · 2 critical`.

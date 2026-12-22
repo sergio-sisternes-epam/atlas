@@ -16,7 +16,7 @@ atlas init [--root <store>] [--force] [--schema-version 1.0|2.0] [--json]
 | Option | Value | Default | Meaning |
 |---|---|---|---|
 | `--root` | path | current directory | Atlas store root. Created if missing. |
-| `--force` | flag | off | Overwrite an existing `CONTRACT.json` (and remove a stale `SCHEMA.json` after the new file is written). |
+| `--force` | flag | off | Overwrite an existing `CONTRACT.json`. |
 | `--json` | flag | off | Machine-readable output. |
 | `--schema-version` | `1.0` or `2.0` | `1.0` | SCHEMA envelope version. `1.0` stays current behaviour; `2.0` adds a disabled `recall` block. |
 | `--help` | flag | | Show help and exit. |
@@ -24,11 +24,11 @@ atlas init [--root <store>] [--force] [--schema-version 1.0|2.0] [--json]
 ## Behaviour
 
 1. Resolves `--root` (or the current directory) and creates it if needed.
-2. Refuses if `SCHEMA.json` or `CONTRACT.json` at the root is a symlink — even with `--force` — so a write can never follow a link outside the store.
-3. Refuses if a contract file (`SCHEMA.json` or `CONTRACT.json`) already exists and `--force` is not set.
+2. Refuses if the contract file at the root is a symlink — even with `--force` — so a write can never follow a link outside the store.
+3. Refuses if `CONTRACT.json` already exists and `--force` is not set.
 4. Refuses any `--schema-version` other than `1.0` or `2.0`.
 5. With `--force` on an existing store, takes the shared store lock (`.atlas-upgrade.lock`, tag `init-force`) so a concurrent `atlas schema upgrade` or other contract writer cannot race the rewrite. If the lock is held, the command exits `2`.
-6. Writes `CONTRACT.json`, then (with `--force`) deletes a stale `SCHEMA.json`. The write order means a failure leaves the old file in place rather than no contract at all.
+6. Writes `CONTRACT.json` atomically, so a failure leaves the old file in place rather than no contract at all.
 7. Copies every `references/templates/*.md` from the installed skill into `<store>/templates/` (overwriting same-named files).
 8. Writes `index.md` and `log.md` only if they are missing, or always with `--force`.
 
@@ -36,7 +36,7 @@ The generated contract is stamped with:
 
 - `schema_version`: the `--schema-version` value;
 - `atlas_id`: the store directory name (for example `example-atlas`) — `atlas store init` later restamps it with the real `host/org/repo` id;
-- `atlas_release`: `0.13.0` (the current contract-file write model);
+- `atlas_release`: the base stamp (see [stamps](/atlas/reference/contract/#atlas_release-stamps));
 - `types.recommended`: `experience`, `decision`, `lesson`, `recipe`, `work`, `protostar`, `gist`, `schema`, `memory`;
 - `memory.layers`: `schema`, `gist`, `memory`;
 - `query.search_engine`: `grep`.

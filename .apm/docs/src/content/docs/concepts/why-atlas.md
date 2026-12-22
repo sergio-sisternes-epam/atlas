@@ -94,7 +94,7 @@ New surfaces arrive as capabilities that a store opts into. Raw evidence and
 JDex numbering sit behind `capabilities.raw` and `capabilities.jdex`; a store
 that does not enable them keeps its existing outputs. A store may not add a
 capabilities block until every reader and writer of that store understands
-contract 0.14.0 (the *readers-first* rule; see
+capabilities (the *readers-first* rule; see
 [Upgrade a store](/atlas/guides/upgrade-a-store/)).
 
 ## Patterns Atlas builds on
@@ -152,6 +152,6 @@ For licence terms and full attribution, see
 ## Sources
 
 `README.md`, `SKILL.md`, `apm.yml`, `CHANGELOG.md`,
-`references/contracts/0.14.0/CONTRACT.json` (`compatibility`, `provenance`,
+the locked store contract under `references/contracts/` (`compatibility`, `provenance`,
 `raw_primitive`), `scripts/atlas_cli/commands/validate.py`,
 `scripts/atlas_cli/core/engine_preference.py`

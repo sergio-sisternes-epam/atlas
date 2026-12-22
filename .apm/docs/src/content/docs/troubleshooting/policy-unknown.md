@@ -122,4 +122,4 @@ Two other commands react to an unknown policy:
 - `scripts/atlas_cli/core/capabilities.py`
 - `scripts/atlas_cli/commands/jdex_cmd.py`
 - `scripts/atlas_cli/commands/validate.py`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)

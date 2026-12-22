@@ -43,7 +43,7 @@ atlas mv [OPTIONS] SRC DST
 
 **Refusals (exit 3).** The move is refused when:
 
-- either path escapes the store, crosses a symlink, or is reserved. Reserved paths are `CONTRACT.json`, `SCHEMA.json`, `index.md`, `log.md`, `atlas-mesh.json`, `.gitattributes`, `.gitignore`, and anything under `.git`, `.atlas`, `staging`, `schema.d`, `tasks`, `templates`, `.atlas-index` or `mesh`;
+- either path escapes the store, crosses a symlink, or is reserved. Reserved paths are `CONTRACT.json`, `index.md`, `log.md`, `atlas-mesh.json`, `.gitattributes`, `.gitignore`, and anything under `.git`, `.atlas`, `staging`, `schema.d`, `tasks`, `templates`, `.atlas-index` or `mesh`;
 - `SRC` is missing or untracked;
 - `DST` already exists;
 - `DST` is an unrestored redirect address and `--restore` was not given (`REDIRECT-ADDRESS-REUSE`);

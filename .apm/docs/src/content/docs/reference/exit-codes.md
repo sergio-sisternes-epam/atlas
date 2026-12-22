@@ -261,7 +261,7 @@ The dirty-tree check ignores `.atlas/indexes/`, `.atlas/policy/`, `.atlas-upgrad
 
 Reserved paths that `mv` never moves:
 
-- Files: `CONTRACT.json`, `SCHEMA.json`, `index.md`, `log.md`, `atlas-mesh.json`, `.gitattributes` and `.gitignore`.
+- Files: `CONTRACT.json`, `index.md`, `log.md`, `atlas-mesh.json`, `.gitattributes` and `.gitignore`.
 - Directories: `.git`, `.atlas`, `staging`, `schema.d`, `tasks`, `templates`, `.atlas-index` and `mesh`.
 
 ## atlas jdex migrate

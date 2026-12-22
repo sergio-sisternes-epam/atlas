@@ -71,7 +71,7 @@ new suffixed schema linked to the prior one and cued by the index.
 
 ## The rules compile enforces
 
-On the current `CONTRACT.json` shape:
+On a `CONTRACT.json` store:
 
 | Finding | Severity | Rule |
 | --- | --- | --- |
@@ -79,10 +79,9 @@ On the current `CONTRACT.json` shape:
 | `schema_missing_from_index` | critical | Every `type: schema` page is cued by its folder's `index.md`. |
 | `stale_upper_page` | critical | A gist's `description` must be a normalised substring of one of its `derived_from` memory parents. |
 | `schema_cue_claim` | only when `compile.structure.mode` is not `off` (the default): critical for `error`, warning for `warn` | Verbatim memory prose copied into schema link-list items. Can be silenced per page with an inline ignore when `compile.allow_inline_ignores` is true. |
-| `missing_gist` | memory rung | A memory-type page (`experience`, `decision`, `lesson`, `recipe`, `document`, `memory`, `page`) that no valid gist derives from. `protostar` is exempt. |
+| `missing_gist` | memory rung | A memory-type page (`experience`, `decision`, `lesson`, `recipe`, `document`, `memory`) that no valid gist derives from. `protostar` is exempt. |
 | `gist_parent` | memory rung | A gist needs one or more same-folder parents, none of them a gist, all of a gist-parent type, no duplicates. |
 | `legacy_document` | memory rung | `type: document` is a legacy durable object; migrate with path `memory-migrate`. Never rewritten automatically. |
-| `frame_members` | memory rung | Shipped-beta `SCHEMA.json` stores only: a folder with gists has exactly one `frame` listing exactly those gists. |
 
 Gist normalisation strips blockquote prefixes, replaces inline links with
 their labels, removes bold markers and collapses whitespace, while protecting
@@ -90,10 +89,10 @@ inline code.
 
 ### The memory rung
 
-The four "memory rung" findings take their severity from `memory.rung` in the
+The three "memory rung" findings take their severity from `memory.rung` in the
 contract:
 
-| `memory.rung` | Severity of `missing_gist`, `gist_parent`, `legacy_document`, `frame_members` | Effect on exit code |
+| `memory.rung` | Severity of `missing_gist`, `gist_parent`, `legacy_document` | Effect on exit code |
 | --- | --- | --- |
 | absent or `info` (default) | `info` | none |
 | `warn` | `warning` | exit `1` |
@@ -107,8 +106,8 @@ ladder falls back to `info`.
 A page can opt out of a memory-rung or `schema_cue_claim` finding with an
 HTML comment such as `<!-- atlas-ignore: missing_gist -->`, as long as
 `compile.allow_inline_ignores` is `true` (the value `atlas init` writes).
-Directory-scoped findings such as a folder-level `frame_members` cannot be
-ignored this way.
+Directory-scoped findings cannot be ignored this way, because there is no page
+to hold the comment.
 :::
 
 ## Provenance cardinality
@@ -152,5 +151,6 @@ fleet-policy question, never a contract one. See
 
 `SKILL.md`, `references/paths/atlas-memorise.md`, `references/templates/`,
 `scripts/atlas_cli/commands/validate.py`, `scripts/atlas_cli/core/claimtext.py`,
-`references/contracts/0.14.0/CONTRACT.json` (`capability_matrix`, `provenance`),
+the locked store contract under `references/contracts/` (`capability_matrix`,
+`provenance`),
 `CHANGELOG.md`

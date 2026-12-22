@@ -26,7 +26,7 @@ The package manifest (`apm.yml`) declares:
 
 ```yaml
 name: atlas
-version: 0.14.2
+version: 0.15.0
 type: hybrid
 dependencies:
   apm:
@@ -132,7 +132,7 @@ Several hard rules in `SKILL.md` shape every session:
 - **Formal lookup.** It always goes through path `recall` and `atlas recall run` or `atlas graph`. A whole-tree `grep` is not recall.
 - **Staging.** `staging/` never answers.
 - **Writes.** A write is complete only when `atlas compile` exits 0.
-- **Schema changes.** These go through path `schema` and the CLI. Agents never hand-edit `CONTRACT.json`, `SCHEMA.json` or `schema.d/`.
+- **Schema changes.** These go through path `schema` and the CLI. Agents never hand-edit `CONTRACT.json` or `schema.d/`.
 - **Help.** Help explains; it never executes.
 
 ## What is not shipped

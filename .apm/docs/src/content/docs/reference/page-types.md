@@ -37,8 +37,6 @@ The roles are taken from the reference contract. "Required by compile" is the `t
 | `gist` | A short summary of one or more parent pages in the same folder, linked to each with `derived_from`. | `type`, `title`, `created` | `templates/gist.md` | recommended |
 | `schema` | Owns the gists in its folder (`related` edges) and is cued from the folder's `index.md`. | `type`, `title`, `created` | `templates/schema.md` | recommended |
 | `document` | Legacy durable object. Still valid to read. Reported on the memory rung (`legacy_document`). | `type`, `title`, `created` | `templates/document.md` | legacy |
-| `frame` | The memory-layer grouping type of the shipped 0.13.0-beta `SCHEMA.json` shapes. It lists every gist in its folder with `related` edges. | none (no `by_type` entry) | `templates/frame.md` | shipped beta |
-| `page` | The memory episode type of shipped 0.13.0-beta. It is still accepted as a gist parent and checked by `missing_gist`. | none | none | shipped beta |
 | `raw` | A raw evidence envelope (`*.raw.md`). Checked by the raw validator, not by the page rules. | see [raw envelopes](#raw-envelopes) | none | current (needs `capabilities.raw`) |
 
 `types.recommended` in a fresh contract lists `experience`, `decision`, `lesson`, `recipe`, `work`, `protostar`, `gist`, `schema` and `memory`. `templates.by_type` also keeps `document`, so legacy pages still need `type`, `title` and `created`.
@@ -90,7 +88,7 @@ relates_to:
 | `supersedes` | This page replaces the target; prefer it for current guidance. |
 | `implements` | This page carries out the target plan, decision or `work_id` scope. |
 | `derived_from` | This page was distilled or extracted from the target. Gists use it for their parents. A `derived_from` edge to a `*.raw.md` file is a [raw edge](#raw-derived_from-edges). |
-| `related` | A generic association when no tighter kind fits. Schemas and frames use it for their gists. |
+| `related` | A generic association when no tighter kind fits. Schemas use it for their gists. |
 
 `relates_to` must be a list. Otherwise compile reports `relates_to must be a list of {path, role} objects`. An entry with no `path` is also a `relates_to` finding.
 
@@ -136,10 +134,9 @@ To retire guidance, give the replacement page a `supersedes` edge to the old pag
 
 The memory-layer types are checked by folder. These findings are info by default and are governed by `memory.rung`; see [diagnostics](/atlas/reference/diagnostics/#memory-layer-ladder).
 
-- A `gist` lists one or more parents with `derived_from`. All of them must be in the gist's folder. A parent must be an `experience`, `decision`, `lesson`, `recipe`, `document`, `memory`, `page` or `protostar`; it is never another gist or a frame (`gist_parent`).
-- A page of type `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `page` with no gist deriving from it gets `missing_gist`.
-- Under the current `CONTRACT.json` shape, every gist must be listed by a `schema` page in the same folder with kind `related` (`schema_folder`), and each schema page must be cued from its folder's `index.md` (`schema_missing_from_index`). More than one schema per folder is allowed when the subjects differ. Name schema files with the `.schema.md` suffix to make them easy to find; the type stays `schema`.
-- Under the shipped beta `SCHEMA.json` shapes, a folder with gists has exactly one `frame` that lists each gist once (`frame_members`). A lone gist still gets a frame. A folder with no gists has no frame.
+- A `gist` lists one or more parents with `derived_from`. All of them must be in the gist's folder. A parent must be an `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `protostar`; it is never another gist (`gist_parent`).
+- A page of type `experience`, `decision`, `lesson`, `recipe`, `document` or `memory` with no gist deriving from it gets `missing_gist`.
+- Every gist must be listed by a `schema` page in the same folder with kind `related` (`schema_folder`), and each schema page must be cued from its folder's `index.md` (`schema_missing_from_index`). More than one schema per folder is allowed when the subjects differ. Name schema files with the `.schema.md` suffix to make them easy to find; the type stays `schema`.
 
 ## Templates
 
@@ -329,24 +326,6 @@ relates_to: []
 
 Body sections: `## Content`, `## Provenance`, `## Related`. To move document pages to the memory model, see [atlas memory-migrate](/atlas/reference/cli/memory-migrate/).
 
-### frame (shipped beta)
-
-```markdown
----
-# Required: type, title, created
-# Recommended: description, origin, sensitivity
-type: frame
-title:
-created:
-description:
-origin:  # internal | third-party | user | derived
-sensitivity:  # public | internal | restricted
-relates_to: []  # [{path: <gist>, kind: related}, ...] — every gist in this folder
----
-```
-
-Body sections: `## Content`, `## Provenance`, `## Related`. A frame groups its folder's gists but does not rewrite them. Its members are always gists, never memory episodes or other types.
-
 ## Raw envelopes
 
 :::note[Opt-in capability]
@@ -367,7 +346,7 @@ origin: user
 sensitivity: internal
 captured_at: '2026-12-01T09:00:00Z'
 representation: verbatim
-content_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89
+content_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
 content_bytes: 104
 redaction: none
 admission:
@@ -376,7 +355,7 @@ admission:
   policy_version: '2026.2'
 ---
 Line one of the meeting transcript.
-We agreed to pin the CLI to v0.14.2.
+We agreed to pin the CLI to v0.15.0.
 Line three closes the meeting.
 ```
 
@@ -425,14 +404,14 @@ A memory page cites evidence with a `relates_to` entry whose `kind` is `derived_
 
 ```yaml
 relates_to:
-- path: notes/2026-12-01-meeting-87ec10d2.raw.md
+- path: notes/2026-12-01-meeting-a3a00eaa.raw.md
   kind: derived_from
-  target_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89
+  target_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:da36b96c18c7649ac0b3d84309d93f3715e6667f7d76367a6d7d40f3f8f5dd10
+    quote_hash: sha256:9850dd6bebd0bc87d71ee5964af661d791f0fd8f3f872cf380f5a17bee62e8a9
 ```
 
 | Field | Required | Rule |
@@ -454,7 +433,6 @@ Any violation is critical `SELECTOR-INVALID`. Two ranged selectors on the same p
 - `references/templates/decision.md`
 - `references/templates/document.md`
 - `references/templates/experience.md`
-- `references/templates/frame.md`
 - `references/templates/gist.md`
 - `references/templates/lesson.md`
 - `references/templates/memory.md`
@@ -463,7 +441,7 @@ Any violation is critical `SELECTOR-INVALID`. Two ranged selectors on the same p
 - `references/templates/schema.md`
 - `references/templates/work.md`
 - `references/SCHEMA.contract.json`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)
 - `scripts/atlas_cli/commands/init.py`
 - `scripts/atlas_cli/commands/validate.py`
 - `scripts/atlas_cli/commands/search.py`

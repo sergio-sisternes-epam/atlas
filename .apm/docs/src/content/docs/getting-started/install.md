@@ -64,7 +64,7 @@ python3 <atlas-skill>/scripts/atlas.py --version
 python3 <atlas-skill>/scripts/atlas.py --help
 ```
 
-`--help` lists every command group:
+`--help` lists the command groups (upgrade-only commands are left out here):
 
 ```text
 Usage: atlas [OPTIONS] COMMAND [ARGS]...
@@ -85,7 +85,6 @@ Commands:
   ingest          Admit a source as an SGM(R) raw capture (receipt, LFS...
   init            Write a first CONTRACT.json and default templates.
   jdex            JDex capability: migration, compliance, archival and...
-  memory-migrate  Pre-beta -> 0.13.0 contract-file migration and opt-in...
   migrate         Copy external/old content into staging/ only (no compile).
   mount           Mount a git-backed Atlas in-repo; default: .atlas/<id>/.
   mv              Transactional move with link rewrites and a redirect...

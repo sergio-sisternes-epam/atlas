@@ -135,8 +135,8 @@ Related contract and schema findings:
 
 | Id | Example message | Fix |
 | --- | --- | --- |
-| `schema_present` | `missing SCHEMA.json or CONTRACT.json`; `both SCHEMA.json and CONTRACT.json present; a store must have exactly one contract file`; `CONTRACT.json is a symlink; refusing to use it as the contract file` | Keep exactly one regular contract file at the root. |
-| `stamp_shape` | `a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`; `CONTRACT.json atlas_release=… layers=… does not match the current contract shape …` | Fix the stamp or layers. See [Upgrade a store](/atlas/guides/upgrade-a-store/). |
+| `schema_present` | no contract file at the root; `CONTRACT.json is a symlink; refusing to use it as the contract file` | Keep one regular `CONTRACT.json` at the root. |
+| `stamp_shape` | `a capabilities block requires atlas_release '<capability stamp>' (found '<base stamp>'); restamp required`; `CONTRACT.json atlas_release=… layers=… does not match the current contract shape …` | Fix the stamp or layers. See [Upgrade a store](/atlas/guides/upgrade-a-store/). |
 | `schema_contract`, `schema_v2` | JSON Schema errors in the contract or `capabilities` block | Correct the field named in the message. |
 | `schema_shape` | `SCHEMA.templates must be an object` | Restore the object shape from a fresh `atlas init`. |
 | `schema_type_contract` (warning) | `recommended type 'runbook' has no templates.by_type frontmatter.required and is not types.unconstrained` | Add a required list or mark the type unconstrained. |
@@ -163,7 +163,7 @@ Deleting staging files discards unreviewed material. Make sure each item has bee
 
 ## Memory rung findings
 
-`missing_gist`, `gist_parent`, `legacy_document` and `frame_members` are reported at the store's `memory.rung` severity: `info` by default, `warn` (exit 1) or `error` (exit 2).
+`missing_gist`, `gist_parent` and `legacy_document` are reported at the store's `memory.rung` severity: `info` by default, `warn` (exit 1) or `error` (exit 2).
 
 ```text
 [missing_gist] decisions/retry-delay.memory.md: no gist is derived_from this memory page.
@@ -175,7 +175,6 @@ Deleting staging files discards unreviewed material. Make sure each item has bee
 | `missing_gist` | No gist has a `derived_from` edge to this durable page. | Write a gist next to it (see [Author knowledge](/atlas/guides/author-knowledge/)), or run [Optimise a store](/atlas/guides/optimise-a-store/). |
 | `gist_parent` | A gist derives from another gist, or its parents are not in its folder. | Point `derived_from` at a same-folder durable page. |
 | `legacy_document` | `type: document` is a legacy durable object. | Migrate it toward memory or gist with path `memory-migrate`. Nothing is rewritten automatically. |
-| `frame_members` | Beta-shape stores only: a folder with gists has no single frame listing exactly those gists. | Fix the frame, or migrate the contract file (see [Upgrade a store](/atlas/guides/upgrade-a-store/)). |
 | `memory_rung` | `memory.rung` is not `info`, `warn` or `error`. Compile falls back to `info`. | `atlas schema memory-rung --set warn --root .` |
 
 You can silence a rung finding on a single page with `<!-- atlas-ignore: missing_gist -->`, unless `compile.allow_inline_ignores` is false.

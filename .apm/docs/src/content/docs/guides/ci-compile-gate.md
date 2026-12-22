@@ -15,16 +15,12 @@ An agent installs or repairs the gate through the `ci` path (`references/paths/c
 
 ## Step 1: Find the store root
 
-The root is the folder that holds **exactly one** of `SCHEMA.json` or `CONTRACT.json`:
+The root is the folder that holds the store's `CONTRACT.json`:
 
 - **Dedicated store.** The store is its own repository, so the root is `.`.
 - **Embedded store.** The root is the contract file's parent folder.
 
-Both adapters fail closed when the root holds neither file or both:
-
-```text
-Atlas root must contain exactly one of SCHEMA.json or CONTRACT.json (found 0)
-```
+Both adapters fail closed, with exit `2`, when the root does not hold the contract file. The error ends with `(found 0)`.
 
 ## Step 2a: Call the reusable workflow (preferred)
 
@@ -44,10 +40,10 @@ permissions:
 
 jobs:
   compile:
-    uses: sergio-sisternes-epam/atlas/.github/workflows/atlas-compile.yml@v0.14.2
+    uses: sergio-sisternes-epam/atlas/.github/workflows/atlas-compile.yml@v0.15.0
     with:
       root: .
-      atlas_ref: v0.14.2
+      atlas_ref: v0.15.0
     secrets:
       ATLAS_CLI_TOKEN: ${{ secrets.ATLAS_CLI_TOKEN }}
 ```
@@ -56,12 +52,12 @@ Reusable workflow inputs:
 
 | Option | Value | Default | Meaning |
 | --- | --- | --- | --- |
-| `root` | path | `.` | Parent of `SCHEMA.json` or `CONTRACT.json` in the caller repository. |
-| `atlas_ref` | tag or 40-character SHA | `v0.14.2` | Immutable Atlas CLI ref. |
+| `root` | path | `.` | Parent of `CONTRACT.json` in the caller repository. |
+| `atlas_ref` | tag or 40-character SHA | the Atlas release tag that ships the workflow | Immutable Atlas CLI ref. |
 | `atlas_repo` | `owner/repo` | `sergio-sisternes-epam/atlas` | Repository that contains `scripts/atlas.py`. |
 | `ATLAS_CLI_TOKEN` (secret) | token | `github.token` | Read-only contents token. Needed only when `atlas_repo` is private. |
 
-Keep the `@v0.14.2` on the `uses:` line and the `atlas_ref` value in step with each other when you upgrade.
+Keep the `@v0.15.0` on the `uses:` line and the `atlas_ref` value in step with each other when you upgrade.
 
 ## Step 2b: Copy in the self-contained workflow (fallback)
 
@@ -85,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ATLAS_ROOT: .
-      ATLAS_REF: v0.14.2
+      ATLAS_REF: v0.15.0
       ATLAS_REPO: sergio-sisternes-epam/atlas
     steps:
       - name: Checkout mount
@@ -94,18 +90,9 @@ jobs:
       - name: Require Atlas root
         env:
           ROOT: ${{ env.ATLAS_ROOT }}
+        # Fails closed (exit 2) unless "$ROOT" holds the store's CONTRACT.json.
         run: |
-          count=0
-          if [ -f "$ROOT/SCHEMA.json" ]; then
-            count=$((count + 1))
-          fi
-          if [ -f "$ROOT/CONTRACT.json" ]; then
-            count=$((count + 1))
-          fi
-          if [ "$count" -ne 1 ]; then
-            echo "Atlas root must contain exactly one of SCHEMA.json or CONTRACT.json (found $count)" >&2
-            exit 2
-          fi
+          …
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5

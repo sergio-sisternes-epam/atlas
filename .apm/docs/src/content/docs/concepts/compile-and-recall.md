@@ -26,13 +26,13 @@ three arrays with `--json`.
 These warnings never change the exit code (non-blocking):
 `atlas_uri_unmounted`, `preferred_engine_invalid`, `preferred_index_failed`,
 `atlas_indexes_ignore_failed`, `atlas_index_ignore_failed`, and the
-contract 0.14.0 codes `JDEX-MIGRATION-PENDING`, `JDEX-POLICY-UNKNOWN`,
+capability codes `JDEX-MIGRATION-PENDING`, `JDEX-POLICY-UNKNOWN`,
 `RAW-ORPHAN`, `SELECTOR-OVERLAP`, `REDIRECT-CHAIN` and warning-level
 `JDEX-RULE`. When only these are present compile prints
 `ok — non-blocking external dependency warnings only`.
 
-Memory-layer findings (`missing_gist`, `gist_parent`, `legacy_document`,
-`frame_members`) take their severity from the
+Memory-layer findings (`missing_gist`, `gist_parent` and `legacy_document`)
+take their severity from the
 [memory rung](/atlas/concepts/memory-layers/#the-memory-rung).
 
 ### Focus and dry runs
@@ -86,7 +86,7 @@ Only an unfocused, non-dry run with **no critical findings** writes:
 | --- | --- | --- |
 | Mesh consolidation | `mesh.json` from mesh fragments | Fragments exist. |
 | Recall generation | `.atlas/indexes/fts5/<atlas-id>/` | A SCHEMA 2.0 recall profile is enabled; failure is the critical `recall_index`. |
-| Eligibility manifest | `.atlas/indexes/eligibility/<atlas-id>/eligibility.json` | Contract 0.14.0 surfaces are active; failure is only the info finding `eligibility_manifest`. |
+| Eligibility manifest | `.atlas/indexes/eligibility/<atlas-id>/eligibility.json` | Capability surfaces are active; failure is only the info finding `eligibility_manifest`. |
 | Preferred engine index | `.atlas/indexes/<driver-type>/<atlas-id>/` | An engine preference is configured (`preferred_index_refreshed` / `preferred_index_fresh`). |
 | Ignore rules | `.git/info/exclude`: `/.atlas/indexes/` and `/<store>/.atlas-index/` | Missing (info `atlas_indexes_ignored`, `atlas_index_ignored`). Written on every non-dry run. |
 
@@ -190,4 +190,4 @@ index.
 `scripts/atlas_cli/core/recall_config.py`, `scripts/atlas_cli/core/mesh_recall.py`,
 `scripts/atlas_cli/core/capabilities.py`, `scripts/atlas_cli/core/index_location.py`,
 `scripts/atlas_cli/commands/search.py`, `scripts/atlas_cli/cli.py`, `SKILL.md`,
-`references/contracts/0.14.0/CONTRACT.json` (`eligibility`)
+the locked store contract under `references/contracts/` (`eligibility`)

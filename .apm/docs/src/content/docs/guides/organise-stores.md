@@ -3,7 +3,7 @@ title: Organise stores
 description: Choose between one store and a multi-store mesh, then lay out store roots, mounts, folders and atlas ids so they stay valid.
 ---
 
-An Atlas *store* is a folder whose root holds exactly one `CONTRACT.json` (or a legacy `SCHEMA.json`). A *project* is the Git repository you work in. It can mount one store or several, and it records each mount as a row in `atlas-mesh.json`. This guide covers when one store is enough, when to split, and how to lay out roots, mounts and folders so that `atlas compile` and `atlas recall` keep working.
+An Atlas *store* is a folder whose root holds a `CONTRACT.json`. A *project* is the Git repository you work in. It can mount one store or several, and it records each mount as a row in `atlas-mesh.json`. This guide covers when one store is enough, when to split, and how to lay out roots, mounts and folders so that `atlas compile` and `atlas recall` keep working.
 
 For the model behind these choices, read [How Atlas works](/atlas/concepts/how-atlas-works/) and [Mesh and privacy](/atlas/concepts/mesh-and-privacy/).
 
@@ -133,7 +133,7 @@ The store root is the folder that holds `CONTRACT.json`. Pass it with `--root` (
 
 - **Dedicated repository.** The root is the repository root (`subpath: ""`).
 - **Shared branch.** The root is the `atlas` branch checkout at `.atlas/<id>/`.
-- **Embedded store.** The contract sits in a subfolder such as `atlas/` or `references/atlas/`. Point `--root`, and the CI `ATLAS_ROOT` or `root` input, at that folder. CI refuses a root that does not hold exactly one of `SCHEMA.json` or `CONTRACT.json`.
+- **Embedded store.** The contract sits in a subfolder such as `atlas/` or `references/atlas/`. Point `--root`, and the CI `ATLAS_ROOT` or `root` input, at that folder. CI refuses a root that does not hold a `CONTRACT.json`.
 
 To create a contract in an empty folder, run `atlas init`. It writes `CONTRACT.json`, a `templates/` folder with the default page templates, a root `index.md` and a `log.md`:
 
@@ -142,7 +142,7 @@ mkdir -p atlas && atlas init --root atlas
 atlas compile --root atlas
 ```
 
-A fresh contract is stamped `atlas_release: "0.13.0"` with `schema_version: "1.0"`. It takes `atlas_id` from the folder name, so set the real `host/org/repo` id before you share the store. `atlas store init` stamps the id for you.
+A fresh contract carries the base stamp in `atlas_release` and `schema_version: "1.0"`. It takes `atlas_id` from the folder name, so set the real `host/org/repo` id before you share the store. `atlas store init` stamps the id for you.
 
 ## Step 5: Lay out folders
 

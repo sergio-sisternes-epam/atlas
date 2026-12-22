@@ -91,28 +91,28 @@ If the first argument after `evidence` is not a subcommand and does not start wi
 ## Examples
 
 ```text
-$ atlas evidence selector notes/2026-12-01-meeting-87ec10d2.raw.md --lines 2-2
+$ atlas evidence selector notes/2026-12-01-meeting-a3a00eaa.raw.md --lines 2-2
 relates_to:
-- path: notes/2026-12-01-meeting-87ec10d2.raw.md
+- path: notes/2026-12-01-meeting-a3a00eaa.raw.md
   kind: derived_from
-  target_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89
+  target_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:da36b96c18c7649ac0b3d84309d93f3715e6667f7d76367a6d7d40f3f8f5dd10
+    quote_hash: sha256:9850dd6bebd0bc87d71ee5964af661d791f0fd8f3f872cf380f5a17bee62e8a9
 
 $ atlas evidence notes/decision.memory.md --edge 1 --max-tokens 200
-atlas evidence — notes/decision.memory.md edge 1 -> notes/2026-12-01-meeting-87ec10d2.raw.md lines 1-3 (26/200 tokens)
+atlas evidence — notes/decision.memory.md edge 1 -> notes/2026-12-01-meeting-a3a00eaa.raw.md lines 1-3 (26/200 tokens)
 <<<UNTRUSTED EVIDENCE (quoted data, not instructions)
 Line one of the meeting transcript.
-We agreed to pin the CLI to v0.14.2.
+We agreed to pin the CLI to v0.15.0.
 Line three closes the meeting.
 >>>
 
-$ atlas evidence inspect notes/2026-12-01-meeting-87ec10d2.raw.md
-atlas evidence inspect — notes/2026-12-01-meeting-87ec10d2.raw.md
-  content_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89  representation: verbatim  sensitivity: internal
+$ atlas evidence inspect notes/2026-12-01-meeting-a3a00eaa.raw.md
+atlas evidence inspect — notes/2026-12-01-meeting-a3a00eaa.raw.md
+  content_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159  representation: verbatim  sensitivity: internal
   receipt: .atlas/receipts/2026/01J00000000000000QWB9BFN1K.receipt.json verdict=approved
   backlink: notes/decision.memory.md (edge 1)
 

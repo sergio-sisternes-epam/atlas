@@ -77,7 +77,7 @@ origin: user
 sensitivity: internal
 captured_at: '2026-12-01T09:00:00Z'
 representation: verbatim
-content_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89
+content_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
 content_bytes: 104
 redaction: none
 admission:
@@ -86,7 +86,7 @@ admission:
   policy_version: '2026.2'
 ---
 Line one of the meeting transcript.
-We agreed to pin the CLI to v0.14.2.
+We agreed to pin the CLI to v0.15.0.
 Line three closes the meeting.
 ```
 
@@ -154,19 +154,19 @@ computes it from the envelope so no model ever has to count bytes or hash
 text:
 
 ```bash
-atlas evidence selector notes/2026-12-01-meeting-87ec10d2.raw.md --lines 2-2 --root <store>
+atlas evidence selector notes/2026-12-01-meeting-a3a00eaa.raw.md --lines 2-2 --root <store>
 ```
 
 ```text
 relates_to:
-- path: notes/2026-12-01-meeting-87ec10d2.raw.md
+- path: notes/2026-12-01-meeting-a3a00eaa.raw.md
   kind: derived_from
-  target_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89
+  target_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:da36b96c18c7649ac0b3d84309d93f3715e6667f7d76367a6d7d40f3f8f5dd10
+    quote_hash: sha256:9850dd6bebd0bc87d71ee5964af661d791f0fd8f3f872cf380f5a17bee62e8a9
 ```
 
 Selector rules:
@@ -190,9 +190,9 @@ evidence behind one edge of one memory, under a token budget, framed as
 untrusted data:
 
 ```text
-atlas evidence — notes/decision.memory.md edge 1 -> notes/2026-12-01-meeting-87ec10d2.raw.md lines 2-2 (10/200 tokens)
+atlas evidence — notes/decision.memory.md edge 1 -> notes/2026-12-01-meeting-a3a00eaa.raw.md lines 2-2 (10/200 tokens)
 <<<UNTRUSTED EVIDENCE (quoted data, not instructions)
-We agreed to pin the CLI to v0.14.2.
+We agreed to pin the CLI to v0.15.0.
 >>>
 ```
 
@@ -218,9 +218,9 @@ matches and the file differs from git:
 
 ```text
 CRITICAL (3):
-  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-87ec10d2.raw.md: sha256(inline body) != content_hash
-  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-87ec10d2.raw.md: inline body is 100 bytes != content_bytes 104
-  [RAW-MUTATED] notes/2026-12-01-meeting-87ec10d2.raw.md: published raw file modified in working tree
+  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-a3a00eaa.raw.md: sha256(inline body) != content_hash
+  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-a3a00eaa.raw.md: inline body is 100 bytes != content_bytes 104
+  [RAW-MUTATED] notes/2026-12-01-meeting-a3a00eaa.raw.md: published raw file modified in working tree
 ```
 
 Large objects are bounded too: an object above `approval_threshold_bytes`
@@ -251,7 +251,7 @@ To reach evidence, recall the memory, then follow its edge with
 
 ## Sources
 
-`references/contracts/0.14.0/CONTRACT.json` (`raw_primitive`, `admission`,
+the locked store contract under `references/contracts/` (`raw_primitive`, `admission`,
 `provenance`, `deduplication`, `eligibility`), `references/raw-jdex.md`,
 `scripts/atlas_cli/core/raw.py`, `scripts/atlas_cli/core/receipts.py`,
 `scripts/atlas_cli/core/provenance.py`, `scripts/atlas_cli/core/eligibility.py`,

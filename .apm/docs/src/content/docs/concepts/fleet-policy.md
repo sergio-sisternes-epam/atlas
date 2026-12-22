@@ -173,12 +173,12 @@ content-free attestation — no paths, no titles:
   "counts": { "JDEX-MIGRATION-PENDING": 1 },
   "plan_digest": null,
   "revision": "033bbd958f5876e8a90a25132a780cfb8410109c",
-  "tool_version": "atlas 0.14.2 / jdex 0.1.1",
+  "tool_version": "atlas 0.15.0 / jdex 0.1.1",
   "time": "2027-01-15T09:00:00Z"
 }
 ```
 
-When contract 0.14.0 surfaces are active, `atlas compile --json` also includes a
+When capability surfaces are active, `atlas compile --json` also includes a
 `policy` block with `binding` (`flag`, `env` or `host`), `source` (`live` or
 `cache`), `digest`, `classification`, `compliance_state`, `enforcement_at`,
 `enforcement_status` and `unknown_reason`.
@@ -194,4 +194,4 @@ When contract 0.14.0 surfaces are active, `atlas compile --json` also includes a
 `scripts/atlas_cli/core/fleet_policy.py`, `scripts/atlas_cli/core/capabilities.py`,
 `scripts/atlas_cli/core/compile_v015.py`, `scripts/atlas_cli/commands/jdex_cmd.py`,
 `scripts/atlas_cli/cli.py`, `references/raw-jdex.md`,
-`references/contracts/0.14.0/CONTRACT.json` (`managed_store_policy`)
+the locked store contract under `references/contracts/` (`managed_store_policy`)

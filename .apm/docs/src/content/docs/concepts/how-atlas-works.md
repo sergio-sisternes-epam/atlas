@@ -42,8 +42,7 @@ for attribution.
 
 ## The store contract
 
-Every store has exactly one contract file at its root: `CONTRACT.json` on new
-stores, or `SCHEMA.json` on shipped 0.13.0-beta stores — never both. It
+Every store has exactly one contract file at its root: `CONTRACT.json`. It
 declares the structure (free layout, the staging directory, reserved names),
 the compile checks, templates per type, the memory layers, query defaults and
 an optional `capabilities` block. Overlays installed under
@@ -87,12 +86,12 @@ remote and is not confidential-local-only).
    reference-style markdown links, `relates_to` targets and page contracts.
 5. **Types and indexes.** Check recommended type contracts and `index.md`
    presence and listings.
-6. **Contract 0.14.0 checks**: capabilities, raw envelopes and
+6. **Capability checks**: capabilities, raw envelopes and
    payloads, provenance selectors, redirects and cross-store links, JDex
    rules and the fleet-policy decision.
 7. **Publish.** Only when the run is unfocused and has no critical finding:
    publish the recall generation (if a recall profile is enabled), write the
-   eligibility manifest (if contract 0.14.0 surfaces are active), refresh the
+   eligibility manifest (if capability surfaces are active), refresh the
    preferred engine's index, and make sure derived indexes are ignored by git.
    `--dry-run` skips every write.
 
@@ -138,4 +137,5 @@ file. Pages are addressed across stores as
 `SKILL.md`, `scripts/atlas_cli/cli.py`, `scripts/atlas_cli/commands/validate.py`,
 `scripts/atlas_cli/core/compile_v015.py`, `scripts/atlas_cli/core/eligibility.py`,
 `scripts/atlas_cli/core/index_location.py`, `scripts/atlas_cli/core/fleet_policy.py`,
-`scripts/atlas_cli/core/mesh_scope.py`, `references/contracts/0.14.0/CONTRACT.json`
+`scripts/atlas_cli/core/mesh_scope.py`, the locked store contract under
+`references/contracts/`

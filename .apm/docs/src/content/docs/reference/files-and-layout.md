@@ -17,14 +17,14 @@ A store is any folder that holds exactly one root contract file. It is usually t
 
 ```text
 <store>/
-├── CONTRACT.json                  # the store contract (or legacy SCHEMA.json — never both)
+├── CONTRACT.json                  # the store contract
 ├── schema.d/                      # contract overlays: <id>.json, with <id>.receipt.json
 ├── index.md                       # root index page
 ├── log.md                         # append-only change log page
 ├── templates/                     # page templates copied by atlas init
 ├── staging/                       # unpromoted material; must be empty for compile to pass
 ├── <your folders>/                # memory, gist and schema pages (*.md)
-│   ├── 2026-12-01-meeting-87ec10d2.raw.md   # raw capture envelope (immutable)
+│   ├── 2026-12-01-meeting-a3a00eaa.raw.md   # raw capture envelope (immutable)
 │   └── 2026-12-01-scan-1a2b3c4d.raw.blob    # Git LFS pointer to a raw payload (immutable)
 ├── 00 System/00.00 JDex/jdex.md   # JDex registry (default capabilities.jdex.registry)
 ├── mesh/fragments/*.json          # optional mesh fragments
@@ -39,7 +39,7 @@ A store is any folder that holds exactly one root contract file. It is usually t
 
 | Path | Written by | Committed | Notes |
 | --- | --- | --- | --- |
-| `CONTRACT.json` / `SCHEMA.json` | `atlas init`, `atlas schema`, `atlas memory-migrate`, `jdex migrate --apply` | yes | Exactly one must exist at the root. Both, or neither, is the critical finding `schema_present`. |
+| `CONTRACT.json` | `atlas init`, `atlas schema`, `atlas memory-migrate`, `jdex migrate --apply` | yes | Must exist at the root as a regular file. A missing or symlinked contract is the critical finding `schema_present`. |
 | `schema.d/<id>.json`, `<id>.receipt.json` | `atlas schema install` / `uninstall` / `upgrade` | yes | Overlays are merged into the contract in name order. Receipts record what was installed. |
 | `index.md`, `log.md` | `atlas init` (if missing, or with `--force`) | yes | Reserved names. Exempt from `not_just_links`. |
 | `templates/` | `atlas init` copies `references/templates/*.md` from the skill | yes | Not walked as pages. |
@@ -60,7 +60,7 @@ These are never treated as content:
 | Rule | Paths |
 | --- | --- |
 | Compile does not walk them for pages | `.git`, `.atlas`, `.atlas-index`, `mesh`, `schema.d`, `templates` and the staging folder |
-| `atlas mv` refuses to move them | the files `CONTRACT.json`, `SCHEMA.json`, `index.md`, `log.md`, `atlas-mesh.json`, `.gitattributes` and `.gitignore`, and the folders `.git`, `.atlas`, `staging`, `schema.d`, `tasks`, `templates`, `.atlas-index` and `mesh` |
+| `atlas mv` refuses to move them | the files `CONTRACT.json`, `index.md`, `log.md`, `atlas-mesh.json`, `.gitattributes` and `.gitignore`, and the folders `.git`, `.atlas`, `staging`, `schema.d`, `tasks`, `templates`, `.atlas-index` and `mesh` |
 | JDex migration never moves them | the same reserved files and top-level folders |
 
 `tasks/` is reserved because the optimise helper writes its task lists under that name (in its own `--out-dir`, outside the store).
@@ -105,7 +105,7 @@ A project is the repository where you work and where stores are mounted. A stand
 | `.atlas/<host>/<org>/<repo>/` | `atlas mount` | The default `path` of a mesh row. The store root inside it is `path/subpath`. |
 | `.atlas/indexes/fts5/…` | `atlas compile` (when SCHEMA 2.0 recall is enabled), `atlas recall` | Immutable generations plus a `current.json` pointer. |
 | `.atlas/indexes/<engine>/…` | `atlas index build`, compile's preferred-engine refresh | See [atlas index](/atlas/reference/cli/engine-index/). |
-| `.atlas/indexes/eligibility/<atlas-id path>/eligibility.json` | `atlas compile` (contract 0.14.0 surfaces active) | Which pages may be returned by recall and evidence. |
+| `.atlas/indexes/eligibility/<atlas-id path>/eligibility.json` | `atlas compile` (capability surfaces active) | Which pages may be returned by recall and evidence. |
 | `.atlas/policy/<issuer>/fleet-policy.json` | any command that loads a live fleet policy | Trusted only when untracked. See [Policy unknown](/atlas/troubleshooting/policy-unknown/). |
 
 For a store that is mounted, the project is the folder that holds `atlas-mesh.json`. For a standalone store, it is the Git top level, or the store itself.

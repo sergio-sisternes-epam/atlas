@@ -216,7 +216,7 @@ A page that reaches another store through a mesh-relative path (`../…`) resolv
 
 ## Member statuses
 
-`core/mesh_scope.py` gives every row exactly one status. The checks run in this order: invalid id, symlinked root, overlapping root, `mesh_member: false`, outside the project, symlinked `SCHEMA.json`, then contract present (`ok`) or not (`unmounted`). So an excluded row with an invalid id is reported as `invalid`. `atlas recall run --scope mesh` reports each member with its `status` and, where there is one, a `reason`. Only `ok` members are read.
+`core/mesh_scope.py` gives every row exactly one status. The checks run in this order: invalid id, symlinked root, overlapping root, `mesh_member: false`, outside the project, then contract present (`ok`) or not (`unmounted`). A symlinked `CONTRACT.json` is skipped with a warning, so the row is `unmounted`. So an excluded row with an invalid id is reported as `invalid`. `atlas recall run --scope mesh` reports each member with its `status` and, where there is one, a `reason`. Only `ok` members are read.
 
 | Status | Reason | When |
 |---|---|---|
@@ -225,7 +225,7 @@ A page that reaches another store through a mesh-relative path (`../…`) resolv
 | `excluded` | — | `mesh_member: false`. Nothing inside is listed or opened. |
 | `invalid` | `invalid_atlas_id` | The id is not a filesystem-safe index path. |
 | `invalid` | `outside_project` | `path` or `subpath` is absolute, or uses `..` to leave the project. |
-| `invalid` | `symlinked_root` | The root, or any folder above it inside the project, is a symlink; or the root's `SCHEMA.json` is a symlink. This is checked with `lstat` before anything is read. |
+| `invalid` | `symlinked_root` | The root, or any folder above it inside the project, is a symlink. This is checked with `lstat` before anything is read. |
 | `invalid` | `overlapping_root` | The root equals or contains another row's root, so reading it would also read the other store. The contained row keeps its own status. |
 | `error` | — | Mesh recall only: searching an `ok` member failed. Recall reports `complete: false` and exits 1. |
 

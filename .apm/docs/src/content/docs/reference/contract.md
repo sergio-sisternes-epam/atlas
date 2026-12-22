@@ -3,38 +3,34 @@ title: CONTRACT.json
 description: Reference for the store contract file, covering every key atlas init writes, page_contract, the optional capabilities block, atlas_release stamps, SCHEMA 1.0 and 2.0, and schema.d overlays.
 ---
 
-Every Atlas store has exactly one contract file at its root. That file is normally `CONTRACT.json`; older stores may have the legacy `SCHEMA.json` instead. The contract file declares the store's identity, which page types it expects, what compile enforces, and (from contract 0.14.0) which optional capabilities the store uses. `atlas compile` reads it first and fails closed if it is missing, unreadable, or has the wrong shape.
+Every Atlas store has exactly one contract file at its root: `CONTRACT.json`. It declares the store's identity, which page types it expects, what compile enforces, and which optional capabilities the store uses. `atlas compile` reads it first and fails closed if it is missing, unreadable, or has the wrong shape.
 
 The conceptual background is in [the store contract](/atlas/concepts/store-contract/). This page is the key-by-key reference.
 
-:::note[Contract versions]
-Contract 0.14.0 defines the optional `capabilities` block. `atlas init` writes `atlas_release: "0.13.0"`; only tooling that also writes a `capabilities` block stamps `0.14.0`.
+:::note[Stamps]
+`atlas init` writes the **base stamp** in `atlas_release`. Only tooling that also writes a `capabilities` block sets the **capability stamp**. The exact values are in the locked store contract under `references/contracts/` (`compatibility.stamp`); this page uses those two names.
 :::
 
-## CONTRACT.json or SCHEMA.json
+## The contract file
 
 | Situation | Result |
 |---|---|
-| Only `CONTRACT.json` | The current contract file. `atlas init` writes this. |
-| Only `SCHEMA.json` | The legacy file name. It is read only with a legacy stamp (see [stamps](#atlas_release-stamps)). |
-| Both present | Critical `schema_present`: `both SCHEMA.json and CONTRACT.json present; a store must have exactly one contract file`. |
-| Neither present | Critical `schema_present`: `missing SCHEMA.json or CONTRACT.json`. |
-| Either is a symlink | Refused: `… is a symlink; refusing to use it as the contract file`. `atlas init` also refuses to write through a symlink. |
-
-`atlas init --force` writes the new `CONTRACT.json` first and only then removes a stale `SCHEMA.json`. If a write fails, the store keeps a contract file, or at worst has both, which fails closed. It never ends up with neither.
+| `CONTRACT.json` present | The contract file. `atlas init` writes it. |
+| `CONTRACT.json` missing | Critical `schema_present`. |
+| `CONTRACT.json` is a symlink | Refused: `CONTRACT.json is a symlink; refusing to use it as the contract file`. `atlas init` also refuses to write through a symlink. |
 
 ## What atlas init writes
 
 `atlas init` writes `CONTRACT.json`, `index.md`, `log.md`, and a `templates/` folder with the 11 templates from `references/templates/`. The keys always come out in this order: `schema_version`, `atlas_id`, `title`, `atlas_release`, `structure`, `compile`, `templates`, `types`, `memory`, `query`. With `--schema-version 2.0`, a `recall` block is added at the end.
 
-This is the real output of `atlas init` in a folder called `example-atlas`, with `templates.by_type` shortened to two of its ten entries:
+This is the output of `atlas init` in a folder called `example-atlas`, with `templates.by_type` shortened to two of its ten entries and the stamp value shown by name:
 
 ```json
 {
   "schema_version": "1.0",
   "atlas_id": "example-atlas",
   "title": "New Atlas",
-  "atlas_release": "0.13.0",
+  "atlas_release": "<base stamp>",
   "structure": {
     "free_layout": true,
     "staging_dir": "staging",
@@ -95,7 +91,7 @@ This is the real output of `atlas init` in a folder called `example-atlas`, with
 }
 ```
 
-`templates.by_type` has entries for ten types: `experience`, `decision`, `work`, `document`, `protostar`, `lesson`, `recipe`, `memory`, `gist` and `schema`. Only `experience` and `work` require `work_id`; the other eight require `type`, `title` and `created`. `frame` has a template file but no `by_type` entry. `atlas_id` is the folder name, or `new-atlas` if the name is empty.
+`templates.by_type` has entries for ten types: `experience`, `decision`, `work`, `document`, `protostar`, `lesson`, `recipe`, `memory`, `gist` and `schema`. Only `experience` and `work` require `work_id`; the other eight require `type`, `title` and `created`. `atlas_id` is the folder name, or `new-atlas` if the name is empty.
 
 ## Root keys
 
@@ -107,7 +103,7 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 | `atlas_id` | string | the folder name | yes | Store identity: `host/org/repo` for a mounted store. It must not be empty (`schema_shape`). |
 | `title` | string | `"New Atlas"` | no | Human title. |
 | `description` | string | no | no | Optional human description. |
-| `atlas_release` | string | `"0.13.0"` | yes | The stamp that, together with the file name and `memory.layers`, picks the contract shape. See [stamps](#atlas_release-stamps). |
+| `atlas_release` | string | the base stamp | yes | The stamp that, together with `memory.layers` and the `capabilities` block, picks the contract shape. See [stamps](#atlas_release-stamps). |
 | `structure` | object | yes | partly | Layout settings; see [structure](#structure). |
 | `compile` | object | yes | partly | Compile gate settings; see [compile](#compile). |
 | `templates` | object | yes | yes | `directory` (descriptive) and `by_type`, the per-type frontmatter contract. |
@@ -115,7 +111,7 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 | `memory` | object | yes | yes | Memory layers and rung; see [memory](#memory). |
 | `query` | object | yes | partly | Only `query.search_engine` is read; see [query](#query). |
 | `recall` | object | 2.0 only | yes | Recall policy; see [recall](#recall-schema-20). |
-| `capabilities` | object | no | yes | Contract 0.14.0 optional capabilities; see [capabilities](#capabilities). |
+| `capabilities` | object | no | yes | Optional capabilities; see [capabilities](#capabilities). |
 | `required_root_fields` | string array | no | yes | Overrides the required root keys. Default: `schema_version`, `atlas_id`, `structure`, `compile`. A missing one is critical `schema_shape`. |
 | `relations` | object | no | yes (graph) | `relations.recommended_kinds` is reported as the relation vocabulary by `atlas graph`. |
 | `mesh`, `sources_profile` | object | no | no | Descriptive blocks allowed by the 2.0 schema. |
@@ -192,8 +188,8 @@ The page types and their template frontmatter are on the [page types](/atlas/ref
 
 | Key | Values | Meaning |
 |---|---|---|
-| `memory.layers` | `["schema", "gist", "memory"]` (current), `["frame", "gist", "memory"]` (in beta), `["frame", "gist", "page"]` (shipped beta) | The memory layer shape. It must agree with the stamp and file name. |
-| `memory.rung` | `info` (default), `warn`, `error` | Severity of the memory-ladder findings (`legacy_document`, `missing_gist`, `gist_parent`, `frame_members`). Written only by `atlas schema memory-rung --set <rung>`. See [memory layers](/atlas/concepts/memory-layers/). |
+| `memory.layers` | `["schema", "gist", "memory"]` | The memory layer shape. It must agree with the stamp. |
+| `memory.rung` | `info` (default), `warn`, `error` | Severity of the memory-ladder findings (`legacy_document`, `missing_gist`, `gist_parent`). Written only by `atlas schema memory-rung --set <rung>`. See [memory layers](/atlas/concepts/memory-layers/). |
 | `memory.legacy_types` | `["document"]` | Fixed: the only legacy type. |
 
 The block may hold no other keys. On a store that is not 2.0, an extra key or a wrong `layers` or `legacy_types` value is critical `memory_contract`; on a 2.0 store, it fails `schema_v2`.
@@ -239,7 +235,7 @@ No other keys are allowed (`unevaluatedProperties: false`). See [atlas recall](/
 
 ## capabilities
 
-`capabilities` is the only key that distinguishes store contract 0.14.0 from 0.13.0. It is optional. An absent block, or an absent `raw` or `jdex` key, means that capability is disabled with the defaults below. Values may be stricter (lower) than the defaults, never higher. The block is validated against `capabilities-v1.schema.json` on both 1.0 and 2.0 stores, and allows no other keys. Validation failures are critical `schema_v2`, for example `capabilities.raw.inline_max_bytes: 300000 is greater than the maximum of 262144`.
+`capabilities` is optional. An absent block, or an absent `raw` or `jdex` key, means that capability is disabled with the defaults below. Values may be stricter (lower) than the defaults, never higher. The block is validated against `capabilities-v1.schema.json` on both 1.0 and 2.0 stores, and allows no other keys. Validation failures are critical `schema_v2`, for example `capabilities.raw.inline_max_bytes: 300000 is greater than the maximum of 262144`.
 
 ### capabilities.raw
 
@@ -264,7 +260,7 @@ No other keys are allowed (`unevaluatedProperties: false`). See [atlas recall](/
 | `migrated_at` | `YYYY-MM-DD` | none | Set by `atlas jdex migrate --apply`. If present, `migration_receipt` is required. |
 | `migration_receipt` | `^\.atlas/jdex-migration/<ULID>\.json$` | none | The migration receipt. `<ULID>` is 26 Crockford base32 characters. |
 
-`atlas jdex migrate --apply` is the only command that writes `capabilities`. It merges `enabled: true`, `profile`, `registry`, `redirects`, `migrated_at` and `migration_receipt` into `capabilities.jdex`, and sets `atlas_release` to `"0.14.0"`. `atlas jdex migrate --rollback` puts back the `jdex` block that was there before the migration, or removes it. The `raw` block is edited by hand.
+`atlas jdex migrate --apply` is the only command that writes `capabilities`. It merges `enabled: true`, `profile`, `registry`, `redirects`, `migrated_at` and `migration_receipt` into `capabilities.jdex`, and sets `atlas_release` to the capability stamp. `atlas jdex migrate --rollback` puts back the `jdex` block that was there before the migration, or removes it. The `raw` block is edited by hand.
 
 :::caution[Format versus policy]
 The contract decides only whether a store is technically valid. All four raw/JDex combinations are valid. Whether a managed store must use JDex is decided by [fleet policy](/atlas/concepts/fleet-policy/), which is the only source of `JDEX-*` policy findings. A contract parser must never fail a store because JDex is absent.
@@ -272,35 +268,27 @@ The contract decides only whether a store is technically valid. All four raw/JDe
 
 ## atlas_release stamps
 
-`atlas_release` is checked against the contract file name and `memory.layers`. A mismatch is critical `stamp_shape`.
+`atlas_release` is checked against `memory.layers` and the `capabilities` block. A mismatch is critical `stamp_shape`.
 
-| File | `atlas_release` | `memory.layers` | Shape |
-|---|---|---|---|
-| `CONTRACT.json` | `0.13.0` (written by `atlas init` and `atlas memory-migrate`) | `[schema, gist, memory]` | current |
-| `CONTRACT.json` | `0.14.0` (required with a `capabilities` block) | `[schema, gist, memory]` | current |
-| `CONTRACT.json` | `0.13.0-beta.3`, `0.13.0-beta.4`, `0.13.0-beta.7` (read only) | `[schema, gist, memory]` | current |
-| `CONTRACT.json` | anything else, or other layers | any | `stamp_shape` |
-| `SCHEMA.json` | absent or `0.13.0-beta` | `[frame, gist, page]` or absent | shipped beta |
-| `SCHEMA.json` | `0.13.0-beta.2` | any | in beta |
-| `SCHEMA.json` | absent | `[frame, gist, memory]`, or absent on a full beta.2 init document | in beta |
-| `SCHEMA.json` | any current stamp (`0.13.0`, `0.14.0`, the beta.3/4/7 stamps) | any | `stamp_shape`: `SCHEMA.json cannot carry atlas_release=…` |
-| `SCHEMA.json` | any other value | any | `stamp_shape`: an unknown stamp always fails closed |
+| `atlas_release` | `memory.layers` | Result |
+|---|---|---|
+| base stamp (written by `atlas init`) | `[schema, gist, memory]` | valid |
+| capability stamp (required with a `capabilities` block) | `[schema, gist, memory]` | valid |
+| anything else, or other layers | any | `stamp_shape`: an unknown stamp always fails closed |
 
-Two rules govern `0.14.0`:
+Two rules govern the capability stamp:
 
-- **Capabilities need the new stamp.** A contract with a `capabilities` key and any `atlas_release` other than `"0.14.0"` fails `stamp_shape` with `a capabilities block requires atlas_release '0.14.0' (found …); restamp required`. A `0.14.0` stamp without capabilities is valid.
-- **Readers first.** A store must not add a `capabilities` block or restamp to `0.14.0` until every reader and writer of that store understands contract 0.14.0. Readers that predate it fail such a store, reporting `schema_v2` for the unknown `capabilities` key and `stamp_shape` for the `0.14.0` stamp. Current readers accept every valid `0.13.0` contract unchanged. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
+- **Capabilities need the capability stamp.** A contract with a `capabilities` key and any other `atlas_release` fails `stamp_shape` with `a capabilities block requires atlas_release '…' (found …); restamp required`. The capability stamp without capabilities is valid.
+- **Readers first.** A store must not add a `capabilities` block or take the capability stamp until every reader and writer of that store understands capabilities. A reader that does not fails such a store, reporting `schema_v2` for the unknown `capabilities` key and `stamp_shape` for the stamp. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
 
 A store must also not disable a capability while it still holds content that depends on it (raw envelopes, a JDex registry, redirects), unless a validated migration removes or converts that content.
 
-To move a store onto the current shape:
+To turn capabilities on:
 
 | Starting point | Command | Result |
 |---|---|---|
-| `SCHEMA.json` (shipped beta or in beta) | `atlas memory-migrate --operation apply` | Writes `CONTRACT.json` stamped `0.13.0` with layers `[schema, gist, memory]`, and removes `SCHEMA.json`. |
-| `CONTRACT.json` with a `0.13.0-beta.3/4/7` stamp | `atlas memory-migrate --operation apply --batch restamp` | Rewrites only the `atlas_release` string value, to `0.13.0`, and leaves every other byte unchanged. It refuses, with no writes, if it cannot verify that single-value change. |
-| A current `0.13.0` store adopting JDex | `atlas jdex migrate --dry-run`, then `--apply` | Adds `capabilities.jdex` and stamps `0.14.0`. |
-| A current store enabling raw evidence | edit `capabilities.raw` by hand | You must also set `atlas_release` to `0.14.0` yourself. |
+| A store adopting JDex | `atlas jdex migrate --dry-run`, then `--apply` | Adds `capabilities.jdex` and sets the capability stamp. |
+| A store enabling raw evidence | edit `capabilities.raw` by hand | You must also set `atlas_release` to the capability stamp yourself. |
 
 See [upgrade a store](/atlas/guides/upgrade-a-store/).
 
@@ -314,7 +302,7 @@ See [upgrade a store](/atlas/guides/upgrade-a-store/).
 | Root keys | open; unknown keys are tolerated | closed: `store-v2.schema.json` with `unevaluatedProperties: false` |
 | Allowed root keys | any | `schema_version`, `atlas_id`, `title`, `description`, `structure`, `compile`, `templates`, `types`, `query`, `relations`, `mesh`, `sources_profile`, `required_root_fields`, `bindings`, `presets`, `recall`, `memory`, `atlas_release`, `capabilities` |
 | `recall` block | ignored | validated against `recall-v1.schema.json`; enables `atlas recall activate`, profiles and the compile-built index |
-| `memory` block | checked by compile (`memory_contract`) | checked by the schema: `rung` is `info`, `warn` or `error`; `layers` is one of the three shapes; `legacy_types` is const `["document"]` |
+| `memory` block | checked by compile (`memory_contract`) | checked by the schema: `rung` is `info`, `warn` or `error`; `layers` is a known layer shape; `legacy_types` is const `["document"]` |
 | Errors | `schema_shape`, `schema_contract` | also `schema_v2`, for example `$.recall.version: …` |
 
 `atlas schema upgrade --to 2.0` previews the change. With `--apply`, it:
@@ -340,7 +328,7 @@ The effective contract is the core contract with every overlay merged in, file b
 |---|---|---|
 | `contribution_id` | Must equal the file name stem. | `overlay_id` |
 | `claimed_folders` | A list of store folders the package may write. | `overlay_claimed` |
-| `templates.by_type.<type>` | Adds new kebab-case types only. It must not change a core type: `experience`, `decision`, `work`, `document`, `protostar`, `lesson`, `recipe`, `memory`, `gist`, `frame`, `schema`, or any type the core contract defines. Two overlays must not define the same type. | `overlay_templates`, `overlay_type_name`, `overlay_key_clash` |
+| `templates.by_type.<type>` | Adds new kebab-case types only. It must not change a core type: `experience`, `decision`, `work`, `document`, `protostar`, `lesson`, `recipe`, `memory`, `gist`, `schema`, or any type the core contract defines. Two overlays must not define the same type. | `overlay_templates`, `overlay_type_name`, `overlay_key_clash` |
 | `types` | Merged as a union with the core lists. | `overlay_key_clash` |
 | `bindings`, `presets` | Merged under the namespace `<cid>:`. An unqualified name is prefixed; a name in another namespace is refused. | `overlay_bindings`, `overlay_key_clash` |
 | `<cid with - replaced by _>` | The single package-metadata slot. It must be an object; it is recorded but never merged or read. | `overlay_key_clash` |
@@ -357,7 +345,7 @@ A SCHEMA 2.0 store that has adopted both capabilities and set its memory rung to
   "schema_version": "2.0",
   "atlas_id": "example.org/test-owner/test-store",
   "title": "Test Store",
-  "atlas_release": "0.14.0",
+  "atlas_release": "<capability stamp>",
   "structure": {
     "free_layout": true,
     "staging_dir": "staging",
@@ -448,5 +436,5 @@ With this shortened `by_type`, compile would also report `schema_type_contract` 
 - `scripts/atlas_cli/schemas/recall-v1.schema.json`
 - `scripts/atlas_cli/schemas/capabilities-v1.schema.json`
 - `references/SCHEMA.contract.json`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)
 - `references/templates/`

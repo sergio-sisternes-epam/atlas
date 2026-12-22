@@ -58,7 +58,7 @@ Task kinds:
 - Tidies: `dead-index-cue`, `layer-skip-cue`, `dead-schema-member`, `uncovered-gist`, `stale-gist-description`, `schema-index-cue`.
 - Moves: `layer-suffix`, `subject-cluster`, `work-cluster`.
 
-The plan is a `handoff` with a contract precondition when the store is not on the current contract shape or still has `frame` pages. In that case, run [`atlas memory-migrate`](/atlas/reference/cli/memory-migrate/) first. Text with secrets, PII or restricted sensitivity is blocked and never copied into the plan.
+The plan is a `handoff` with a contract precondition when the store is not on the current contract shape. In that case, upgrade it first; see [Upgrade a store](/atlas/guides/upgrade-a-store/). Text with secrets, PII or restricted sensitivity is blocked and never copied into the plan.
 
 **apply** refuses (exit 2, nothing written) when:
 

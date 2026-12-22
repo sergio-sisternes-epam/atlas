@@ -55,23 +55,23 @@ A page can suppress a finding about itself with an HTML comment. The id is case-
 | Finding ids | When the comment is honoured |
 |---|---|
 | `frontmatter`, `okf_compliance`, `not_just_links`, `internal_links`, `relates_to`, `page_contract` | Always. The comment goes in the page the finding is about. `<!-- atlas-ignore: frontmatter -->` also silences `okf_compliance`. |
-| `schema_cue_claim`, `legacy_document`, `missing_gist`, `gist_parent`, `frame_members` | Only while `compile.allow_inline_ignores` is `true`, which is the default. Folder-scoped findings, such as `frame_members` on a folder, cannot be ignored because there is no page to hold the comment. |
+| `schema_cue_claim`, `legacy_document`, `missing_gist`, `gist_parent` | Only while `compile.allow_inline_ignores` is `true`, which is the default. Folder-scoped findings cannot be ignored because there is no page to hold the comment. |
 
 No other code, including every upper-case code, can be ignored inline.
 
 ## Contract and stamp findings
 
-These come from loading `CONTRACT.json` or `SCHEMA.json`. All are critical. A broken contract usually stops page checks, because compile cannot know the page rules.
+These come from loading `CONTRACT.json`. All are critical. A broken contract usually stops page checks, because compile cannot know the page rules.
 
 | Code | Severity | Emitted by | Meaning | Usual fix |
 |---|---|---|---|---|
-| `schema_present` | critical | compile | No contract file (`missing SCHEMA.json or CONTRACT.json`), both files present (`a store must have exactly one contract file`), or a contract file that is a symlink. Invalid JSON is reported here as well. | Keep exactly one regular file. New stores use `CONTRACT.json`; see [atlas init](/atlas/reference/cli/init/). |
-| `stamp_shape` | critical | compile | `atlas_release` does not match the contract filename and `memory.layers`. For example: `SCHEMA.json` with a current stamp, an unknown stamp, `CONTRACT.json` without layers `[schema, gist, memory]`, or `a capabilities block requires atlas_release '0.14.0' (found …); restamp required`. | For a legacy shape, run `atlas memory-migrate --operation apply`. With an older accepted `0.13.0-beta.*` stamp on `CONTRACT.json`, add `--batch restamp`, which writes `0.13.0`. For a capabilities block, set `atlas_release` to `0.14.0` (`atlas jdex migrate --apply` does this for you). See the [stamp table](/atlas/reference/contract/#atlas_release-stamps). |
+| `schema_present` | critical | compile | No contract file, or a contract file that is a symlink. Invalid JSON is reported here as well. | Keep one regular `CONTRACT.json`; see [atlas init](/atlas/reference/cli/init/). |
+| `stamp_shape` | critical | compile | `atlas_release` does not match `memory.layers` and the `capabilities` block. For example: an unknown stamp, `CONTRACT.json` without layers `[schema, gist, memory]`, or `a capabilities block requires atlas_release '…' (found …); restamp required`. | For a capabilities block, set `atlas_release` to the capability stamp (`atlas jdex migrate --apply` does this for you). For a store created by an earlier Atlas release, see [Upgrade a store](/atlas/guides/upgrade-a-store/). See the [stamp table](/atlas/reference/contract/#atlas_release-stamps). |
 | `schema_shape` | critical | compile | Structural errors. A required root field is missing (`SCHEMA missing required field: …`), `atlas_id` is empty, `templates`, `templates.by_type`, `structure` or `compile` is not an object, or the `compile.simplicity_budget` is exceeded. Page checks are skipped. | Fix the named key. |
 | `schema_contract` | critical | compile | The contract lacks a field that `references/SCHEMA.contract.json` lists in `required_root_fields` (`SCHEMA missing contract field: …`). | Add the field. |
 | `schema_v2` | critical | compile | A SCHEMA 2.0 document fails `store-v2.schema.json`, or a `capabilities` block fails `capabilities-v1.schema.json`. Messages for the second case start with `capabilities`. | Correct the value, or remove unknown keys (2.0 forbids unevaluated properties). |
 | `memory_rung` | critical | compile | `memory` is not an object, `memory.rung` is not a string, or `rung` is not `info`, `warn` or `error`. The ladder is then treated as `info`. | Use `atlas schema memory-rung info\|warn\|error`. |
-| `memory_contract` | critical | compile (stores other than 2.0) | `memory` has an unexpected key. Or `memory.layers` is not exactly `[schema, gist, memory]` (on `CONTRACT.json`) or `[frame, gist, page]` (on `SCHEMA.json`; this check is skipped for the 0.13.0-beta.2 shape). Or `memory.legacy_types` is not exactly `["document"]`. | Restore the fixed values. |
+| `memory_contract` | critical | compile (stores other than 2.0) | `memory` has an unexpected key. Or `memory.layers` is not exactly `[schema, gist, memory]`. Or `memory.legacy_types` is not exactly `["document"]`. | Restore the fixed values. |
 | `structure_mode` | critical | compile | `compile.structure` is not an object, or `mode` is not `off`, `warn` or `error`. | Set `"structure": {"mode": "off"}` or another valid value. |
 
 ## Page and folder findings
@@ -103,9 +103,8 @@ These findings help a store move to the schema → gist → memory model. Their 
 | Code | Severity | Emitted by | Meaning | Usual fix |
 |---|---|---|---|---|
 | `legacy_document` | from `memory.rung` | compile | `type document is a legacy durable object; consider migrating toward memory/gist via path memory-migrate. The file is not rewritten automatically.` | Run `atlas memory-migrate`; see [memory-migrate](/atlas/reference/cli/memory-migrate/). |
-| `missing_gist` | from `memory.rung` | compile | A page of type `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `page` has no gist deriving from it: `no gist is derived_from this memory page.` | Add a `type: gist` page in the same folder, with a `relates_to` entry of kind `derived_from` pointing at it. |
-| `gist_parent` | from `memory.rung` | compile | A gist's `derived_from` parents are not all in one folder, a parent is a gist, or a parent is not one of `experience`, `decision`, `lesson`, `recipe`, `document`, `memory`, `page` or `protostar`. | Point the gist at same-folder memory parents. |
-| `frame_members` | from `memory.rung` | compile (legacy `SCHEMA.json` shapes only) | A folder with gists does not have exactly one frame, or a frame does not list each gist in its folder exactly once. | Fix the frame's `relates_to`, or migrate to `CONTRACT.json`. |
+| `missing_gist` | from `memory.rung` | compile | A page of type `experience`, `decision`, `lesson`, `recipe`, `document` or `memory` has no gist deriving from it: `no gist is derived_from this memory page.` | Add a `type: gist` page in the same folder, with a `relates_to` entry of kind `derived_from` pointing at it. |
+| `gist_parent` | from `memory.rung` | compile | A gist's `derived_from` parents are not all in one folder, a parent is a gist, or a parent is not one of `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `protostar`. | Point the gist at same-folder memory parents. |
 
 ## schema.d overlay findings
 
@@ -277,7 +276,6 @@ The mesh module (`core/mesh_scope.py`) gives every `atlas-mesh.json` row one sta
 | `invalid` | `overlapping_root` | The store root overlaps another row's root (compared lexically). |
 | `excluded` | — | The row sets `mesh_member: false`. Nothing inside is listed or opened. |
 | `invalid` | `outside_project` | The row's `path` or `subpath` is absolute, has a `..` segment, or resolves outside the project. |
-| `invalid` | `symlinked_root` | The store's `SCHEMA.json` is a symlink. |
 | `ok` | — | The mount is a directory holding a contract file. |
 | `unmounted` | — | No contract file at the mount path. |
 | `error` | — | Mesh recall only: searching this member raised an error. Recall reports `complete: false` and exits 1. |
@@ -340,4 +338,4 @@ These appear in the `warnings`, `info` or `code` fields of recall, index, graph 
 - `scripts/atlas_cli/commands/evidence.py`
 - `scripts/atlas_cli/commands/index.py`
 - `scripts/atlas_cli/commands/search.py`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)

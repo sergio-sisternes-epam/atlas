@@ -111,7 +111,7 @@ These rules from `SKILL.md` are what make an agent's use of Atlas predictable:
 8. **The write home is the active git repository.** No git repository means
    no persist; never write into the skill package.
 9. **Contract mutations go through path `schema` and the CLI.** Never hand-edit
-   `CONTRACT.json`, `SCHEMA.json` or `schema.d/`; recall policy changes go
+   `CONTRACT.json` or `schema.d/`; recall policy changes go
    through path `configure`.
 10. **Help explains; it does not execute.** Reading help for `mount` must not
     mount.

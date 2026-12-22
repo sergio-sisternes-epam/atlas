@@ -3,7 +3,7 @@ title: Optimise a store
 description: Use the standalone atlas_optimise.py helper to plan, review and apply evidence-gated gist and schema fills and four-layer tidy repairs for one target folder.
 ---
 
-`scripts/atlas_optimise.py` is an operator-run helper that fills and tidies a store's upper layers. It fills missing gists and schemas, but only from text already on disk, and it repairs index cues and schema coverage. It is **not** an `atlas` verb. Install, init, compile and memory-migrate never call it, and it never writes `CONTRACT.json` or `SCHEMA.json`. Every run is a dry-run plan first, then an explicit apply of the tasks you selected.
+`scripts/atlas_optimise.py` is an operator-run helper that fills and tidies a store's upper layers. It fills missing gists and schemas, but only from text already on disk, and it repairs index cues and schema coverage. It is **not** an `atlas` verb. Install, init, compile and memory-migrate never call it, and it never writes `CONTRACT.json`. Every run is a dry-run plan first, then an explicit apply of the tasks you selected.
 
 The outputs below come from a real run on a scratch store whose `retries/` folder had a memory page without a gist. For the layer model, read [Memory layers](/atlas/concepts/memory-layers/). The full option list is in [atlas_optimise.py](/atlas/reference/cli/atlas-optimise/).
 
@@ -40,7 +40,7 @@ The task list for `retries/`:
 ```markdown
 # atlas-optimise tasks: retries/
 
-Source: `<store>` at `df5a194495a83d89ac063ee52109f60ff7ccdcab` (dirty: False); target `retries`; mode `path`; contract `CONTRACT.json` `0.13.0`; helper 0.14.2.
+Source: `<store>` at `df5a194495a83d89ac063ee52109f60ff7ccdcab` (dirty: False); target `retries`; mode `path`; contract `CONTRACT.json` `<base stamp>`; helper 0.15.0.
 
 Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs --confirm <id>; handoff = another path does it; report = information; blocked = a gate failed.
 
@@ -52,7 +52,7 @@ Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs 
 
 Plan exits 0 when there are no tasks, 1 when tasks are listed, and 2 when refused.
 
-If the store still uses `SCHEMA.json` or has `type: frame` pages, the plan contains a `contract-precondition` task and every other task is blocked. Run path `memory-migrate` with `--batch contract-file` first (see [Upgrade a store](/atlas/guides/upgrade-a-store/)), then plan again.
+If the store is not on the current `CONTRACT.json` shape, the plan contains a `contract-precondition` task and every other task is blocked. Upgrade the store first (see [Upgrade a store](/atlas/guides/upgrade-a-store/)), then plan again.
 
 ## Step 3: Review every task
 

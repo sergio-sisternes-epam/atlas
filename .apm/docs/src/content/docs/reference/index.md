@@ -3,7 +3,7 @@ title: Reference
 description: Look-up tables for the Atlas CLI, diagnostics, exit codes, environment, contract files, page types and on-disk layout.
 ---
 
-The reference section is for looking things up. The concept pages explain *why* Atlas works the way it does, and the guides walk through tasks. The pages here list *exactly* what the code accepts, emits and writes. Every table is checked against the source in `scripts/atlas_cli/` and `references/`. Opt-in capabilities, such as raw evidence and JDex, are marked as opt-in on the pages that describe them. The current store contract is 0.14.0.
+The reference section is for looking things up. The concept pages explain *why* Atlas works the way it does, and the guides walk through tasks. The pages here list *exactly* what the code accepts, emits and writes. Every table is checked against the source in `scripts/atlas_cli/` and `references/`. Opt-in capabilities, such as raw evidence and JDex, are marked as opt-in on the pages that describe them. The store contract is `CONTRACT.json`, locked under `references/contracts/`.
 
 :::note
 Examples write `atlas <verb>`, which is short for `python3 <atlas-skill>/scripts/atlas.py <verb>`. The [CLI conventions page](/atlas/reference/cli/) explains the shorthand.
@@ -25,7 +25,7 @@ Examples write `atlas <verb>`, which is short for `python3 <atlas-skill>/scripts
 ## How to read the tables
 
 - **Severity** is `critical`, `warning` or `info`. A critical finding makes `atlas compile` exit 2. A *blocking* warning makes it exit 1. A *non-blocking* warning is reported, but compile still exits 0. The [diagnostics page](/atlas/reference/diagnostics/) marks every non-blocking warning.
-- **Store-relative paths** are POSIX paths below the store root, which is the directory holding `CONTRACT.json` or `SCHEMA.json`. **Project-relative paths** are below the consuming repository, which is the directory holding `atlas-mesh.json` or `.git`.
+- **Store-relative paths** are POSIX paths below the store root, which is the directory holding `CONTRACT.json`. **Project-relative paths** are below the consuming repository, which is the directory holding `atlas-mesh.json` or `.git`.
 - `<store>` stands for a store root in real command output.
 
 ## Related pages
@@ -39,5 +39,5 @@ Examples write `atlas <verb>`, which is short for `python3 <atlas-skill>/scripts
 - `scripts/atlas_cli/cli.py`
 - `scripts/atlas_cli/__init__.py`
 - `scripts/atlas_cli/commands/validate.py`
-- `references/contracts/0.14.0/CONTRACT.json`
+- `references/contracts/` (the locked store contract)
 - `CHANGELOG.md`

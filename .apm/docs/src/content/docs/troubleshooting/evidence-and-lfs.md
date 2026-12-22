@@ -105,9 +105,9 @@ So `… is not a Git LFS pointer` means one of three things:
 
 ```text
 CRITICAL (3):
-  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-87ec10d2.raw.md: sha256(inline body) != content_hash
-  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-87ec10d2.raw.md: inline body is 100 bytes != content_bytes 104
-  [RAW-MUTATED] notes/2026-12-01-meeting-87ec10d2.raw.md: published raw file modified in working tree
+  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-a3a00eaa.raw.md: sha256(inline body) != content_hash
+  [RAW-HASH-MISMATCH] notes/2026-12-01-meeting-a3a00eaa.raw.md: inline body is 100 bytes != content_bytes 104
+  [RAW-MUTATED] notes/2026-12-01-meeting-a3a00eaa.raw.md: published raw file modified in working tree
 ```
 
 This real output comes from editing one line of a published envelope. Other forms:
@@ -172,7 +172,7 @@ Signatures are verified with `ssh-keygen -Y verify -I kings-guard-admission -n a
 **Severity:** critical.
 
 ```text
-[SELECTOR-INVALID] notes/decision.memory.md: relates_to[0] -> notes/2026-12-01-meeting-87ec10d2.raw.md: quote_hash does not match the selected lines
+[SELECTOR-INVALID] notes/decision.memory.md: relates_to[0] -> notes/2026-12-01-meeting-a3a00eaa.raw.md: quote_hash does not match the selected lines
 ```
 
 **Cause.** A `derived_from` edge to a `.raw.md` envelope is a provenance claim. Compile checks it in this order. The message after the colon tells you which check failed:
@@ -191,19 +191,19 @@ A second, non-blocking finding, `SELECTOR-OVERLAP`, warns when two edges on the 
 **Fix.** Do not hand-write selectors. Generate them:
 
 ```bash
-atlas evidence selector notes/2026-12-01-meeting-87ec10d2.raw.md --lines 2-2 --root <store>
+atlas evidence selector notes/2026-12-01-meeting-a3a00eaa.raw.md --lines 2-2 --root <store>
 ```
 
 ```text
 relates_to:
-- path: notes/2026-12-01-meeting-87ec10d2.raw.md
+- path: notes/2026-12-01-meeting-a3a00eaa.raw.md
   kind: derived_from
-  target_hash: sha256:87ec10d299dd383b79d6babdffb61fe388f6ad3514546e2368e0c4ff325eea89
+  target_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:da36b96c18c7649ac0b3d84309d93f3715e6667f7d76367a6d7d40f3f8f5dd10
+    quote_hash: sha256:9850dd6bebd0bc87d71ee5964af661d791f0fd8f3f872cf380f5a17bee62e8a9
 ```
 
 Paste the edge into the memory page's `relates_to`, then run compile.

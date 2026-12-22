@@ -172,7 +172,7 @@ of `--dry-run`, `--apply`, `--publish` or `--rollback`:
  migrate --apply <plan> --approved-by <steward> --staging <dir>
           │   branch atlas-migration/<ULID>, tag atlas-migration/pre-jdex-<ULID>,
           │   one commit with moves, redirects, registry, capabilities.jdex,
-          │   atlas_release 0.14.0 and receipt .atlas/jdex-migration/<ULID>.json
+          │   capability stamp and receipt .atlas/jdex-migration/<ULID>.json
           ▼
  jdex verify <ULID>                  redirects, raw bytes, compile
           │
@@ -239,5 +239,5 @@ contract: a contract parser never fails a store because JDex is absent. See
 `scripts/atlas_cli/commands/mv.py`, `scripts/atlas_cli/core/redirects.py`,
 `scripts/atlas_cli/core/compile_v015.py`, `scripts/atlas_cli/core/fleet_policy.py`,
 `scripts/atlas_cli/core/capabilities.py`,
-`references/contracts/0.14.0/CONTRACT.json` (`jdex_overlay`, `redirects`,
+the locked store contract under `references/contracts/` (`jdex_overlay`, `redirects`,
 `diagnostics`), `references/raw-jdex.md`, `CHANGELOG.md`

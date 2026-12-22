@@ -35,7 +35,7 @@ Both strategies require `git` on `PATH` and a Git repository at or above `--cwd`
 **Shared** (`--strategy shared`):
 
 1. Derives the atlas id from the consumer's `origin` URL (or `--remote` if there is no origin), with any `user:password@` userinfo redacted.
-2. Ensures a local branch `atlas`: fetches it from the remote if it exists there; reuses it only if its tree contains `SCHEMA.json` or `CONTRACT.json` at the root; otherwise creates an **empty orphan branch** (never a copy of your default branch). An existing `atlas` branch without a contract file fails closed.
+2. Ensures a local branch `atlas`: fetches it from the remote if it exists there; reuses it only if its tree contains `CONTRACT.json` at the root; otherwise creates an **empty orphan branch** (never a copy of your default branch). An existing `atlas` branch without a contract file fails closed.
 3. If the branch was just created, **pushes** the empty `atlas` branch to the remote before anything else, so a later branch ruleset cannot block the first push.
 4. Mounts the branch as a submodule at `.atlas/<atlas-id>/` (via [`atlas mount`](/atlas/reference/cli/mount/)) and attaches the checkout to `atlas`.
 5. If the mount has no contract file, runs `atlas init` silently, restamps `atlas_id` with the real id, commits `Initialize Atlas SCHEMA` and **pushes** it.
