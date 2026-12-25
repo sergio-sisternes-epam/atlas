@@ -188,6 +188,7 @@ class LegacyFrontmatterRecall(TmpCase):
         "notes/duplicate.md": "---\ntype: memory\ntype: raw\n---\n\nretrysentinel\n",
         "notes/legacy.md": "---\ntype:raw\ntitle: Retry: policy\n---\n\nretrysentinel\n",
         "notes/indented.md": "---\n  title: Retry: policy\n  type: raw\n---\n\nretrysentinel\n",
+        "notes/after-marker.md": '---\ntitle: Retry: policy\n... # end\n  type: "raw" # evidence\n---\n\nretrysentinel\n',
     }
 
     def setUp(self):
@@ -200,6 +201,14 @@ class LegacyFrontmatterRecall(TmpCase):
             write(self.root, rel, text)
 
     def test_colon_value_is_recalled_by_every_backend(self):
+        self._assert_retry_recall()
+
+    def test_v1_document_end_preserves_recall_and_raw_classification(self):
+        self.retry.write_text("---\ntitle: Retry: policy\n...\n---\n\nretrysentinel\n", encoding="utf-8")
+        self.assertEqual(read_header(self.retry), {"title": "Retry: policy"})
+        self._assert_retry_recall()
+
+    def _assert_retry_recall(self):
         root = self.root
         manifest = eligibility.compute(root, self.schema)
         self.assertIn("notes/retry.md", manifest["default"])

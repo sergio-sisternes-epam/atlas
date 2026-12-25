@@ -293,6 +293,11 @@ def _classifying_entries(text: str) -> list[dict]:
     entries: list[list[str]] = []
     base: int | None = None
     for line in block.splitlines():
+        if re.fullmatch(r"\.\.\.(?:[ \t]+#.*)?[ \t]*", line):
+            # A document end isn't a field. Only the closing --- ends v1
+            # frontmatter, so classify any following entries independently.
+            base = None
+            continue
         body = line.lstrip(" ")
         indent = len(line) - len(body)
         if base is None and body and body[0] != "#":
