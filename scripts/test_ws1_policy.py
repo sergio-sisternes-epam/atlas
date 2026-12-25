@@ -100,7 +100,10 @@ class ApprovedPolicy(TmpCase):
         self.assertEqual((code, row["classification"], row["codes"]), (2, "managed", ["JDEX-REQUIRED"]))
 
     def test_fleet_inventory_and_policy_must_agree_on_madrid_provisioning_day(self):
-        inventory = write(self.tmp, "inventory.yaml", yaml.safe_dump({"stores": [entry(provisioned_on=dt.date(2027, 2, 12))]}))
+        inventory = write(
+            self.tmp, "inventory.yaml",
+            yaml.safe_dump(policy_doc([entry(provisioned_on=dt.date(2027, 2, 12))])),
+        )
         for instant, expected in (("2027-02-11T23:00:00Z", "JDEX-REQUIRED"),
                                   ("2027-02-11T22:59:59Z", "JDEX-POLICY-UNKNOWN")):
             with self.subTest(instant=instant):

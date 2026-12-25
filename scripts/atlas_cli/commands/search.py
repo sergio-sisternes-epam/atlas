@@ -348,8 +348,8 @@ def _grep_search(
             val = _present(meta, key)
             if val is not None:
                 hit[key] = val
-        previews.redact(hit)
-        results.append(hit)
+        if previews.redact(hit):
+            results.append(hit)
 
     if filter_only:
         results.sort(key=lambda x: x["path"])
@@ -529,8 +529,8 @@ def _enrich_hits(root: Path, ranked: list[dict], pages: list[ProjectedPage], tex
             val = _present(page.meta, key)
             if val is not None:
                 h[key] = val
-        previews.redact(h)
-        hits.append(h)
+        if previews.redact(h):
+            hits.append(h)
     return hits
 
 

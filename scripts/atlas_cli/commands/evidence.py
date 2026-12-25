@@ -117,7 +117,9 @@ def _verified_target(root: Path, schema: dict[str, Any], rel: str) -> raw.Envelo
     env = raw.read_envelope(root, rel)
     if env.error or env.frontmatter != header.frontmatter:
         raise EvidenceError(4, "target envelope changed while verifying")
-    checks = raw.check_envelope_fields(env, caps) + raw.check_receipt(env, recs, schema)
+    checks = raw.check_envelope_fields(env, caps) + raw.check_receipt(
+        env, recs, schema, raw.invalid_receipt_ids(problems),
+    )
     checks += raw.check_payloads(root, env, False, raw.RawReport(), rec, caps)
     for _, severity, message in checks:
         if severity == "critical":
@@ -283,9 +285,12 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
 def backlinks(r: Path, target: str) -> list[dict[str, Any]]:
     from ..core.paths import iter_concept_md, rel as relpath
 
+    schema, error = load_schema(r)
+    if schema is None:
+        raise EvidenceError(2, error or "missing contract")
     out: list[dict[str, Any]] = []
     target_hash = raw.read_envelope(r, target).content_hash
-    for page in iter_concept_md(r):
+    for page in iter_concept_md(r, staging_dir_name(schema)):
         prel = relpath(r, page)
         meta = provenance.page_meta(page)
         for e in provenance.raw_edges(r, prel, meta):
@@ -303,6 +308,8 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
         rel = _page_rel(r, raw_path)
     except EvidenceError as e:
         return _fail(as_json, e.exit_code, str(e))
+    if Path(rel).is_relative_to(staging_dir_name(schema)):
+        return _fail(as_json, 3, "staging evidence is not eligible")
     if not rel.endswith(".raw.md"):
         return _fail(as_json, 2, "inspect target must be a .raw.md envelope")
     env = raw.read_envelope(r, rel)
@@ -311,17 +318,28 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
     caps = effective(schema)["raw"]
     findings = [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_envelope_fields(env, caps)]
     report = raw.RawReport()
-    recs, _ = raw.load_receipts(r)
+    recs, receipt_problems = raw.load_receipts(r)
     adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
-    rec = recs.get(str(adm.get("receipt_id") or ""))
+    receipt_id = str(adm.get("receipt_id") or "")
+    rec = recs.get(receipt_id)
+    for problem in receipt_problems:
+        if Path(str(problem.get("path") or "")).name == f"{receipt_id}.receipt.json":
+            findings.append({
+                "code": "ADM-RECEIPT-INVALID",
+                "severity": "critical",
+                "msg": str(problem.get("msg") or "receipt is invalid"),
+            })
     findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_payloads(r, env, False, report, rec, caps)]
-    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_receipt(env, recs, schema)]
+    findings += [
+        {"code": c, "severity": s, "msg": m}
+        for c, s, m in raw.check_receipt(env, recs, schema, raw.invalid_receipt_ids(receipt_problems))
+    ]
     if rec is not None:
         if not raw.receipt_location_matches(r, env, rec):
-            findings.append({"code": "RAW-RECEIPT-MISSING", "severity": "critical", "msg": "receipt artifact_path does not name this envelope directly or through a redirect"})
+            findings.append({"code": "ADM-RECEIPT-INVALID", "severity": "critical", "msg": "receipt artifact_path does not name this envelope directly or through a redirect"})
         errs = receipts.schema_errors(rec.data, r)
         if errs:
-            findings.append({"code": "RAW-RECEIPT-MISSING", "severity": "critical", "msg": "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3])})
+            findings.append({"code": "ADM-RECEIPT-INVALID", "severity": "critical", "msg": "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3])})
     receipt_info: dict[str, Any] | None = None
     if rec is not None:
         receipt_info = {
@@ -394,10 +412,16 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
     if schema is None:
         return _fail(as_json, 2, err or "missing contract")
     store_key = str(schema.get("atlas_id") or "") or None
-    report = raw.validate_store(r, schema, verify_payloads=verify_payloads, store_key=store_key)
+    report = raw.validate_store(
+        r, schema, verify_payloads=verify_payloads, store_key=store_key,
+        staging_dir=staging_dir_name(schema), include_staging=False,
+    )
     from ..core.paths import iter_concept_md
 
-    crit, warn, _ = provenance.check_store(r, list(iter_concept_md(r)), report.envelopes, store_key, verify_payloads=verify_payloads)
+    crit, warn, _ = provenance.check_store(
+        r, list(iter_concept_md(r, staging_dir_name(schema))), report.envelopes,
+        store_key, verify_payloads=verify_payloads,
+    )
     critical = list(report.critical) + crit
     warnings = list(report.warnings) + warn
     signatures: dict[str, Any] = {"checked": 0, "verified": 0}
@@ -405,7 +429,7 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
     try:
         signers = receipts.trusted_signers(r, allowed_signers)
     except ValueError as e:
-        critical.append(finding("RAW-RECEIPT-MISSING", "critical", raw.RECEIPTS_DIR, f"ADM-SIGNER-UNTRUSTED: signatures unchecked: {e}", store_key))
+        critical.append(finding("ADM-SIGNER-UNTRUSTED", "critical", raw.RECEIPTS_DIR, f"signatures unchecked: {e}", store_key))
     else:
         for rec in recs.values():
             if receipts.schema_errors(rec.data, r):
@@ -415,7 +439,7 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
             if ok:
                 signatures["verified"] += 1
             else:
-                critical.append(finding("RAW-RECEIPT-MISSING", "critical", rec.path, f"{code}: {msg}", store_key))
+                critical.append(finding(code, "critical", rec.path, msg, store_key))
     payload = {
         "ok": not critical,
         "root": str(r),

@@ -187,7 +187,7 @@ def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
         raise IngestError(2, "frontmatter", f"{page.name} has no closing frontmatter delimiter")
     fm, rest = text[4 : end + 1], text[end + 1 :]
     try:
-        meta = yaml.safe_load(fm)
+        meta = raw.load_yaml(fm)
     except yaml.YAMLError as e:
         raise IngestError(2, "frontmatter", f"{page.name} has invalid frontmatter: {e}") from e
     if not isinstance(meta, dict):
@@ -706,9 +706,9 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                         out.write(rewritten if rel == env_rel else _safe_bundle_file(capture, rel).read_bytes())
             progress("raw")
             chain, linked, changed = _chain(candidate, env, o["link"], str(staging), progress)
-            paths = destinations + changed
+            paths = list(dict.fromkeys([*destinations, *changed, *chain.values()]))
             if paths:
-                gitcmd.git(candidate, "add", "--", *paths)
+                gitcmd.git(candidate, "add", "-f", "--", *paths)
             progress("index")
             installed, errors = raw.load_receipts(candidate)
             if errors or installed.get(str(receipt_data["receipt_id"])) != rec:
@@ -726,7 +726,10 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             if private_drafts:
                 private_drafts.rename(drafts)
             progress("validated")
-            if paths and not o["no_commit"]:
+            staged = gitcmd.git(candidate, "diff", "--cached", "--quiet", check=False)
+            if staged.returncode not in (0, 1):
+                raise IngestError(4, "validation", "could not inspect staged ingest changes")
+            if paths and not o["no_commit"] and staged.returncode == 1:
                 tree = gitcmd.out(candidate, "write-tree")
                 gitcmd.git(candidate, "commit", "-q", "-m", f"atlas ingest: {Path(env_rel).name}", "--", *paths)
                 commit = gitcmd.head_commit(candidate)

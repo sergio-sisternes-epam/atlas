@@ -25,13 +25,14 @@ import yaml
 from ..core import fleet_policy as policy, gitcmd, markdown_links, provenance, raw, redirects, xref
 from ..core.capabilities import effective
 from ..core.paths import has_symlink_component, store_root
-from ..core.schema import load_schema
+from ..core.schema import load_schema, staging_dir_name
 
 RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json", ".gitattributes", ".gitignore"})
 RESERVED_DIRS = frozenset({".git", ".atlas", "staging", "schema.d", "tasks", "templates", ".atlas-index", "mesh"})
 IGNORED_DIRTY = (".atlas/indexes/", ".atlas/policy/", ".atlas-upgrade.lock", ".atlas-index/")
-LINK_RE = re.compile(r"(\]\()(<[^>\n]+>|[^)\s<]+)((?:\s+\"[^\"]*\")?\))")
+LINK_RE = re.compile(r"""(\]\()(<[^>\n]+>|[^)\s<]+)((?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')?)?\))""")
 PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./+@~-]*(?: [A-Za-z0-9_./+@~-]+)*$")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 class MvError(Exception):
@@ -67,12 +68,13 @@ def _today(now: str | None) -> str:
     return dt.datetime.now(dt.timezone.utc).date().isoformat()
 
 
-def _check_path(root: Path, p: str, label: str) -> None:
+def _check_path(root: Path, p: str, label: str, staging_dir: str = "staging") -> None:
     prob = redirects.path_problem(p)
     if prob:
         raise MvError(3, f"{label} {p!r} {prob}", "REDIRECT-ESCAPE")
     top = p.split("/", 1)[0]
-    if p in RESERVED or top in RESERVED_DIRS:
+    if (p in RESERVED or top in RESERVED_DIRS
+            or p == staging_dir or p.startswith(staging_dir.rstrip("/") + "/")):
         raise MvError(3, f"{label} {p} is a reserved Atlas path")
     cur = root
     for seg in p.split("/"):
@@ -151,6 +153,63 @@ def _yaml_scalar(value: str, style: str | None, original: str) -> str:
     return rendered + original[len(original.rstrip()) :] if style in ("|", ">") else rendered
 
 
+def _mask_code_spans(text: str) -> str:
+    """Return same-length Markdown with fenced and inline code hidden."""
+    masked = list(text)
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end >= 0:
+            for i in range(end + 4):
+                if masked[i] not in "\r\n":
+                    masked[i] = " "
+    fence: str | None = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        marker = FENCE_RE.match(line)
+        if fence is not None or marker:
+            for i in range(offset, offset + len(line)):
+                if masked[i] not in "\r\n":
+                    masked[i] = " "
+            if marker:
+                run = marker.group(1)
+                if fence is None:
+                    fence = run
+                elif run[0] == fence[0] and len(run) >= len(fence) and not line[marker.end():].strip():
+                    fence = None
+        offset += len(line)
+
+    i = 0
+    while i < len(masked):
+        if masked[i] != "`" or (i and text[i - 1] == "\\"):
+            i += 1
+            continue
+        end = i + 1
+        while end < len(masked) and masked[end] == "`":
+            end += 1
+        run = end - i
+        search = end
+        close = None
+        while search < len(masked):
+            found = text.find("`", search)
+            if found < 0:
+                break
+            stop = found + 1
+            while stop < len(masked) and text[stop] == "`":
+                stop += 1
+            if stop - found == run:
+                close = stop
+                break
+            search = stop
+        if close is None:
+            i = end
+            continue
+        for j in range(i, close):
+            if masked[j] not in "\r\n":
+                masked[j] = " "
+        i = close
+    return "".join(masked)
+
+
 def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]) -> tuple[str, int]:
     """Rewrite Markdown links and ``relates_to`` paths in one non-raw page."""
     count = 0
@@ -213,27 +272,23 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
                 count += 1
             text = "---\n" + fm + text[end + 1 :]
 
-    def sub(m: re.Match[str]) -> str:
-        nonlocal count
-        dest = m.group(2)
-        angled = dest.startswith("<")
-        new = relink(dest[1:-1] if angled else dest)
-        if new is None:
-            return m.group(0)
-        count += 1
-        if angled or " " in new:
-            new = f"<{new}>"
-        return f"{m.group(1)}{new}{m.group(3)}"
-
-    text = LINK_RE.sub(sub, text)
-    for start, end, dest in reversed(list(markdown_links.reference_destinations(text))):
+    visible = _mask_code_spans(text)
+    edits: list[tuple[int, int, str]] = []
+    for match in LINK_RE.finditer(visible):
+        dest = match.group(2)
         angled = dest.startswith("<")
         new = relink(dest[1:-1] if angled else dest)
         if new is not None:
-            if angled or " " in new:
-                new = f"<{new}>"
-            text = text[:start] + new + text[end:]
             count += 1
+            edits.append((match.start(2), match.end(2), f"<{new}>" if angled or " " in new else new))
+    for start, end, dest in markdown_links.reference_destinations(visible):
+        angled = dest.startswith("<")
+        new = relink(dest[1:-1] if angled else dest)
+        if new is not None:
+            edits.append((start, end, f"<{new}>" if angled or " " in new else new))
+            count += 1
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
     return text, count
 
 
@@ -252,8 +307,9 @@ def plan_move(
 ) -> tuple[Plan, redirects.Redirects]:
     base = gitcmd.head_commit(root)
     plan = Plan(base_revision=base)
-    _check_path(root, src, "<src>")
-    _check_path(root, dst, "<dst>")
+    staging_dir = staging_dir_name(schema)
+    _check_path(root, src, "<src>", staging_dir)
+    _check_path(root, dst, "<dst>", staging_dir)
     if src == dst or dst.startswith(src + "/"):
         raise MvError(3, "<dst> must differ from <src> and must not be inside it")
     if not (root / src).exists():
@@ -294,7 +350,7 @@ def plan_move(
         moved = [src]
     mapping = {f: dst + f[len(src) :] for f in moved}
     for f in moved:
-        _check_path(root, f, "<src>")
+        _check_path(root, f, "<src>", staging_dir)
     safe_files = [f for f in files if not has_symlink_component(root, f)]
     # Exclusive raw payloads travel with their envelope (same-folder rule).
     owners = _payload_owners(root, safe_files)

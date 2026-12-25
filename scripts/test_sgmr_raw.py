@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from atlas_cli.core import raw  # noqa: E402
 from v015_testlib import (  # noqa: E402
     DOMAIN,
     REPO,
@@ -137,12 +138,52 @@ class StorageBoundary(RawCase):
         self.assertEqual(code, 2)
         self.assertIn("ADM-RECEIPT-INVALID", codes(data))
         self.assertNotIn("RAW-OVERSIZE", codes(data))
+        self.assertNotIn("RAW-RECEIPT-MISSING", codes(data))
         self.assertTrue(any(f.get("blocking") and "large_object_approval.ref_id" in f["msg"] for f in data["critical"]))
         rec["large_object_approval"] = {"ref_id": "synthetic-approval-1"}
         rec_p.write_text(json.dumps(rec))
         code, data = self.compile(root)
         self.assertNotIn("RAW-OVERSIZE", codes(data), data["critical"])
         self.assertNotIn("ADM-RECEIPT-INVALID", codes(data), data["critical"])
+
+    def test_absolute_object_cap_boundary_uses_invalid_receipt_code(self) -> None:
+        root = self.store()
+        rels = synthetic_capture(root, "notes", "cap-boundary", b"", representation="none", payload=b"payload")
+        envelope = root / rels["envelope"]
+        receipt_path = root / rels["receipt"]
+        receipt = json.loads(receipt_path.read_text())
+        payload_path = root / rels["payload"]
+        oid = hashlib.sha256(b"payload").hexdigest()
+
+        def set_size(size: int, approved: bool) -> None:
+            data = envelope.read_bytes().replace(b"content_bytes: 7", f"content_bytes: {size}".encode())
+            envelope.write_bytes(data)
+            payload_path.write_text(f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+            receipt["byte_size"] = size
+            receipt["payloads"][0]["byte_size"] = size
+            if approved:
+                receipt["large_object_approval"] = {"ref_id": "synthetic-approval-1"}
+            else:
+                receipt.pop("large_object_approval", None)
+            receipt_path.write_text(json.dumps(receipt))
+
+        set_size(raw.MAX_OBJECT_BYTES, True)
+        code, report = self.compile(root)
+        self.assertEqual(code, 0, report["critical"])
+
+        set_size(raw.MAX_OBJECT_BYTES, False)
+        code, report = self.compile(root)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("large_object_approval.ref_id" in f["msg"] for f in report["critical"]))
+        self.assertNotIn("RAW-RECEIPT-MISSING", codes(report))
+
+        for approved in (False, True):
+            set_size(raw.MAX_OBJECT_BYTES + 1, approved)
+            code, report = self.compile(root)
+            self.assertEqual(code, 2)
+            self.assertIn("ADM-RECEIPT-INVALID", codes(report))
+            self.assertTrue(any("absolute cap" in f["msg"] for f in report["critical"]))
+            self.assertNotIn("RAW-RECEIPT-MISSING", codes(report))
 
 
 class EvidenceIntegrity(RawCase):
@@ -199,13 +240,15 @@ class ReceiptsAndBindings(RawCase):
         rels = self.capture_with_page(root, b"x\n")
         write(root, rels["receipt"] + ".sig", "sig")
         code, data = self.compile(root)
-        self.assertIn("RAW-RECEIPT-MISSING", codes(data))
+        self.assertIn("ADM-RECEIPT-INVALID", codes(data))
+        self.assertNotIn("RAW-RECEIPT-MISSING", codes(data))
         (root / (rels["receipt"] + ".sig")).unlink()
         rec = json.loads((root / rels["receipt"]).read_text())
         rec["signature"]["mode"] = "detached"
         (root / rels["receipt"]).write_text(json.dumps(rec))
         code, data = self.compile(root)
-        self.assertIn("RAW-RECEIPT-MISSING", codes(data))
+        self.assertIn("ADM-RECEIPT-INVALID", codes(data))
+        self.assertNotIn("RAW-RECEIPT-MISSING", codes(data))
 
     def test_mismatched_hash_and_domain(self) -> None:
         root = self.store()
@@ -215,8 +258,26 @@ class ReceiptsAndBindings(RawCase):
         rec["security_domain"] = "other-domain"
         rec_p.write_text(json.dumps(rec))
         code, data = self.compile(root)
-        self.assertIn("RAW-RECEIPT-MISSING", codes(data))
+        self.assertIn("ADM-RECEIPT-INVALID", codes(data))
+        self.assertNotIn("RAW-RECEIPT-MISSING", codes(data))
         self.assertIn("security_domain", json.dumps(data["critical"]))
+
+    def test_duplicate_receipt_json_keys_are_invalid_not_missing(self) -> None:
+        root = self.store()
+        rels = self.capture_with_page(root, b"x\n")
+        receipt = root / rels["receipt"]
+        receipt.write_text(receipt.read_text().replace(
+            '"verdict": "approved"',
+            '"verdict": "approved", "verdict": "approved"',
+        ))
+        code, report = self.compile(root)
+        self.assertEqual(code, 2)
+        self.assertIn("ADM-RECEIPT-INVALID", codes(report))
+        self.assertNotIn("RAW-RECEIPT-MISSING", codes(report))
+        code, inspected = atlas_json("evidence", "inspect", rels["envelope"], "--root", str(root))
+        self.assertEqual(code, 4, inspected)
+        self.assertIn("ADM-RECEIPT-INVALID", [finding["code"] for finding in inspected["findings"]])
+        self.assertNotIn("RAW-RECEIPT-MISSING", [finding["code"] for finding in inspected["findings"]])
 
     def test_transformed_without_disclosure(self) -> None:
         root = self.store()

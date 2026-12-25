@@ -752,13 +752,164 @@ def _check_publish_boundary(root: Path, fleet_policy_src: str | None, now: str |
 
 
 def _require_verified(wt: Path, root: Path, mid: str, data: dict[str, Any], fleet_policy_src: str | None, now: str | None) -> None:
-    verification = _verify_migration(wt, mid, data, mesh_root=root, fleet_policy_src=fleet_policy_src, now=now)
+    verification = _verify_migration(
+        wt, mid, data, mesh_root=root, fleet_policy_src=fleet_policy_src, now=now,
+        require_published_lineage=False,
+    )
     if verification["rolled_back"]:
         raise JdexCmdError(4, "cannot publish a rolled-back migration")
     if not verification["ok"]:
         unresolved = verification.get("unresolved")
         raise JdexCmdError(3 if unresolved else 4, "publication verification failed: " + "; ".join(verification["problems"]),
                            "JDEX-LINK-UNRESOLVED" if unresolved else None)
+
+
+def _publish_worktree_path(root: Path, mid: str) -> Path:
+    token = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    fallback = Path(tempfile.gettempdir()).resolve() / f"atlas-jdex-publish-{token}-{mid}" / "store"
+    marker = _publish_worktree_marker(root, mid)
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(record, dict):
+                return fallback
+            candidate = Path(record.get("worktree", ""))
+            if (record.get("store") == str(root.resolve()) and record.get("migration_id") == mid
+                    and _owned_publish_worktree_path(root, mid, candidate)):
+                return candidate
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+            pass
+    return fallback
+
+
+def _owned_publish_worktree_path(root: Path, mid: str, worktree: Path) -> bool:
+    token = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    try:
+        return (
+            worktree.is_absolute()
+            and worktree.name == "store"
+            and worktree.parent.name == f"atlas-jdex-publish-{token}-{mid}"
+            and worktree.resolve() == worktree
+            and _outside(root, worktree)
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def _publish_worktree_marker(root: Path, mid: str) -> Path:
+    common = Path(gitcmd.out(root, "rev-parse", "--git-common-dir"))
+    if not common.is_absolute():
+        common = root / common
+    return common.resolve() / f"atlas-jdex-publish-{mid}.json"
+
+
+def _worktree_records(root: Path) -> dict[str, list[str]]:
+    listing = gitcmd.git(root, "worktree", "list", "--porcelain", "-z").stdout.decode("utf-8", "surrogateescape")
+    records: dict[str, list[str]] = {}
+    for record in listing.split("\0\0"):
+        fields = record.split("\0")
+        if fields and fields[0].startswith("worktree "):
+            records[fields[0][len("worktree "):]] = fields[1:]
+    return records
+
+
+def _cleanup_publish_worktree(
+    root: Path, mid: str, tip: str, pending: str, staged_data: dict[str, Any],
+) -> None:
+    marker = _publish_worktree_marker(root, mid)
+    worktree = _publish_worktree_path(root, mid)
+    if not marker.exists():
+        if worktree.exists() or worktree.is_symlink() or str(worktree) in _worktree_records(root):
+            raise JdexCmdError(4, "publish worktree path is occupied without this migration's ownership record")
+        return
+    if marker.is_symlink():
+        raise JdexCmdError(4, "publish worktree ownership record crosses a symlink")
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
+        raise JdexCmdError(4, f"publish worktree ownership record is unreadable: {e}") from e
+    if (not isinstance(record, dict) or record.get("store") != str(root.resolve()) or record.get("migration_id") != mid
+            or not _owned_publish_worktree_path(root, mid, worktree)):
+        raise JdexCmdError(4, "publish worktree ownership record does not match this migration")
+    records = _worktree_records(root)
+    fields = records.get(str(worktree))
+    if fields is None:
+        if worktree.exists() or worktree.is_symlink():
+            raise JdexCmdError(4, "cannot establish ownership of an unregistered publish worktree")
+        parent = worktree.parent
+        if parent.is_dir() and any(parent.iterdir()):
+            raise JdexCmdError(4, "publish worktree parent contains unowned files")
+        if parent.is_dir():
+            parent.rmdir()
+        marker.unlink()
+        return
+    if (worktree.resolve() != worktree or not _outside(root, worktree)
+            or any(field.startswith("locked") for field in fields)):
+        raise JdexCmdError(4, "cannot establish ownership of the stale publish worktree")
+    head = next((field[len("HEAD "):] for field in fields if field.startswith("HEAD ")), "")
+    receipt_path = f"{MIGRATION_DIR}/{mid}.json"
+    if head == tip:
+        expected = staged_data
+    elif pending and head == pending and gitcmd.out(root, "show", "-s", "--format=%P", pending) == tip:
+        expected = {**staged_data, "published_revision": tip}
+    else:
+        raise JdexCmdError(4, "stale publish worktree does not match this migration's revisions")
+    receipt = gitcmd.git(root, "show", f"{head}:{receipt_path}", check=False)
+    if receipt.returncode:
+        raise JdexCmdError(4, "stale publish worktree has no migration receipt")
+    try:
+        if json.loads(receipt.stdout) != expected:
+            raise JdexCmdError(4, "stale publish worktree receipt does not match this migration")
+    except (UnicodeError, json.JSONDecodeError) as e:
+        raise JdexCmdError(4, f"stale publish worktree receipt is invalid: {e}") from e
+    gitcmd.git(root, "worktree", "remove", "--force", str(worktree))
+    marker.unlink()
+    try:
+        worktree.parent.rmdir()
+    except FileNotFoundError:
+        pass
+
+
+def _finish_published(
+    root: Path, mid: str, base: str, tip: str, pending: str, digest: str,
+    staged_data: dict[str, Any], fleet_policy_src: str | None, now: str | None,
+) -> None:
+    if (not pending or migration_refs.remote_oid(root, migration_refs.ATLAS) != pending
+            or migration_refs.remote_oid(root, migration_refs.LOCK) is not None
+            or gitcmd.head_commit(root) != pending
+            or gitcmd.out(root, "symbolic-ref", "-q", "HEAD", check=False) != migration_refs.ATLAS):
+        raise JdexCmdError(4, "completed publication state is not verified")
+    if gitcmd.out(root, "show", "-s", "--format=%P", pending) != tip:
+        raise JdexCmdError(4, "published commit does not extend this migration")
+    final_data = {**staged_data, "published_revision": tip}
+    receipt_path = f"{MIGRATION_DIR}/{mid}.json"
+    committed = gitcmd.git(root, "show", f"{pending}:{receipt_path}", check=False)
+    if committed.returncode:
+        raise JdexCmdError(4, "published migration receipt is missing")
+    try:
+        if json.loads(committed.stdout) != final_data:
+            raise JdexCmdError(4, "published migration receipt does not match this migration")
+    except (UnicodeError, json.JSONDecodeError) as e:
+        raise JdexCmdError(4, f"published migration receipt is invalid: {e}") from e
+    if (migration_refs.remote_oid(root, f"refs/tags/atlas-migration/pre-jdex-{mid}") != base
+            or migration_refs.remote_oid(root, migration_refs.LOCK) is not None):
+        raise JdexCmdError(4, "remote migration baseline or lock state changed")
+    verification = _verify_migration(
+        root, mid, final_data, mesh_root=root, fleet_policy_src=fleet_policy_src, now=now,
+    )
+    if not verification["ok"]:
+        raise JdexCmdError(4, "publication verification failed: " + "; ".join(verification["problems"]))
+    local_lock_ref = f"refs/atlas-client-lock/{mid}"
+    local_lock = gitcmd.out(root, "rev-parse", "-q", "--verify", local_lock_ref, check=False)
+    if local_lock:
+        try:
+            migration_refs._check_blob(root, local_lock, mid, digest)
+        except gitcmd.GitError as e:
+            raise JdexCmdError(4, "local migration lock is not owned by this migration") from e
+        gitcmd.git(root, "update-ref", "-d", local_lock_ref, local_lock)
+    if migration_refs.remote_oid(root, migration_refs.LOCK) is not None:
+        raise JdexCmdError(4, "another checkout acquired the migration lock")
+    gitcmd.git(root, "update-ref", "-d", f"refs/atlas-client-publication/{mid}", pending)
 
 
 def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: bool, fleet_policy_src: str | None = None, now: str | None = None) -> int:
@@ -778,6 +929,7 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
         tip = gitcmd.out(r, "rev-parse", f"refs/heads/{branch}^{{commit}}")
         rp_rel = f"{MIGRATION_DIR}/{mid}.json"
         data = json.loads(gitcmd.out(r, "show", f"{tip}:{rp_rel}"))
+        staged_data = dict(data)
         current_schema = load_schema(r)[0] or {}
         store_key = str(current_schema.get("atlas_id") or "")
         binding = _receipt_binding_problems(data, mid, store_key)
@@ -809,10 +961,32 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
         if gitcmd.git(r, "remote", "get-url", "origin", check=False).returncode:
             raise JdexCmdError(4, "publication requires origin")
         remote = migration_refs.remote_oid(r, migration_refs.ATLAS)
+        _cleanup_publish_worktree(r, mid, tip, pending, staged_data)
+        if pending and remote == pending and migration_refs.remote_oid(r, migration_refs.LOCK) is None:
+            _finish_published(r, mid, base, tip, pending, digest, staged_data, fleet_policy_src, now)
+            payload.update({
+                "ok": True,
+                "migration_id": mid,
+                "published_revision": tip,
+                "commit": pending,
+                "pushed": True,
+                "compliance_state": "validated",
+                "recovered": True,
+            })
+            _emit(payload, as_json, "migrate --publish")
+            return 0
         published = pending if pending and remote == pending else None
         migration_refs.check_cutover(r, mid, base, digest, publication=published)
-        with tempfile.TemporaryDirectory(prefix="atlas-jdex-publish-") as tmp:
-            wt = Path(tmp) / "store"
+        wt = _publish_worktree_path(r, mid)
+        marker = _publish_worktree_marker(r, mid)
+        if not _outside(r, wt):
+            raise JdexCmdError(4, "publish worktree must be outside the store")
+        if wt.exists() or wt.is_symlink() or marker.exists() or marker.is_symlink():
+            raise JdexCmdError(4, "publish worktree path is occupied")
+        wt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with marker.open("x", encoding="utf-8") as stream:
+            json.dump({"store": str(r.resolve()), "migration_id": mid, "worktree": str(wt)}, stream)
+        try:
             gitcmd.git(r, "worktree", "add", "-q", "--detach", str(wt), tip)
             try:
                 if has_symlink_component(wt, rp_rel):
@@ -847,7 +1021,11 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
                 if head == base:
                     gitcmd.git(r, "merge", "-q", "--ff-only", publication)
             finally:
-                gitcmd.git(r, "worktree", "remove", "--force", str(wt))
+                _cleanup_publish_worktree(r, mid, tip, pending, staged_data)
+        except BaseException:
+            if marker.exists():
+                _cleanup_publish_worktree(r, mid, tip, pending, staged_data)
+            raise
         if not published:
             try:
                 gitcmd.git(r, "push", "-q", "origin", f"{publication}:{migration_refs.ATLAS}")
@@ -1201,6 +1379,10 @@ def _inventory_row_problem(s: Any) -> str | None:
         return f"missing {', '.join(miss)}"
     if s.get("management_classification") not in fleet_policy.CLASSIFICATIONS:
         return "management_classification is invalid"
+    if s.get("confidentiality_boundary") not in fleet_policy.CONFIDENTIALITY_BOUNDARIES:
+        return "confidentiality_boundary is invalid"
+    if s.get("compliance_state") not in fleet_policy.COMPLIANCE_STATES:
+        return "compliance_state is invalid"
     return None
 
 
@@ -1225,6 +1407,23 @@ def compliance(root: str | None, fleet: str | None, checkouts: str | None, fleet
         stores = inv.get("stores") if isinstance(inv, dict) else None
         if not isinstance(stores, list):
             _emit({"ok": False, "error": "inventory must be a mapping with a 'stores' list"}, as_json, "compliance")
+            return 3
+        inventory_error = fleet_policy.validate_document(inv, require_header=False)
+        if inventory_error:
+            row_problems = [
+                (i, problem) for i, problem in
+                ((i, _inventory_row_problem(row)) for i, row in enumerate(stores))
+                if problem
+            ]
+            if row_problems:
+                i, why = row_problems[0]
+                _emit({
+                    "ok": False,
+                    "error": f"inventory stores[{i}] {why}",
+                    "invalid_rows": [n for n, _ in row_problems],
+                }, as_json, "compliance")
+                return 3
+            _emit({"ok": False, "error": f"inventory invalid: {inventory_error}"}, as_json, "compliance")
             return 3
         problems = [(i, p) for i, p in ((i, _inventory_row_problem(s)) for i, s in enumerate(stores)) if p]
         if problems:
@@ -1331,7 +1530,21 @@ def verify(receipt: str, root: str | None, as_json: bool) -> int:
     if not rp.is_file():
         _emit({"ok": False, "error": f"receipt {rp.relative_to(r)} not found"}, as_json, "verify")
         return 2
-    data = json.loads(rp.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(rp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
+        payload = {
+            "ok": False,
+            "migration_id": mid,
+            "rolled_back": False,
+            "problems": [f"migration receipt unreadable: {e}"],
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"atlas jdex verify — {mid}: FAIL")
+            print(f"  {payload['problems'][0]}")
+        return 4
     payload = _verify_migration(r, mid, data)
     if as_json:
         print(json.dumps(payload, indent=2))
@@ -1359,7 +1572,8 @@ def _receipt_binding_problems(data: Any, mid: str, store_key: str) -> list[str]:
 
 
 def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Path | None = None,
-                      fleet_policy_src: str | None = None, now: str | None = None) -> dict[str, Any]:
+                      fleet_policy_src: str | None = None, now: str | None = None,
+                      require_published_lineage: bool = True) -> dict[str, Any]:
     schema, _ = load_schema(r)
     store_key = str((schema or {}).get("atlas_id") or "")
     problems = _receipt_binding_problems(data, mid, store_key)
@@ -1401,9 +1615,65 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
                 problems.append(str(e))
             if got != target:
                 problems.append(f"former address {m['from']} does not resolve to {target}")
-    tag = data.get("baseline_tag")
-    if tag and gitcmd.git(r, "rev-parse", "-q", "--verify", f"refs/tags/{tag}", check=False).returncode == 0:
-        if Counter(_raw_oids(r, tag)) - Counter(_raw_oids(r)):
+    base = data.get("base_revision")
+    tip = data.get("published_revision")
+    expected_tag = f"atlas-migration/pre-jdex-{mid}"
+    if data.get("baseline_tag") != expected_tag:
+        problems.append("baseline_tag does not identify this migration")
+    revision_pattern = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+    if not isinstance(base, str) or not revision_pattern.fullmatch(base):
+        problems.append("base_revision is missing or invalid")
+    if not isinstance(tip, str) or not revision_pattern.fullmatch(tip):
+        if require_published_lineage:
+            problems.append("published_revision is missing or invalid")
+    if isinstance(base, str) and revision_pattern.fullmatch(base):
+        tagged = gitcmd.git(r, "rev-parse", "-q", "--verify", f"refs/tags/{expected_tag}^{{commit}}", check=False)
+        if tagged.returncode or tagged.stdout.decode().strip() != base:
+            problems.append("baseline tag is missing or does not point to base_revision")
+    if (isinstance(base, str) and revision_pattern.fullmatch(base)
+            and isinstance(tip, str) and revision_pattern.fullmatch(tip)):
+        if gitcmd.git(r, "rev-parse", "-q", "--verify", f"{tip}^{{commit}}", check=False).returncode:
+            problems.append("published_revision is not present in Git")
+        else:
+            if gitcmd.out(r, "show", "-s", "--format=%P", tip) != base:
+                problems.append("published_revision is not a direct child of base_revision")
+            receipt_path = f"{MIGRATION_DIR}/{mid}.json"
+            original_raw = gitcmd.git(r, "show", f"{tip}:{receipt_path}", check=False)
+            if original_raw.returncode:
+                problems.append("original migration receipt is missing from published_revision")
+            else:
+                try:
+                    original = json.loads(original_raw.stdout)
+                except (UnicodeError, json.JSONDecodeError):
+                    problems.append("original migration receipt is invalid JSON")
+                else:
+                    if original != {**data, "published_revision": None}:
+                        problems.append("migration receipt differs from its original committed receipt")
+            if require_published_lineage:
+                if gitcmd.git(r, "merge-base", "--is-ancestor", tip, "HEAD", check=False).returncode:
+                    problems.append("published_revision is not an ancestor of HEAD")
+                committed_raw = gitcmd.git(r, "show", f"HEAD:{receipt_path}", check=False)
+                if committed_raw.returncode:
+                    problems.append("migration receipt is not present in HEAD")
+                else:
+                    try:
+                        committed = json.loads(committed_raw.stdout)
+                    except (UnicodeError, json.JSONDecodeError):
+                        problems.append("HEAD migration receipt is invalid JSON")
+                    else:
+                        if committed != data:
+                            problems.append("working migration receipt differs from the committed receipt")
+                receipt_commits = gitcmd.out(
+                    r, "log", "--format=%H", "--reverse", "--ancestry-path", f"{tip}..HEAD", "--", receipt_path,
+                ).splitlines()
+                if not receipt_commits:
+                    problems.append("published receipt commit is missing from the base-to-HEAD lineage")
+                else:
+                    publication_commit = receipt_commits[0]
+                    if (gitcmd.out(r, "show", "-s", "--format=%P", publication_commit) != tip
+                            or gitcmd.out(r, "show", f"{publication_commit}:{receipt_path}") != gitcmd.out(r, "show", f"HEAD:{receipt_path}")):
+                        problems.append("published receipt commit does not extend published_revision")
+        if not problems and Counter(_raw_oids(r, expected_tag)) - Counter(_raw_oids(r)):
             problems.append("raw blobs present at the baseline are missing at HEAD")
     # A detached worktree is not listed as a member of the live mesh: validate it in that mesh.
     with mesh_context(r, mesh_root or r):

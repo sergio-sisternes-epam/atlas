@@ -137,11 +137,20 @@ def parse_registry_text(text: str) -> Registry:
         code = s.get("sys")
         if code is not None and (not isinstance(code, str) or not re.fullmatch(r"[A-Z][0-9]{2}", code)):
             raise JdexError("system 'sys' must be an uppercase letter followed by two digits")
-        for c in s.get("categories") or []:
+        categories = s.get("categories", [])
+        if not isinstance(categories, list):
+            raise JdexError("system categories must be a list")
+        for c in categories:
             if not isinstance(c, dict) or "ac" not in c:
                 raise JdexError("a category must be a mapping with 'ac'")
-            cat = Category(code, str(c["ac"]), str(c.get("name") or ""), [str(z) for z in (c.get("zeros") or [])])
-            for e in c.get("ids") or []:
+            zeros = c.get("zeros", [])
+            ids = c.get("ids", [])
+            if not isinstance(zeros, list):
+                raise JdexError("category zeros must be a list")
+            if not isinstance(ids, list):
+                raise JdexError("category ids must be a list")
+            cat = Category(code, str(c["ac"]), str(c.get("name") or ""), [str(z) for z in zeros])
+            for e in ids:
                 if not isinstance(e, dict) or "id" not in e:
                     raise JdexError("an id entry must be a mapping with 'id'")
                 cat.ids.append(
@@ -221,22 +230,28 @@ def category_folder(root: Path, reg: Registry, cat: Category) -> str | None:
 
 
 def id_folder(root: Path, reg: Registry, ident: JdexId) -> str | None:
+    return next(iter(id_folders(root, reg, ident)), None)
+
+
+def id_folders(root: Path, reg: Registry, ident: JdexId) -> list[str]:
+    """All store folders matching an ID; registries can contain legacy duplicates."""
     cat = path_category(reg, ident.ac, ident.sys)
     if cat is None:
-        return None
+        return []
     cfolder = category_folder(root, reg, cat)
     if cfolder is None:
-        return None
+        return []
     try:
         names = sorted(os.listdir(Path(root) / cfolder))
     except OSError:
-        return None
+        return []
+    out = []
     for d in names:
         m = ID_RE.match(d)
         rel = f"{cfolder}/{d}"
         if m and f"{m.group(1)}.{m.group(2)}" == ident.id and not has_symlink_component(root, rel) and (root / rel).is_dir():
-            return rel
-    return None
+            out.append(rel)
+    return out
 
 
 def expected_id_folder(reg: Registry, ident: JdexId, root: Path | None = None) -> str:
@@ -261,9 +276,7 @@ def closed_folders(root: Path, reg: Registry) -> list[str]:
     out: list[str] = []
     for ident in reg.ids():
         if ident.status == "closed":
-            f = id_folder(root, reg, ident)
-            if f:
-                out.append(f)
+            out.extend(id_folders(root, reg, ident))
     return out
 
 
@@ -305,7 +318,7 @@ def placement_problem(root: Path, reg: Registry, dst: str, is_dir: bool = False)
         ref = f"{m.group(1)}.{nn}"
         if nn in ("06", "07", "08"):
             return f"{seg}: .06-.08 are never used (R4)"
-        if f".{nn}" in ZEROS:
+        if f".{nn}" in ZEROS and ref != "00.00":
             cat = path_category(reg, m.group(1), sys_code)
             if cat is None or f".{nn}" not in cat.zeros:
                 return f"{seg}: zero {ref} is not declared in the JDex (R4)"

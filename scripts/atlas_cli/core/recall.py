@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
+import stat
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -37,6 +39,8 @@ EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
 
 
 _LINK = re.compile(r"\](?:\(\s*|:\s+)(?:<([^>]+)>|([^\s)]+))")
+_ATLAS_URI = re.compile(r"""atlas://[^\s<>'"`)\]]+""")
+_TEXT_PATH = re.compile(r"(?<![A-Za-z0-9])(?:\.{1,2}/|/)?(?:[A-Za-z0-9_~.@%+-]+/)*[A-Za-z0-9_~.@%+-]+(?:\.[A-Za-z0-9_-]+|%2[eE][A-Za-z0-9_-]+)")
 
 
 class RecallGate:
@@ -47,10 +51,15 @@ class RecallGate:
         self.allowed = allowed
         self.known = known
         self.unverified = tuple(p for p in known if p.endswith("/"))
-        self.hidden_names = {
-            posixpath.basename(p).casefold() for p in known - allowed
-            if not p.endswith(("/", ".raw.md", ".raw.blob"))
-        }
+
+    @cached_property
+    def raw_captures(self):
+        from .xref import RawCaptures
+
+        return RawCaptures(lambda: (
+            self.root,
+            *(member.root for member in self.members if member.status == mesh_scope.STATUS_OK),
+        ))
 
     def __call__(self, path: str) -> bool:
         return path in self.allowed
@@ -129,13 +138,192 @@ class RecallGate:
             target = match[1] or match[2]
             if not target.startswith("#") and not self.target(page, target, markdown=True):
                 return True
-        # Includes bare paths, link labels, nested metadata and clipped snippets.
-        return any(name in decoded or name in value for name in self.hidden_names)
+        return any(self._raw_path_reference(page, match.group()) for match in _TEXT_PATH.finditer(value))
 
-    def redact(self, hit: dict) -> None:
+    def _raw_path_reference(self, page: str, candidate: str, *, page_first: bool = True) -> bool:
+        candidate = unquote(candidate).replace("\\", "/").rstrip(".,;:!?")
+        if candidate.startswith("atlas://"):
+            return self._raw_mesh_reference(candidate)
+        if candidate.casefold().endswith((".raw.md", ".raw.blob")):
+            return True
+        if candidate.startswith("/"):
+            candidate = candidate.lstrip("/")
+        store_path = posixpath.normpath(candidate)
+        if self._raw_file_reference(self.root, store_path):
+            return True
+        if not page_first or store_path in self.known:
+            return False
+        page_path = posixpath.normpath(posixpath.join(posixpath.dirname(page), candidate))
+        return self._raw_file_reference(self.root, page_path)
+
+    def _raw_file_reference(self, root: Path, rel: str, seen: set[str] | None = None) -> bool:
+        if rel in ("", ".") or rel.startswith("../") or rel.startswith("/"):
+            return False
+        if rel.casefold().endswith((".raw.md", ".raw.blob")):
+            return True
+        parts = Path(rel).parts
+        if any(
+            part in (".git", ".atlas", "mesh", "schema.d", "CONTRACT.json", "SCHEMA.json")
+            or part.startswith(INGEST_WORKSPACE_PREFIX)
+            for part in parts
+        ):
+            return False
+        seen = seen if seen is not None else set()
+        if rel in seen:
+            return False
+        seen.add(rel)
+        path = root
+        for index, part in enumerate(parts):
+            path = path / part
+            try:
+                is_link = path.is_symlink()
+            except OSError:
+                return False
+            if is_link:
+                if index != len(parts) - 1:
+                    return False
+                try:
+                    target = os.readlink(path)
+                except OSError:
+                    return False
+                if os.path.isabs(target):
+                    try:
+                        target_rel = Path(target).relative_to(root).as_posix()
+                    except ValueError:
+                        return False
+                else:
+                    target_rel = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
+                return self._raw_file_reference(root, target_rel, seen)
+        try:
+            info = path.stat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if info.st_nlink > 1 and self.raw_captures.aliased_by(info):
+            return True
+        if path.name.endswith(".md"):
+            try:
+                schema, _ = load_schema(root)
+                return is_raw_type(read_header(path, schema_version(schema)))
+            except (FrontmatterError, OSError, UnicodeError, ValueError):
+                return False
+        return False
+
+    def _raw_mesh_reference(self, uri: str) -> bool:
+        uri = uri.split("#", 1)[0].split("?", 1)[0].rstrip(".,;:!?")
+        hosts = mesh_scope.mesh_hosts(member.atlas_id for member in self.members)
+        try:
+            if mesh_scope.is_canonical_host(uri, hosts):
+                key, rel = mesh_scope.parse_node_id(uri, hosts)
+                schema, _ = load_schema(self.root)
+                if key == str((schema or {}).get("atlas_id") or ""):
+                    return self._raw_file_reference(self.root, rel)
+                matches = [member for member in self.members if member.atlas_id == key]
+            else:
+                name, _, raw_path = uri.removeprefix("atlas://").partition("/")
+                matches = [
+                    member for member in self.members
+                    if mesh_scope.repo_name(member.atlas_id).casefold() == name.casefold()
+                ]
+                rel = mesh_scope.decode_path(raw_path)
+            return (
+                len(matches) == 1
+                and matches[0].status == mesh_scope.STATUS_OK
+                and self._raw_file_reference(matches[0].root, rel)
+            )
+        except (mesh_scope.MeshScopeError, OSError, RuntimeError, ValueError):
+            return False
+
+    def _raw_relation_reference(self, page: str, candidate: str) -> bool:
+        candidate = unquote(candidate).replace("\\", "/").rstrip(".,;:!?")
+        if candidate.startswith("atlas://"):
+            return self._raw_mesh_reference(candidate)
+        if candidate.casefold().endswith((".raw.md", ".raw.blob")):
+            return True
+        for target in local_targets(page, candidate):
+            resolved = posixpath.normpath(target)
+            if self._raw_file_reference(self.root, resolved):
+                return True
+            if resolved in self.known:
+                return False
+        return False
+
+    def _raw_markdown_reference(self, page: str, candidate: str) -> bool:
+        candidate = unquote(candidate).replace("\\", "/").rstrip(".,;:!?")
+        if candidate.startswith("atlas://"):
+            return self._raw_mesh_reference(candidate)
+        if candidate.casefold().endswith((".raw.md", ".raw.blob")):
+            return True
+        for target in local_targets(page, candidate, markdown=True):
+            resolved = posixpath.normpath(target)
+            if self._raw_file_reference(self.root, resolved):
+                return True
+            if resolved in self.known:
+                return False
+        return False
+
+    def _redact_value(self, page: str, value: Any, *, relation_context: bool = False) -> Any:
+        if isinstance(value, dict):
+            out = {}
+            for key, item in value.items():
+                safe_key = self._redact_value(page, key) if isinstance(key, str) else key
+                if key == "path" and isinstance(item, str):
+                    out[safe_key] = (
+                        "[redacted]"
+                        if (
+                            self._raw_relation_reference(page, item)
+                            if relation_context else self._raw_path_reference(page, item)
+                        )
+                        else item
+                    )
+                else:
+                    out[safe_key] = self._redact_value(
+                        page, item,
+                        relation_context=relation_context or key in {"relates_to", "derived_from"},
+                    )
+            return out
+        if isinstance(value, list):
+            return [self._redact_value(page, item, relation_context=relation_context) for item in value]
+        if isinstance(value, str):
+            markdown_links = list(_LINK.finditer(value))
+            for match in reversed(markdown_links):
+                target_group = 1 if match[1] else 2
+                target = match[target_group]
+                if target.startswith("#") or not self._raw_markdown_reference(page, target):
+                    continue
+                start, end = match.span(target_group)
+                value = value[:start] + "[redacted]" + value[end:]
+            uris: list[tuple[str, str]] = []
+
+            def shield_uri(match: re.Match[str]) -> str:
+                uri = match.group()
+                if self._raw_mesh_reference(uri):
+                    return "[redacted]"
+                token = f"\x00ATLAS_URI_{len(uris)}\x00"
+                uris.append((token, uri))
+                return token
+
+            value = _ATLAS_URI.sub(shield_uri, value)
+            value = _TEXT_PATH.sub(
+                lambda match: "[redacted]" if self._raw_path_reference(page, match.group()) else match.group(),
+                value,
+            )
+            for token, uri in uris:
+                value = value.replace(token, uri)
+            return value
+        return value
+
+    def redact(self, hit: dict) -> bool:
+        page = str(hit.get("path") or "")
+        if page not in self.allowed:
+            return False
         for key, value in hit.items():
-            if key not in ("path", "relates_to") and self.unsafe(hit["path"], value):
-                hit[key] = ""
+            if key != "path":
+                hit[key] = self._redact_value(
+                    page, value, relation_context=key in {"relates_to", "derived_from"},
+                )
+        return True
 
     def edges(self, page: ProjectedPage) -> list[dict[str, str]]:
         return [
@@ -414,6 +602,7 @@ def run_recall(
     max_hops = int((policy.get("retrieve") or {}).get("max_hops") or policy["limits"]["max_hops"])
     if max_hops > 0:
         by_id = {key: replace(page, edges=gate.edges(page)) for key, page in by_id.items()}
+    safe_hits = []
     for hit in hits:
         page = by_id[hit["path"]]
         edges = page.edges if max_hops > 0 else gate.edges(page)
@@ -422,7 +611,9 @@ def run_recall(
             val = page.meta.get(key)
             if val not in (None, ""):
                 hit[key] = val
-        gate.redact(hit)
+        if gate.redact(hit):
+            safe_hits.append(hit)
+    hits = safe_hits
 
     neighbourhood_block = None
     if max_hops > 0:
@@ -434,8 +625,9 @@ def run_recall(
             policy["limits"]["max_edges"],
             include_exits,
         )
-        for node in neighbourhood_block["nodes"]:
-            gate.redact(node)
+        neighbourhood_block["nodes"] = [
+            node for node in neighbourhood_block["nodes"] if gate.redact(node)
+        ]
 
     payload = {
         "ok": True,

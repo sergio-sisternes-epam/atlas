@@ -306,6 +306,7 @@ def project_store(
     omitted: list[dict[str, str]] = []
     entries: list[tuple[str, str]] = _input_entries(root)
     paths = eligible_paths(root, schema)
+    seen_page_ids: set[str] = set()
     for path in paths:
         if skipping_symlinks() and is_symlink_entry(path):
             note_skipped_symlink(path, "page")
@@ -332,12 +333,15 @@ def project_store(
             continue
         # Engines withhold on page meta: keep the bounded header's conservative classification.
         meta = {**meta, **{k: header[k] for k in CLASSIFYING_KEYS if k in header}}
+        page_id = rel(root, path)
+        if page_id in seen_page_ids:
+            continue
+        seen_page_ids.add(page_id)
         digest = _sha256_bytes(raw)
-        entries.append((rel(root, path), digest))
+        entries.append((page_id, digest))
         role = "navigation" if path.name == "index.md" else "concept"
         if path.name == "log.md":
             role = "log"
-        page_id = rel(root, path)
         pages.append(
             ProjectedPage(
                 page_id=page_id,

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -371,6 +372,26 @@ class ReviewRegressions(TmpCase):
         self.assertEqual(xref.inbound(root, "example.org/test-owner/test-store"), [])
         with self.assertRaises(fleet_policy.PolicyError):
             fleet_policy._load_document("atlas://example.org/test-owner/excluded/notes/alpha.md", self.tmp)
+
+    def test_raw_inode_inventory_includes_templates_and_permitted_mesh_members(self):
+        root = make_store(self.tmp, "store")
+        member_id = "example.org/test-owner/permitted"
+        member = make_store(self.tmp, "permitted", atlas_id=member_id)
+        uri = f"atlas://{contract(root)['atlas_id']}/notes/alpha.md"
+        raw_body = page("Payload alias", body=f"This evidence mentions {uri}.", type_="memory")
+        local_raw = write(root, "templates/local.raw.blob", raw_body)
+        os.link(local_raw, root / "notes/local-leak.md")
+        member_raw = write(member, "templates/member.raw.blob", raw_body)
+        os.link(member_raw, member / "notes/member-leak.md")
+        write(member, "notes/valid.md", page("Valid", body=f"See {uri}."))
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": contract(root)["atlas_id"], "path": "store"},
+            {"id": member_id, "path": "permitted"},
+        ]}))
+        refs = xref.inbound(root, contract(root)["atlas_id"])
+        self.assertEqual([(ref.store, ref.page, ref.target_path) for ref in refs], [
+            (member_id, "notes/valid.md", "notes/alpha.md"),
+        ])
 
     def test_external_angle_link(self):
         root = make_store(self.tmp)

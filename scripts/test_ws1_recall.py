@@ -12,6 +12,7 @@ from atlas_cli.commands import search, validate
 from atlas_cli.core import eligibility, mesh_recall, mesh_scope, projection, recall_index
 from atlas_cli.core.drivers import tgrep
 from atlas_cli.core.frontmatter import FrontmatterError, read_header, split_fm_v2
+from atlas_cli.core.recall import RecallGate
 from test_jdex_capability import entry, policy_doc
 from v015_testlib import TmpCase, atlas_json, contract, make_store, page, write
 
@@ -159,7 +160,8 @@ relates_to:
   - {path: 'atlas://example.org/test-owner/other/unknown.md', kind: related}
   - {path: alpha.md, kind: related}
 ---
-ordinaryneedle [source](notes/naming.md)
+ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
+`notes/hard.md`, and "notes/alias.md".
 """)
         driver = Mock(last_index=None)
         driver.detect.return_value.available = True
@@ -190,6 +192,18 @@ ordinaryneedle [source](notes/naming.md)
                             self.assertNotIn(name, json.dumps(result.payload))
                 self.assertEqual(search.search(root, "rawsentinel", include_archived=archived).payload["hits"], [])
 
+    def test_symlink_aliases_are_archive_classified_and_bm25_deduplicated(self):
+        ordinary = write(self.root, "notes/ordinary.md", page("Ordinary", body="ordinaryaliasneedle"))
+        (self.root / "notes/ordinary-alias.md").symlink_to(ordinary)
+        archived = write(self.root, "10.09 Archive/archived.md", page("Archived", body="archivedaliasneedle"))
+        (self.root / "notes/archive-alias.md").symlink_to(archived)
+        result = search.search(self.root, "ordinaryaliasneedle", engine_override="bm25")
+        self.assertEqual(result.code, 0, result.payload)
+        self.assertEqual(len(result.payload["hits"]), 1)
+        archived_result = search.search(self.root, "archivedaliasneedle", engine_override="bm25")
+        self.assertEqual(archived_result.code, 0, archived_result.payload)
+        self.assertEqual(archived_result.payload["hits"], [])
+
     def test_markdown_targets_are_page_first_and_relations_root_first(self):
         write(self.root, "source.md", page("Ordinary"))
         write(self.root, "notes/source.md", page("Evidence", type_="raw"))
@@ -211,6 +225,7 @@ ordinaryneedle [source](notes/naming.md)
         ]}))
         raw = write(self.root, "notes/naming.md", page("Source", body="rawsentinel", type_="raw"))
         os.link(raw, self.root / "notes/alias.txt")
+        write(self.root, "notes/alpha.md", page("Local raw", body="rawsentinel", type_="raw"))
         blob = write(other, "notes/source.raw.blob", page("Blob", body="rawsentinel ordinaryneedle"))
         os.link(blob, self.root / "notes/cross-store.md")
         write(other, "notes/hidden.md", page("Hidden", body="rawsentinel", type_="raw"))
@@ -218,8 +233,16 @@ ordinaryneedle [source](notes/naming.md)
   - {{path: 'atlas://{other_id}/notes/hidden.md', kind: related}}
   - {{path: 'atlas://other/notes/hidden.md', kind: related}}
   - {{path: 'atlas://{other_id}/notes/alpha.md', kind: related}}
-""", body="ordinaryneedle"))
+""", body=f"ordinaryneedle See atlas://{other_id}/notes/hidden.md and atlas://other/notes/hidden.md. "
+             f"Valid citation: atlas://{other_id}/notes/alpha.md\n"))
         write(self.root, "notes/other.md", page("See notes/alias.txt and notes/cross-store.md", body="ordinaryneedle"))
+        gate = RecallGate(self.root, set(), set())
+        self.assertTrue(gate._raw_relation_reference(
+            "notes/result.md", f"atlas://{other_id}/notes/hidden.md",
+        ))
+        ordinary_uri = f"atlas://{other_id}/notes/alpha.md"
+        self.assertFalse(gate._raw_mesh_reference(ordinary_uri))
+        self.assertIn(ordinary_uri, gate._redact_value("notes/result.md", ordinary_uri))
         settings = mesh_recall.resolve_settings(self.root, "mesh")
         for archived in (False, True):
             result = search.search(self.root, "ordinaryneedle", include_archived=archived)
@@ -230,10 +253,14 @@ ordinaryneedle [source](notes/naming.md)
                     settings, "ordinaryneedle", engine_override=engine, include_archived=archived)
                 self.assertEqual(code, 0, data)
                 self.assertEqual({h["path"] for h in data["hits"]}, {"notes/result.md", "notes/other.md"})
-                self.assertTrue(all(h["title"] == "" for h in data["hits"]))
+                self.assertEqual(
+                    {h["path"]: h["title"] for h in data["hits"]},
+                    {"notes/result.md": "See [redacted]", "notes/other.md": "See [redacted] and [redacted]"},
+                )
                 self.assertNotIn("naming.md", json.dumps(data))
                 self.assertNotIn("alias.txt", json.dumps(data))
                 self.assertNotIn("cross-store.md", json.dumps(data))
+                self.assertNotIn("hidden.md", json.dumps(data))
                 raw_data, code = mesh_recall.federate(settings, "rawsentinel", engine_override=engine, include_archived=archived)
                 self.assertEqual((code, raw_data["hits"]), (0, []))
 

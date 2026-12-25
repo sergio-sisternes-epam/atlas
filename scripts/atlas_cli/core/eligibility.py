@@ -154,12 +154,24 @@ def compute(
     historical: list[str] = []
     exits: list[dict[str, Any]] = []
     counts = {"raw": len(envelopes) + len(payloads), "staging": staging_count, "closed_id": 0, "archive": 0, "exits": 0, "log": 0}
+    def historical_path(path: str) -> bool:
+        return any(path == c or path.startswith(c + "/") for c in closed) or is_archive_path(path)
+
+    historical_ids = {
+        rel(root, path)
+        for path in paths
+        if historical_path(path.relative_to(root).as_posix()) or historical_path(rel(root, path))
+    }
+    seen_paths: set[str] = set()
     header = _cache_header(schema, version)
     cached = _load_page_cache(root, header) if cache else {}
     entries: dict[str, Any] = {}
     racy_after = time.time_ns() - RACY_WINDOW_NS
     for path in paths:
         r = rel(root, path)
+        if r in seen_paths:
+            continue
+        seen_paths.add(r)
         try:
             target = path.resolve()
         except (OSError, RuntimeError):
@@ -173,13 +185,13 @@ def compute(
         if path.name == "log.md":
             counts["log"] += 1
             continue
-        is_hist = False
+        is_hist = r in historical_ids
         if any(r == c or r.startswith(c + "/") for c in closed):
             counts["closed_id"] += 1
-            is_hist = True
         elif is_archive_path(r):
             counts["archive"] += 1
-            is_hist = True
+        elif is_hist:
+            counts["archive"] += 1
         try:
             key = _freshness_key(path) if cache else None
         except OSError:

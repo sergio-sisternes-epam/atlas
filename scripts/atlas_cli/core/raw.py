@@ -18,6 +18,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 import yaml
+from yaml.constructor import ConstructorError
+from yaml.nodes import MappingNode
 
 from . import gitcmd
 from .capabilities import (
@@ -101,6 +103,26 @@ class RawError(ValueError):
 class _NoTimestampLoader(yaml.SafeLoader):
     """SafeLoader that keeps timestamps and dates as strings (no normalisation)."""
 
+    def construct_mapping(self, node: MappingNode, deep: bool = False):
+        if not isinstance(node, MappingNode):
+            raise ConstructorError(None, None, "expected a mapping", node.start_mark)
+        self.flatten_mapping(node)
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                if key in seen:
+                    raise ConstructorError(
+                        "while constructing a mapping", node.start_mark,
+                        f"duplicate key {key!r}", key_node.start_mark,
+                    )
+                seen.add(key)
+            except TypeError as e:
+                raise ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    "found an unhashable key", key_node.start_mark,
+                ) from e
+        return super().construct_mapping(node, deep=deep)
 
 _NoTimestampLoader.yaml_implicit_resolvers = {
     key: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
@@ -110,6 +132,15 @@ _NoTimestampLoader.yaml_implicit_resolvers = {
 
 def load_yaml(text: str) -> Any:
     return yaml.load(text, Loader=_NoTimestampLoader)  # noqa: S506 - SafeLoader subclass
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
 
 
 @dataclass
@@ -392,8 +423,8 @@ def load_receipts(root: Path) -> tuple[dict[str, Receipt], list[dict[str, Any]]]
             problems.append({"path": rel, "msg": f"receipt exceeds {MAX_RECEIPT_BYTES} bytes"})
             continue
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
+        except (UnicodeDecodeError, ValueError):
             problems.append({"path": rel, "msg": "receipt is not valid UTF-8 JSON"})
             continue
         if not isinstance(data, dict):
@@ -407,6 +438,15 @@ def load_receipts(root: Path) -> tuple[dict[str, Receipt], list[dict[str, Any]]]
         if rid:
             receipts[rid] = Receipt(rel, data, len(raw))
     return receipts, problems
+
+
+def invalid_receipt_ids(problems: list[dict[str, Any]]) -> set[str]:
+    suffix = ".receipt.json"
+    return {
+        name[:-len(suffix)]
+        for problem in problems
+        if (name := Path(str(problem.get("path") or "")).name).endswith(suffix)
+    }
 
 
 def receipt_path_for(receipt: dict[str, Any]) -> str:
@@ -833,7 +873,7 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
             approval = receipt.data.get("large_object_approval") if isinstance(receipt.data.get("large_object_approval"), dict) else {}
             threshold = int((limits or {}).get("approval_threshold_bytes") or 104857600)
             if size > MAX_OBJECT_BYTES:
-                out.append(("ADM-LFS-SIZE", "critical", f"{label} pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
+                out.append(("ADM-RECEIPT-INVALID", "critical", f"{label} pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
             elif size > threshold and not approval.get("ref_id"):
                 out.append(("ADM-RECEIPT-INVALID", "critical", f"{label} pointer needs large_object_approval.ref_id"))
         if want_hash[7:] != oid:
@@ -862,7 +902,12 @@ def _receipt_payloads(data: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
-def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str, Any]) -> list[tuple[str, str, str]]:
+def check_receipt(
+    env: Envelope,
+    receipts: dict[str, Receipt],
+    schema: dict[str, Any],
+    invalid_ids: set[str] | None = None,
+) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else None
     if not adm or not adm.get("receipt_id"):
@@ -870,6 +915,8 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     rid = str(adm["receipt_id"])
     rec = receipts.get(rid)
     if rec is None:
+        if invalid_ids and rid in invalid_ids:
+            return []
         return [("RAW-RECEIPT-MISSING", "critical", f"no receipt {rid} under {RECEIPTS_DIR}/")]
     r = rec.data
     mismatches: list[str] = []
@@ -916,7 +963,7 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     if sig.get("mode") != "embedded" or not sig.get("value"):
         mismatches.append("signature (embedded only)")
     if mismatches:
-        out.append(("RAW-RECEIPT-MISSING", "critical", f"receipt {rid} does not match the envelope: {', '.join(sorted(set(mismatches)))}"))
+        out.append(("ADM-RECEIPT-INVALID", "critical", f"receipt {rid} does not match the envelope: {', '.join(sorted(set(mismatches)))}"))
     if r.get("verdict") == "transformed" and env.meta.get("redaction") != "transformed":
         out.append(("RAW-REDACTION-UNDISCLOSED", "critical", f"receipt {rid} verdict transformed but envelope redaction is {env.meta.get('redaction')!r}"))
     threshold = int(raw_cap.get("approval_threshold_bytes") or 104857600)
@@ -924,11 +971,11 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     biggest = max((s for s in sizes if isinstance(s, int) and not isinstance(s, bool)), default=0)
     approval = r.get("large_object_approval") if isinstance(r.get("large_object_approval"), dict) else {}
     if biggest > MAX_OBJECT_BYTES:
-        out.append(("ADM-LFS-SIZE", "critical", f"admitted object of {biggest} bytes exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
+        out.append(("ADM-RECEIPT-INVALID", "critical", f"admitted object of {biggest} bytes exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
     elif biggest > threshold and not approval.get("ref_id"):
         out.append(("ADM-RECEIPT-INVALID", "critical", f"admitted object of {biggest} bytes > {threshold} needs large_object_approval.ref_id in receipt {rid}"))
     if r.get("verdict") not in ("approved", "transformed"):
-        out.append(("RAW-RECEIPT-MISSING", "critical", f"receipt {rid} verdict {r.get('verdict')!r} is not committable"))
+        out.append(("ADM-RECEIPT-INVALID", "critical", f"receipt {rid} verdict {r.get('verdict')!r} is not committable"))
     return out
 
 
@@ -939,14 +986,22 @@ def validate_store(
     verify_payloads: bool = False,
     store_key: str | None = None,
     staging_dir: str = "staging",
+    include_staging: bool = True,
 ) -> RawReport:
     report = RawReport()
     root = Path(root)
     caps = effective(schema)["raw"]
-    envelopes, payloads = iter_raw_files(root, check_type=True)
+    def mutations() -> list[tuple[str, str]]:
+        found = mutation_problems(root)
+        if include_staging:
+            return found
+        staging = Path(staging_dir)
+        return [(path, msg) for path, msg in found if not Path(path).is_relative_to(staging)]
+
+    envelopes, payloads = iter_raw_files(root, include_staging=include_staging, staging_dir=staging_dir, check_type=True)
     if not envelopes and not payloads and not caps["enabled"]:
         # Published raw history still binds: deleting every raw file must not hide RAW-MUTATED.
-        for path, msg in mutation_problems(root):
+        for path, msg in mutations():
             report.add(finding("RAW-MUTATED", "critical", path, msg, store_key))
         return report
 
@@ -962,14 +1017,15 @@ def validate_store(
     for path, msg in attribute_problems(root, [*envelopes, *payloads], require_lines=caps["enabled"]):
         add("RAW-ATTRIBUTES", "critical", path, msg)
     receipts, receipt_problems = load_receipts(root)
+    invalid_ids = invalid_receipt_ids(receipt_problems)
     for prob in receipt_problems:
-        add("RAW-RECEIPT-MISSING", "critical", prob["path"], prob["msg"])
+        add("ADM-RECEIPT-INVALID", "critical", prob["path"], prob["msg"])
     from .receipts import schema_errors
 
     for rec in receipts.values():
         errs = schema_errors(rec.data, root)
         if errs:
-            add("RAW-RECEIPT-MISSING", "critical", rec.path, "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3]))
+            add("ADM-RECEIPT-INVALID", "critical", rec.path, "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3]))
     for rel in envelopes:
         try:
             env = read_envelope(root, rel)
@@ -985,10 +1041,10 @@ def validate_store(
         adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
         rec = receipts.get(str(adm.get("receipt_id") or ""))
         if rec is not None and not receipt_location_matches(root, env, rec):
-            add("RAW-RECEIPT-MISSING", "critical", rel, "receipt artifact_path does not name this envelope directly or through a redirect")
+            add("ADM-RECEIPT-INVALID", "critical", rel, "receipt artifact_path does not name this envelope directly or through a redirect")
         for code, sev, msg in check_payloads(root, env, verify_payloads, report, rec, caps):
             add(code, sev, rel, msg)
-        for code, sev, msg in check_receipt(env, receipts, schema):
+        for code, sev, msg in check_receipt(env, receipts, schema, invalid_ids):
             add(code, sev, rel, msg)
     referenced = set(report.payload_paths)
     for p in payloads:
@@ -1000,8 +1056,8 @@ def validate_store(
                 if ptr is None:
                     add("RAW-PAYLOAD-MISSING", "critical", p, "payload blob is not a Git LFS pointer")
                 elif ptr[1] > MAX_OBJECT_BYTES:
-                    add("ADM-LFS-SIZE", "critical", p, f"payload pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap")
+                    add("page_contract", "critical", p, f"payload pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap")
             add("RAW-ORPHAN", "warning", p, "payload blob is not referenced by any envelope in its folder")
-    for path, msg in mutation_problems(root):
+    for path, msg in mutations():
         add("RAW-MUTATED", "critical", path, msg)
     return report

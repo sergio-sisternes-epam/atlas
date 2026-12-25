@@ -87,19 +87,32 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
     Every directory a page walk could reach is inventoried, staging included;
     only ``.git``, ``.atlas`` and symlinked directories are pruned.
     """
+    from .frontmatter import FrontmatterError, is_raw_type, read_header
+    from .recall_config import schema_version
+    from .schema import load_schema
+
     ids: set[tuple[int, int]] = set()
     for root in roots:
+        schema, _ = load_schema(root)
+        version = schema_version(schema)
         for folder, dirs, files in os.walk(root, followlinks=False):
             dirs[:] = [d for d in dirs if d not in (".git", ".atlas") and not os.path.islink(os.path.join(folder, d))]
             for name in files:
-                if not name.endswith((".raw.md", ".raw.blob")):
+                if not name.endswith((".raw.md", ".raw.blob", ".md")):
                     continue
                 try:
                     st = os.lstat(os.path.join(folder, name))
                 except OSError:
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    ids.add((st.st_dev, st.st_ino))
+                    if name.endswith((".raw.md", ".raw.blob")):
+                        ids.add((st.st_dev, st.st_ino))
+                    elif st.st_nlink > 1:
+                        try:
+                            if is_raw_type(read_header(Path(folder) / name, version)):
+                                ids.add((st.st_dev, st.st_ino))
+                        except (FrontmatterError, OSError, UnicodeError):
+                            continue
     return ids
 
 

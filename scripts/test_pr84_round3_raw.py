@@ -82,7 +82,7 @@ class Round3Raw(TmpCase):
         code, out = self.inspect(cap["envelope"])
         self.assertEqual(code, 4, out)
         self.assertFalse(out["ok"])
-        self.assertTrue(any(f["code"] == "RAW-RECEIPT-MISSING" and "artifact_path" in f["msg"] for f in out["findings"]), out["findings"])
+        self.assertTrue(any(f["code"] == "ADM-RECEIPT-INVALID" and "artifact_path" in f["msg"] for f in out["findings"]), out["findings"])
 
     def test_inspect_promotes_receipt_schema_errors(self) -> None:
         cap = synthetic_capture(self.root, "notes", "cap", b"body\n")
@@ -93,7 +93,7 @@ class Round3Raw(TmpCase):
         code, out = self.inspect(cap["envelope"])
         self.assertTrue(out["receipt"]["schema_errors"], out)
         self.assertEqual(code, 4, out)
-        self.assertTrue(any(f["code"] == "RAW-RECEIPT-MISSING" and "schema" in f["msg"] for f in out["findings"]), out["findings"])
+        self.assertTrue(any(f["code"] == "ADM-RECEIPT-INVALID" and "schema" in f["msg"] for f in out["findings"]), out["findings"])
 
     # PRRT_kwDOUIQIk87GqVzv
     def test_inspect_does_not_follow_symlinked_payload(self) -> None:
@@ -155,7 +155,7 @@ class Round3Raw(TmpCase):
         write(self.root, "notes/huge.raw.blob", f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {3 * 1024**3}\n")
         write(self.root, "notes/small.raw.blob", lfs_pointer(b"small"))
         report = raw.validate_store(self.root, contract(self.root))
-        oversize = [f["path"] for f in report.critical if f.get("code") == "ADM-LFS-SIZE"]
+        oversize = [f["path"] for f in report.critical if f.get("code") == "page_contract"]
         self.assertNotIn("RAW-OVERSIZE", codes(report.critical))
         self.assertEqual(oversize, ["notes/huge.raw.blob"], report.critical)
         self.assertIn("RAW-ORPHAN", codes(report.warnings))

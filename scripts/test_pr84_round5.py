@@ -1,14 +1,18 @@
 """Focused regressions for the fifth PR 84 review pass."""
 
+import io
 import json
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from atlas_cli.commands import ingest, jdex_cmd
+import yaml
+
+from atlas_cli.commands import evidence, ingest, jdex_cmd, mv
 from atlas_cli.core import eligibility, fleet_policy, jdex, raw
 from v015_testlib import (
     JDEX_CAP,
@@ -23,6 +27,7 @@ from v015_testlib import (
     write,
 )
 from ws1_evidence_testlib import configure_admission, synthetic_capture
+from test_jdex_capability import entry, policy_doc
 
 
 def _bundle(tmp_path: Path, name: str = "bundle") -> Path:
@@ -63,6 +68,28 @@ def test_ingest_bundle_with_invalid_receipt_does_not_deduplicate(tmp_path):
     assert (root / "notes/alpha.md").read_text() == before
 
 
+def test_ingest_rejects_duplicate_receipt_json_keys_before_dedup(tmp_path):
+    for location in ("bundle", "existing"):
+        case = tmp_path / location
+        case.mkdir()
+        root = make_store(case, "store", raw=True)
+        existing = synthetic_capture(root, "notes", "capture", b"same\n")
+        commit_all(root, "existing capture")
+        bundle = _bundle(case)
+        capture = synthetic_capture(bundle, "notes", "capture", b"same\n")
+        target = root / existing["receipt"] if location == "existing" else bundle / capture["receipt"]
+        target.write_text(target.read_text().replace(
+            '"verdict": "approved"',
+            '"verdict": "approved", "verdict": "approved"',
+        ))
+        before = git(root, "rev-parse", "HEAD")
+        code, result = atlas_json(
+            "ingest", "--root", str(root), "--bundle", str(bundle), "--link", "notes/alpha.md",
+        )
+        assert code != 0 and not result["ok"], result
+        assert git(root, "rev-parse", "HEAD") == before
+
+
 def test_ingest_valid_bundle_at_existing_destination_still_deduplicates(tmp_path):
     root = make_store(tmp_path, raw=True)
     existing = synthetic_capture(root, "notes", "capture", b"same\n")
@@ -72,6 +99,79 @@ def test_ingest_valid_bundle_at_existing_destination_still_deduplicates(tmp_path
     code, result = atlas_json("ingest", "--root", str(root), "--bundle", str(bundle), "--link", "notes/alpha.md")
     assert code == 0 and result["deduplicated"] and result["envelope"] == existing["envelope"], result
     assert result["linked"] == "notes/alpha.md"
+
+
+def test_duplicate_yaml_keys_block_compile_and_bundle_ingest(tmp_path):
+    root = make_store(tmp_path, raw=True)
+    rels = synthetic_capture(root, "notes", "duplicate", b"credential test\n")
+    envelope = root / rels["envelope"]
+    envelope.write_bytes(envelope.read_bytes().replace(
+        b"redaction: none\n",
+        b"redaction: none\nsource:\n  uri: https://example.invalid/?token=hidden\nsource:\n  uri: https://example.invalid/safe\n",
+    ))
+    code, report = atlas_json("compile", "--root", str(root))
+    assert code == 2 and any(f.get("id") == "frontmatter" for f in report["critical"]), report
+    code, inspected = atlas_json("evidence", "inspect", rels["envelope"], "--root", str(root))
+    assert code == 4 and "invalid envelope YAML" in inspected["error"], inspected
+
+    bundle = _bundle(tmp_path)
+    rels = synthetic_capture(bundle, "notes", "duplicate", b"credential test\n")
+    envelope = bundle / rels["envelope"]
+    envelope.write_bytes(envelope.read_bytes().replace(
+        b"redaction: none\n",
+        b"redaction: none\nsource:\n  uri: https://example.invalid/?token=hidden\n  uri: https://example.invalid/safe\n",
+    ))
+    head = git(root, "rev-parse", "HEAD")
+    code, result = atlas_json(
+        "ingest", "--root", str(root), "--bundle", str(bundle), "--link", "notes/alpha.md",
+    )
+    assert code != 0 and not result["ok"], result
+    assert git(root, "rev-parse", "HEAD") == head
+    commit_all(root, "persist malformed duplicate-key fixture")
+    valid_bundle = _bundle(tmp_path, "valid-bundle")
+    synthetic_capture(valid_bundle, "notes", "duplicate", b"credential test\n")
+    head = git(root, "rev-parse", "HEAD")
+    code, result = atlas_json(
+        "ingest", "--root", str(root), "--bundle", str(valid_bundle), "--link", "notes/alpha.md",
+    )
+    assert code != 0 and not result["ok"], result
+    assert git(root, "rev-parse", "HEAD") == head
+
+
+def test_ingest_tracks_reused_untracked_and_ignored_memory(tmp_path):
+    for ignored in (False, True):
+        case = tmp_path / ("ignored" if ignored else "untracked")
+        case.mkdir()
+        root = make_store(case, "store", raw=True, schema_version="2.0")
+        capture = synthetic_capture(root, "notes", "reused", b"reused evidence\n")
+        commit_all(root, "capture")
+        if ignored:
+            write(root, ".gitignore", "notes/reused-memory.md\n")
+            commit_all(root, "ignore reused memory")
+        write(root, "notes/reused-memory.md", page("Existing memory", f"""relates_to:
+  - path: {capture['envelope']}
+    kind: derived_from
+    target_hash: {capture['content_hash']}
+"""))
+        bundle = _bundle(case, "bundle")
+        synthetic_capture(bundle, "notes", "reused", b"reused evidence\n")
+        before = git(root, "rev-parse", "HEAD")
+        with synthetic_host():
+            code, result = atlas_json(
+                "ingest", "--root", str(root), "--bundle", str(bundle), "--link", "notes/reused-memory.md",
+                "--no-commit",
+            )
+        assert code == 0, result
+        assert git(root, "rev-parse", "HEAD") == before
+        assert "notes/reused-memory.md" in git(root, "ls-files").splitlines()
+        commit_all(root, "publish complete ingest chain")
+        clean = case / "clean-checkout"
+        import subprocess
+
+        subprocess.run(["git", "clone", "-q", str(root), str(clean)], check=True)
+        with synthetic_host():
+            code, compiled = atlas_json("compile", "--root", str(clean))
+        assert code == 0, compiled["critical"]
 
 
 def test_move_rewrites_flow_style_relations(tmp_path):
@@ -90,6 +190,141 @@ def test_move_rewrites_flow_style_relations(tmp_path):
     assert "relates_to: [{path: notes/beta.md, kind: related}, {kind: supports, path: 'notes/beta.md'}]\n" in text
     assert '  - path: "notes/beta.md"  # inline comment\n' in text
     assert "# keep this comment\n" in text and "alpha.md" not in text
+
+
+def test_move_preserves_single_quoted_titles_and_code_spans(tmp_path):
+    text = (
+        "[Page](alpha.md 'quoted title')\n"
+        "`[Code](alpha.md)` and ``[More code](alpha.md)``\n"
+        "```markdown\n[Example](alpha.md)\n```\n"
+    )
+    mapping = {"notes/alpha.md": "notes/beta.md"}
+    rewritten, count = mv._rewrite_text(
+        text, "notes/consumer.md", "notes/consumer.md",
+        mv._mapper(mapping, "notes/alpha.md", "notes/beta.md"),
+        {"notes/alpha.md"},
+    )
+    assert count == 1
+    assert "[Page](beta.md 'quoted title')" in rewritten
+    assert "`[Code](alpha.md)`" in rewritten and "``[More code](alpha.md)``" in rewritten
+    assert "```markdown\n[Example](alpha.md)\n```" in rewritten
+
+
+def test_configured_staging_is_protected_from_moves_and_evidence_walks(tmp_path):
+    root = make_store(tmp_path, raw=False, schema_version="2.0")
+    schema = contract(root)
+    schema["structure"] = {"staging_dir": "drafts"}
+    write(root, "CONTRACT.json", json.dumps(schema))
+    commit_all(root, "configure staging")
+    write(root, "drafts/draft.md", page("Draft"))
+    write(root, "drafts/bad.raw.md", "first draft evidence")
+    commit_all(root, "add staging drafts")
+    write(root, "drafts/bad.raw.md", "changed draft evidence")
+    commit_all(root, "change staging draft")
+    with patch.object(evidence.receipts, "trusted_signers", return_value=tmp_path), redirect_stdout(io.StringIO()):
+        assert evidence.verify(str(root), False, None, True) == 0
+    code, result = atlas_json("evidence", "inspect", "drafts/bad.raw.md", "--root", str(root))
+    assert code == 3 and "staging" in result["error"]
+    code, result = atlas_json(
+        "mv", "drafts/draft.md", "notes/draft.md", "--reason", "renamed", "--root", str(root),
+    )
+    assert code == 3 and "reserved Atlas path" in result["error"], result
+
+
+def test_fleet_inventory_validation_precedes_missing_checkout_reports(tmp_path):
+    checkouts = tmp_path / "empty-checkouts"
+    checkouts.mkdir()
+    cases = (
+        ("confidentiality_boundary", "not-a-boundary", "confidentiality_boundary is invalid"),
+        ("compliance_state", "unknown", "compliance_state is invalid"),
+    )
+    for field, value, expected in cases:
+        inventory = policy_doc([entry()])
+        inventory["stores"][0][field] = value
+        inv_path = write(tmp_path, "inventory.yaml", yaml.safe_dump(inventory))
+        code, result = atlas_json(
+            "jdex", "compliance", "--fleet", str(inv_path), "--checkouts", str(checkouts),
+            "--now", "2026-12-20T00:00:00Z",
+        )
+        assert code == 3 and expected in result["error"], result
+
+    malformed = policy_doc([entry()])
+    del malformed["namespaces"]
+    inv_path = write(tmp_path, "inventory.yaml", yaml.safe_dump(malformed))
+    code, result = atlas_json(
+        "jdex", "compliance", "--fleet", str(inv_path), "--checkouts", str(checkouts),
+        "--now", "2026-12-20T00:00:00Z",
+    )
+    assert code == 3 and "missing namespaces" in result["error"], result
+
+    malformed = policy_doc([entry()])
+    malformed["enforcement"] = []
+    inv_path.write_text(yaml.safe_dump(malformed))
+    code, result = atlas_json(
+        "jdex", "compliance", "--fleet", str(inv_path), "--checkouts", str(checkouts),
+        "--now", "2026-12-20T00:00:00Z",
+    )
+    assert code == 3 and "policy enforcement.enforcement_at is required" in result["error"], result
+
+
+def test_jdex_registry_rejects_empty_mapping_collections_and_supports_00_00(tmp_path):
+    for collection in ("categories", "ids"):
+        text = f"""jdex: 1
+store: example.org/test-owner/store
+systems:
+  - sys: A01
+    categories: {{}}
+"""
+        if collection == "ids":
+            text = """jdex: 1
+store: example.org/test-owner/store
+systems:
+  - sys: A01
+    categories:
+      - ac: "10"
+        ids: {}
+"""
+        with unittest.TestCase().assertRaises(jdex.JdexError):
+            jdex.parse_registry_text(text)
+
+    reg = jdex.parse_registry_text(jdex_tree_text())
+    assert jdex.placement_problem(tmp_path, reg, "00 System/00.00 JDex/guide.md") is None
+
+
+def jdex_tree_text():
+    from v015_testlib import registry_text
+
+    return registry_text(closed=False)
+
+
+def test_closed_id_folders_returns_all_duplicate_legacy_locations(tmp_path):
+    from v015_testlib import registry_text
+
+    root = make_store(tmp_path, jdex=dict(JDEX_CAP))
+    jdex_tree(root, closed=True)
+    write(root, "10 Projects/10.12 Beta old/page.md", page("Old"))
+    commit_all(root, "duplicate closed folder")
+    reg = jdex.parse_registry_text(registry_text(closed=True))
+    ident = next(i for i in reg.ids() if i.id == "10.12")
+    assert jdex.closed_folders(root, reg) == [
+        "10 Projects/10.12 Beta",
+        "10 Projects/10.12 Beta old",
+    ]
+    manifest = eligibility.compute(root, contract(root))
+    closed_pages = {"10 Projects/10.12 Beta/old.md", "10 Projects/10.12 Beta old/page.md"}
+    assert not closed_pages & set(manifest["default"])
+    assert closed_pages <= set(manifest["historical_extra"])
+
+
+def test_jdex_verify_receipt_decode_errors_are_structured(tmp_path):
+    root = make_store(tmp_path)
+    mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"
+    receipt = root / ".atlas/jdex-migration" / f"{mid}.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_bytes(b"\xff")
+    code, result = atlas_json("jdex", "verify", mid, "--root", str(root))
+    assert code == 4
+    assert "migration receipt unreadable" in result["problems"][0]
 
 
 def _counting_classify():
