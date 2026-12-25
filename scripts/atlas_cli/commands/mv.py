@@ -443,7 +443,10 @@ def plan_move(
         if has_symlink_component(root, idx):
             raise MvError(3, f"index destination {idx} crosses a symlink", "REDIRECT-ESCAPE")
         title = posixpath.basename(posixpath.dirname(idx)) or "Index"
-        lines = "".join(f"- [{posixpath.splitext(n)[0]}]({'<' + n + '>' if ' ' in n else n})\n" for n in sorted(names))
+        lines = "".join(
+            f"- [{posixpath.splitext(n)[0]}]({markdown_links.encode_reference_destination(n, angled=False)})\n"
+            for n in sorted(names)
+        )
         plan.rewrites[idx] = f"# {title}\n\n{lines}"
         plan.rewrite_counts[idx] = len(names)
     # Redirect append (+ flatten). Restore marks the lineage entry restored first.

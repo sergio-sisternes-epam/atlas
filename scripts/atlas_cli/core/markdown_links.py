@@ -100,6 +100,7 @@ def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
                 close += 1
         if close >= len(text) or text[close] != ")":
             continue
+        search_from = close + 1
         yield start, end, text[start:end]
 
 

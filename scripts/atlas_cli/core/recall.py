@@ -8,13 +8,15 @@ import re
 import stat
 import unicodedata
 from bisect import bisect_left
+from collections.abc import Iterator
 from dataclasses import replace
 from functools import cached_property
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote
 
-from . import eligibility, mesh_scope, recall_index
+from . import eligibility, markdown_links, mesh_scope, recall_index
 from .drivers import fts5 as fts5_driver
 from .drivers import scan as scan_driver
 from .drivers import tgrep as tgrep_driver
@@ -67,6 +69,19 @@ _DEAD, _MISSING, _MAYBE, _EXISTS = range(4)
 
 def _fold(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
+
+
+def _markdown_destinations(text: str) -> Iterator[tuple[int, int, str]]:
+    spans = chain(markdown_links.inline_destinations(text), markdown_links.reference_destinations(text))
+    previous_end = 0
+    for start, end, source in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if start < previous_end:
+            continue
+        previous_end = end
+        target = markdown_links.decode_reference_destination(source)
+        if source.startswith("<"):
+            start, end = start + 1, end - 1
+        yield start, end, target
 
 
 class RecallGate:
@@ -123,6 +138,7 @@ class RecallGate:
             root = matches[0].root
             target = join_under(root, rel)
             if (not target or not rel.endswith(".md") or rel.endswith(".raw.md")
+                    or self._closed_location(target)
                     or any(p in SKIP_DIRS or p.startswith(INGEST_WORKSPACE_PREFIX) for p in Path(rel).parts)
                     or has_symlink_component(root, rel)):
                 return None
@@ -219,7 +235,7 @@ class RecallGate:
     @cached_property
     def _mesh_roots(self) -> list[tuple[Path, mesh_scope.Member | None]]:
         """Lexical store and member roots, most specific first. ``None`` is the searched store."""
-        own = {Path(os.path.normpath(self.root))}
+        own = {Path(os.path.abspath(self.root))}
         try:
             own.add(self.root.resolve())
         except (OSError, RuntimeError):
@@ -228,7 +244,7 @@ class RecallGate:
         roots += [
             (root, member)
             for member in self.members
-            if (root := Path(os.path.normpath(member.root))) not in own
+            if (root := Path(os.path.abspath(member.root))) not in own
         ]
         return sorted(roots, key=lambda item: len(item[0].parts), reverse=True)
 
@@ -236,27 +252,32 @@ class RecallGate:
     def _mesh_project(self) -> Path | None:
         return next((member.project for member in self.members if member.project is not None), None)
 
+    def _mesh_root_at(self, location: str | Path) -> tuple[Path, mesh_scope.Member | None] | None:
+        where = Path(os.path.abspath(location))
+        return next((entry for entry in self._mesh_roots if where.is_relative_to(entry[0])), None)
+
+    def _closed_location(self, location: str | Path) -> bool:
+        match = self._mesh_root_at(location)
+        return match is not None and match[1] is not None and match[1].status != mesh_scope.STATUS_OK
+
     def _raw_location(
         self, location: str, seen: set[tuple[str, str]] | None = None, *, escape: bool, spelled: bool = False,
     ) -> bool:
         """Classify an absolute lexical path with the store or mesh member that holds it.
 
         Only the searched store and permitted (``ok``) members are read, with
-        the same raw rules. A path that leaves the store into an excluded,
-        unmounted or invalid member cannot be verified, so it is unsafe when
-        ``escape``. A path outside every member is not a store page.
+        the same raw rules. Excluded members are always unsafe; unmounted
+        or invalid members are unsafe for a path escaping the store. A path
+        outside every member is not a store page.
         """
-        where = Path(os.path.normpath(location))
-        for root, member in self._mesh_roots:
-            if not where.is_relative_to(root):
-                continue
-            rel = where.relative_to(root).as_posix()
-            if member is None:
-                return self._raw_file_reference(self.root, rel, seen, spelled=spelled)
-            if member.status != mesh_scope.STATUS_OK:
-                return escape
-            return self._raw_file_reference(root, rel, seen, strict=True, spelled=spelled)
-        return False
+        match = self._mesh_root_at(location)
+        if match is None:
+            return False
+        root, member = match
+        if member is not None and member.status != mesh_scope.STATUS_OK:
+            return escape or member.status == mesh_scope.STATUS_EXCLUDED
+        rel = Path(os.path.abspath(location)).relative_to(root).as_posix()
+        return self._raw_file_reference(root, rel, seen, strict=member is not None, spelled=spelled)
 
     def _raw_file_reference(
         self, root: Path, rel: str, seen: set[tuple[str, str]] | None = None, *,
@@ -278,6 +299,17 @@ class RecallGate:
             return self._raw_location(os.path.join(root, rel), seen, escape=True, spelled=spelled)
         if rel in ("", ".") or rel.startswith("/"):
             return False
+        location = Path(os.path.abspath(root / rel))
+        match = self._mesh_root_at(location)
+        if match is not None:
+            member_root, member = match
+            if member is not None:
+                if member.status != mesh_scope.STATUS_OK:
+                    return True
+                root, rel = member_root, location.relative_to(member_root).as_posix()
+                strict = True
+                if rel == ".":
+                    return False
         if not spelled and rel.casefold().endswith(_RAW_SUFFIXES):
             return True
         parts = Path(rel).parts
@@ -393,6 +425,11 @@ class RecallGate:
             return self._raw_mesh_reference(candidate, spelled=spelled)
         if not spelled and candidate.casefold().endswith(_RAW_SUFFIXES):
             return True
+        if candidate.startswith("/"):
+            return (
+                self._raw_location(candidate, escape=True, spelled=spelled)
+                or self._raw_file_reference(self.root, posixpath.normpath(candidate).lstrip("/"), spelled=spelled)
+            )
         for target in local_targets(page, candidate, markdown=True):
             resolved = posixpath.normpath(target)
             if self._raw_file_reference(self.root, resolved, spelled=spelled):
@@ -503,6 +540,8 @@ class RecallGate:
         A symlink, an unlistable directory or an excluded member root is
         ``_MAYBE``: it is never followed, listed or entered.
         """
+        if self._closed_location(os.path.join(base, rel)):
+            return _MAYBE
         current = base
         exact = True
         parts = [part for part in rel.split("/") if part not in ("", ".")]
@@ -600,6 +639,12 @@ class RecallGate:
         if isinstance(value, list):
             return [self._redact_value(page, item, relation_context=relation_context) for item in value]
         if isinstance(value, str):
+            value = self._replace_spans(value, [
+                (start, end) for start, end, target in _markdown_destinations(value)
+                if (bare := target.split("#", 1)[0].split("?", 1)[0])
+                and self._raw_markdown_reference(page, bare)
+            ])
+            # Recall also redacts incomplete links and non-CommonMark spellings.
             value = self._replace_spans(value, [
                 match.span(1) for match in _LINK.finditer(value)
                 if match[1] and not match[1].startswith("#") and self._raw_markdown_reference(page, match[1])

@@ -231,15 +231,15 @@ def refs_in(
 ) -> list[Ref]:
     """``atlas://`` references in the published pages of one store.
 
-    Staging (default and configured) and ingest workspaces hold unpublished
-    drafts, so they are pruned unread. Raw captures and their aliases (the
+    Standard walk exclusions, staging and ingest workspaces are pruned
+    unread. Raw captures and their aliases (the
     ``.raw.md`` suffix, a ``type: raw`` header in any spelling, or an inode in
     ``raw_captures``) are not references. A bounded header read classifies each
     page before its body is read. In strict mode an unreadable page invalidates
     the scan. ``raw_captures`` defaults to this store and its mounted mesh members.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
-    from .mesh_scope import decode_path, is_restricted
+    from .mesh_scope import WALK_SKIPPED, decode_path, is_restricted
     from .paths import INGEST_WORKSPACE_PREFIX
     from .recall_config import schema_version
     from .schema import load_schema
@@ -267,7 +267,7 @@ def refs_in(
         dirs[:] = sorted(
             d
             for d in dirs
-            if d not in (".git", ".atlas")
+            if d not in WALK_SKIPPED
             and not d.startswith(INGEST_WORKSPACE_PREFIX)
             and real / d not in staging
             and not (directory / d).is_symlink()
