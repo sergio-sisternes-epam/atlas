@@ -81,13 +81,13 @@ def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
     return out
 
 
-def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
+def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int, int]]:
     """(device, inode) of raw envelopes, payloads and admission receipts under ``roots``.
 
     Every directory a page walk could reach is inventoried, staging included;
     ``.git``, ``.atlas`` (except receipts) and symlinked directories are pruned.
-    Evidence names are inventoried by ``lstat`` first, so only a hard-linked
-    page that matches no evidence name gets a bounded header read, once per inode.
+    Evidence names are inventoried by ``lstat`` first. With ``include_typed``,
+    a hard-linked page that matches no evidence name gets one bounded header read.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
     from .paths import has_symlink_component
@@ -98,8 +98,10 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
     ids: set[tuple[int, int]] = set()
     linked: dict[tuple[int, int], tuple[Path, str]] = {}
     for root in roots:
-        schema, _ = load_schema(root)
-        version = schema_version(schema)
+        version = None
+        if include_typed:
+            schema, _ = load_schema(root)
+            version = schema_version(schema)
         if not has_symlink_component(root, RECEIPTS_DIR):
             for folder, _, files in os.walk(root / RECEIPTS_DIR, followlinks=False):
                 for name in files:
@@ -124,7 +126,7 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
                     continue
                 if name.endswith((".raw.md", ".raw.blob")):
                     ids.add((st.st_dev, st.st_ino))
-                elif st.st_nlink > 1:
+                elif version is not None and st.st_nlink > 1:
                     linked.setdefault((st.st_dev, st.st_ino), (Path(folder) / name, version))
     for key, (path, version) in linked.items():
         if key in ids:
@@ -140,8 +142,9 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
 class RawCaptures:
     """Evidence inodes under some store roots, inventoried once on first use."""
 
-    def __init__(self, roots: Callable[[], Iterable[Path]]):
+    def __init__(self, roots: Callable[[], Iterable[Path]], *, include_typed: bool = True):
         self._roots = roots
+        self._include_typed = include_typed
         self._ids: set[tuple[int, int]] | None = None
 
     def aliased_by(self, st: os.stat_result) -> bool:
@@ -149,7 +152,7 @@ class RawCaptures:
         if st.st_nlink < 2:
             return False
         if self._ids is None:
-            self._ids = _raw_inodes(self._roots())
+            self._ids = _raw_inodes(self._roots(), include_typed=self._include_typed)
         return (st.st_dev, st.st_ino) in self._ids
 
 

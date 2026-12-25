@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import gitcmd
 from .capabilities import finding
-from .paths import INGEST_WORKSPACE_PREFIX, has_contract_file
+from .paths import INGEST_WORKSPACE_PREFIX, has_contract_file, store_raw_captures
 from .schema_upgrade import LOCK_NAME
 
 
@@ -66,11 +66,15 @@ def checkout(root: Path, workspace: Path) -> Path:
         raise ValueError("atomic ingest requires a self-contained Git checkout")
     candidate = Path(tempfile.mkdtemp(prefix="candidate-", dir=workspace))
     links: dict[tuple[int, int], Path] = {}
+    captures = store_raw_captures(root)
 
     def copy(src: str, dst: str) -> None:
         path = Path(src)
         st = path.lstat()
         key = st.st_dev, st.st_ino
+        # A detached checkout or its index can lose the raw identity of this inode.
+        if stat.S_ISREG(st.st_mode) and path.suffix == ".md" and not path.name.endswith(".raw.md") and captures.aliased_by(st):
+            raise ValueError("atomic ingest cannot publish a Markdown hard link to raw evidence; remove the alias before retrying")
         if path == root / LOCK_NAME:
             # Keep the writer lease on the same inode across the exchange.
             os.link(src, dst)

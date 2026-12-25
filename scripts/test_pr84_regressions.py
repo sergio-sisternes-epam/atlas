@@ -1,10 +1,12 @@
 """Regression tests for PR 84 review fixes."""
 
 import datetime as dt
+import io
 import json
 import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -272,6 +274,43 @@ class ReviewRegressions(TmpCase):
         mv.execute(root, contract(root), plan, red, no_commit=False, message="move page", validate=False)
         self.assertEqual(linked.read_text(), original)
         self.assertTrue((root / "notes/link.md").is_symlink())
+
+    def test_move_never_opens_local_or_mesh_raw_aliases(self):
+        root = make_store(self.tmp)
+        member_id = "example.org/test-owner/permitted"
+        member = make_store(self.tmp, "permitted", atlas_id=member_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": STORE_ID, "path": root.name},
+            {"id": member_id, "path": member.name},
+        ]}))
+        with (root / ".gitignore").open("a", encoding="utf-8") as ignores:
+            ignores.write("/templates/capture.raw.blob\n")
+        original = page("Raw payload", body="See [Alpha](alpha.md) in the captured text.\n").encode()
+        payloads, aliases = [], []
+        for store in (root, member):
+            payload = write(store, "templates/capture.raw.blob", original)
+            hard = root / "notes" / f"{store.name}-hard.md"
+            sym = root / "notes" / f"{store.name}-sym.md"
+            os.link(payload, hard)
+            sym.symlink_to(payload)
+            payloads.append(payload)
+            aliases.extend((hard, sym))
+        commit_all(root, "raw payload aliases")
+        original_open = Path.open
+
+        def without_evidence(path, *args, **kwargs):
+            self.assertNotIn(path, payloads + aliases)
+            return original_open(path, *args, **kwargs)
+
+        output = io.StringIO()
+        with patch.object(Path, "open", without_evidence), redirect_stdout(output):
+            code = mv.run("notes/alpha.md", "notes/moved.md", str(root), dry_run=False,
+                          reason="renamed", restore=False, no_commit=False, fleet_policy=None, now=NOW, as_json=True)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["rewrites"], [{"page": "notes/index.md", "count": 1}])
+        for path in payloads + aliases:
+            self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(status(root), "")
 
     def test_move_refuses_linked_redirect_metadata(self):
         root = make_store(self.tmp)

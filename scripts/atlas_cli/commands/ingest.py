@@ -34,7 +34,7 @@ from ..core.capabilities import effective
 from ..core.compile_v015 import mesh_context
 from ..core.deployment import deployment, trusted_command
 from ..core.overlay import merge_overlays
-from ..core.paths import INGEST_WORKSPACE_PREFIX, has_symlink_component, iter_concept_md, join_under, regular_file, store_root
+from ..core.paths import INGEST_WORKSPACE_PREFIX, has_symlink_component, iter_concept_md, join_under, raw_alias, regular_file, store_root
 from ..core.schema import compute_stamp_shape, contract_filename, load_schema, staging_dir_name
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
@@ -493,7 +493,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             raise IngestError(2, "usage", f"--link page {o['link']} must not be or cross a symlink")
         from .validate import GIST_PARENT_TYPES
 
-        if link_path.suffix != ".md" or Path(canonical).is_relative_to(staging) or provenance.page_meta(link_path).get("type") not in GIST_PARENT_TYPES:
+        if (link_path.suffix != ".md" or Path(canonical).is_relative_to(staging)
+                or raw_alias(r, link_path) or provenance.page_meta(link_path).get("type") not in GIST_PARENT_TYPES):
             raise IngestError(2, "usage", "--link must be a memory page outside staging")
         if gitcmd.out(r, "--literal-pathspecs", "ls-files", "-u", "--", canonical):
             raise IngestError(3, "dirty", "--link has unresolved index conflicts")

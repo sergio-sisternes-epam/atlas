@@ -24,7 +24,7 @@ import yaml
 
 from ..core import fleet_policy as policy, gitcmd, markdown_links, provenance, raw, redirects, xref
 from ..core.capabilities import effective
-from ..core.paths import has_symlink_component, store_root
+from ..core.paths import has_symlink_component, raw_alias, store_raw_captures, store_root
 from ..core.schema import load_schema, staging_dir_name
 
 RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json", ".gitattributes", ".gitignore"})
@@ -352,6 +352,11 @@ def plan_move(
     for f in moved:
         _check_path(root, f, "<src>", staging_dir)
     safe_files = [f for f in files if not has_symlink_component(root, f)]
+    captures = store_raw_captures(root)
+    pages = [
+        f for f in safe_files
+        if f.endswith(".md") and not raw.is_raw_path(f) and not raw_alias(root, root / f, captures)
+    ]
     # Exclusive raw payloads travel with their envelope (same-folder rule).
     owners = _payload_owners(root, safe_files)
     for f in moved:
@@ -378,14 +383,12 @@ def plan_move(
     envelopes = {f for f in moved if f.endswith(".raw.md")}
     if envelopes and reason != "jdex-migration":
         consumers: dict[str, set[str]] = {}
-        for page in safe_files:
-            if not page.endswith(".md") or page.endswith(".raw.md"):
-                continue
+        for page in pages:
             for edge in provenance.raw_edges(root, page, provenance.page_meta(root / page)):
                 if edge.resolved in envelopes:
                     consumers.setdefault(edge.resolved, set()).add(page)
-        for capture, pages in consumers.items():
-            if len(pages) > 1 and pages.difference(mapping):
+        for capture, references in consumers.items():
+            if len(references) > 1 and references.difference(mapping):
                 raise MvError(3, f"shared raw {capture} must stay at its canonical home")
     for old, new in mapping.items():
         _check_path(root, old, "<src>")
@@ -407,9 +410,7 @@ def plan_move(
     # Rewrites over every mutable, non-raw Markdown page.
     file_set = set(files)
     mapf = _mapper(mapping, src, dst)
-    for f in safe_files:
-        if not f.endswith(".md") or f.endswith(".raw.md"):
-            continue
+    for f in pages:
         new_page = mapping.get(f, f)
         try:
             text = (root / f).read_text(encoding="utf-8")

@@ -133,6 +133,54 @@ class EvidenceTrust(TmpCase):
         self.assertNotIn("manifest.json", git(self.root, "ls-files"))
         self.assertIn(data["envelope"], (self.root / "notes/alpha.md").read_text())
 
+    def test_ingest_cannot_publish_a_mesh_raw_hard_link_as_a_concept(self):
+        member_id = "example.org/test-owner/permitted"
+        member = make_store(self.tmp, "permitted", atlas_id=member_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": STORE_ID, "path": self.root.name},
+            {"id": member_id, "path": member.name},
+        ]}))
+        original = page("Raw payload", body="The aliasneedle hidden evidence text must remain outside concept recall.\n").encode()
+        payload = write(member, "templates/capture.raw.blob", original)
+        alias = self.root / "notes/payload.md"
+        os.link(payload, alias)
+        write(self.root, "notes/alpha.md", page("Alpha", body="The aliasneedle ordinary text comes from a real memory page.\n"))
+        head = commit_all(self.root, "mesh payload hard link")
+        bundle = self.tmp / "bundle"
+        capture = synthetic_capture(bundle, "notes", "input", b"admitted source\n")
+        os.link(payload, bundle / "notes/payload.md")
+        args = ("--root", str(self.root))
+
+        def assert_safe_recall():
+            code, data = atlas_json("recall", "run", "aliasneedle", *args, "--scope", "store")
+            self.assertEqual(code, 0, data)
+            self.assertEqual([hit["path"] for hit in data["hits"]], ["notes/alpha.md"])
+            self.assertNotIn("hidden evidence text", json.dumps(data))
+
+        assert_safe_recall()
+        code, data = atlas_json("ingest", "--bundle", str(bundle), *args, "--link", "notes/payload.md")
+        self.assertEqual((code, data["code"]), (2, "usage"), data)
+        for flags in ((), ("--no-commit",)):
+            with self.subTest(flags=flags):
+                code, data = atlas_json("ingest", "--bundle", str(bundle), *args, *flags)
+                assert_safe_recall()
+                self.assertEqual((code, data["code"]), (4, "ADM-INTERNAL"), data)
+                self.assertIn("Markdown hard link to raw evidence", data["error"])
+                self.assertEqual(git(self.root, "rev-parse", "HEAD"), head)
+                self.assertEqual(status(self.root), "")
+                self.assertFalse((self.root / capture["envelope"]).exists())
+                self.assertTrue(alias.samefile(payload))
+
+        git(self.root, "rm", "--", "notes/payload.md")
+        commit_all(self.root, "remove unsupported hard link")
+        code, data = atlas_json("ingest", "--bundle", str(bundle), *args)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["handoff"]["state"], "awaiting_trusted_publisher")
+        self.assertTrue((self.root / capture["envelope"]).is_file())
+        self.assertFalse(alias.exists())
+        assert_safe_recall()
+        self.assertEqual(payload.read_bytes(), original)
+
     def test_hard_stop_at_each_ingest_checkpoint_and_atomic_handoff(self):
         from atlas_cli.cli import main
 

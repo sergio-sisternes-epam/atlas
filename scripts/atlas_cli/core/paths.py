@@ -224,12 +224,12 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
-def store_raw_captures(root: Path):
+def store_raw_captures(root: Path, *, include_typed: bool = True):
     """Raw inode inventory for a store-scope walk of ``root``, built on first use.
 
     Covers raw captures and admission receipts in ``root`` and permitted mesh
-    members, by ``lstat`` and bounded header reads only. Excluded, unmounted
-    and invalid members are never read.
+    members, by ``lstat`` and, when ``include_typed``, bounded header reads.
+    Excluded, unmounted and invalid members are never read.
     """
     from .xref import IncompleteScan, RawCaptures, members
 
@@ -240,7 +240,7 @@ def store_raw_captures(root: Path):
             others = []
         return [Path(root), *others]
 
-    return RawCaptures(roots)
+    return RawCaptures(roots, include_typed=include_typed)
 
 
 def raw_alias(root: Path, path: Path, captures=None) -> bool:

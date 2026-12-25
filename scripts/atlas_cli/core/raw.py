@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from .capabilities import (
     finding,
 )
 from .frontmatter import FrontmatterError, is_raw_type, read_header
-from .paths import has_symlink_component, join_under, regular_file
+from .paths import has_symlink_component, join_under, regular_file, store_raw_captures
 from .receipts import timestamp
 
 ENVELOPE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]{0,79}-[0-9a-f]{8}\.raw\.md$")
@@ -355,6 +356,8 @@ def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = 
     envelopes: list[str] = []
     payloads: list[str] = []
     root = Path(root)
+    # Skip aliases of named evidence but still diagnose misnamed raw envelopes.
+    captures = store_raw_captures(root, include_typed=False) if check_type else None
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         rel_dir = here.relative_to(root)
@@ -367,9 +370,11 @@ def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = 
                 envelopes.append(rel)
             elif name.endswith(".raw.blob"):
                 payloads.append(rel)
-            elif check_type and name.endswith(".md") and regular_file(here / name):
+            elif captures is not None and name.endswith(".md"):
+                path = here / name
                 try:
-                    if is_raw_type(read_header(here / name)):
+                    st = path.lstat()
+                    if stat.S_ISREG(st.st_mode) and not captures.aliased_by(st) and is_raw_type(read_header(path)):
                         envelopes.append(rel)
                 except (FrontmatterError, OSError, UnicodeError):
                     # Malformed Markdown is diagnosed by the normal page checks.
