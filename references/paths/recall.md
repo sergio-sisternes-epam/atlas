@@ -63,7 +63,9 @@ Other paths (remember, work, landscape, an Autogenesis Run) may call `atlas reca
    evidence paths in snippets, metadata and mesh titles, including plain-text paths
    into a permitted mesh member (classified with that member's raw rules) and any path
    beneath a directory symlink (not traversed); a path that leaves the store into an
-   excluded or unmounted member is hidden unread. Relation previews resolve
+   excluded or unmounted member is hidden unread. Paths with spaces (JDex folders such
+   as `10 Projects/10.11 Alpha/`) are recognised whole, and snippets are cut only after
+   redaction. Relation previews resolve
    from the store root first, Markdown links from the page first; an excluded
    destination cannot fall back to another page. `--include-archived`
    adds closed JDex IDs and `XX.09 Archive/` content (archive folders are historical

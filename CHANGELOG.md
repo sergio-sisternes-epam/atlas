@@ -15,6 +15,11 @@
   beneath a directory symlink. Hard links to raw payloads in `templates/` or a
   permitted mesh member are never recall candidates. `atlas_uri_unmounted`
   warnings and the optimiser inventory skip raw aliases and `type: raw` pages.
+- Recall recognises whole raw paths with spaces (JDex folders such as
+  `10 Projects/10.11 Alpha/evidence.md`, locally or in a mesh member) in plain
+  text, code spans, quotes, Markdown links and reference definitions, without
+  hiding ordinary pages or prose. Snippets are cut after redaction, so a
+  snippet edge never shows part of a raw path.
 - A tgrep query recovers a private corpus left by an interrupted query, and
   `jdex migrate --publish` refuses a publish worktree parent that is not a
   private (0700, non-symlink) directory of the current user.

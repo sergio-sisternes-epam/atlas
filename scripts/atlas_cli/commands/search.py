@@ -100,7 +100,11 @@ def _score_doc(text: str, tokens: list[str]) -> tuple[int, list[str]]:
     return score, hit_terms
 
 
-def _snippet(text: str, tokens: list[str], width: int = 120) -> str:
+def _snippet(
+    text: str, tokens: list[str], width: int = 120, excerpt: Callable[[str, int, int], str] | None = None,
+) -> str:
+    """``excerpt(text, start, width)`` (:meth:`RecallGate.excerpt`) redacts before the window is cut."""
+    cut = excerpt or (lambda source, start, size: source[start:start + size])
     low = text.lower()
     pos = -1
     for t in tokens:
@@ -108,9 +112,9 @@ def _snippet(text: str, tokens: list[str], width: int = 120) -> str:
         if pos >= 0:
             break
     if pos < 0:
-        return re.sub(r"\s+", " ", text)[:width].strip()
+        return cut(re.sub(r"\s+", " ", text), 0, width).strip()
     start = max(0, pos - 40)
-    frag = text[start : start + width]
+    frag = cut(text, start, width)
     return re.sub(r"\s+", " ", frag).strip()
 
 
@@ -341,7 +345,10 @@ def _grep_search(
             "title": title or path.stem,
             "type": str(meta.get("type") or ""),
             "terms": hit_terms,
-            "snippet": _snippet(body, tokens or [next(iter(filters.values()), "")]),
+            "snippet": _snippet(
+                body, tokens or [next(iter(filters.values()), "")],
+                excerpt=lambda source, start, size: previews.excerpt(rel(root, path), source, start, size),
+            ),
             "relates_to": _relates_preview(meta, rel(root, path), previews),
         }
         for key in ("kva", "status", "work_id", "growth"):
@@ -523,7 +530,10 @@ def _enrich_hits(root: Path, ranked: list[dict], pages: list[ProjectedPage], tex
         if page is None or not previews(page.path):
             continue
         h["title"] = page.title or Path(page.path).stem
-        h["snippet"] = _snippet(page.body, tokens)
+        h["snippet"] = _snippet(
+            page.body, tokens,
+            excerpt=lambda source, start, size: previews.excerpt(page.path, source, start, size),
+        )
         h["relates_to"] = _relates_preview(page.meta, page.path, previews)
         for key in ("kva", "status", "work_id", "growth"):
             val = _present(page.meta, key)

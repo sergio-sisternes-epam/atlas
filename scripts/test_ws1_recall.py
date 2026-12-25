@@ -354,6 +354,199 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
                     self.assertEqual(code, 0, data)
                     check(data)
 
+    def test_space_containing_raw_paths_hidden_on_every_backend_and_scope(self):
+        jdex = "10 Projects/10.11 Alpha"
+        reader_id = "example.org/test-owner/reader"
+        excluded_id = "example.org/test-owner/excluded"
+        reader = make_store(self.tmp, "reader", atlas_id=reader_id)
+        write(reader, f"{jdex}/memberraw.md", page("Member raw", body="rawsentinel", type_="raw"))
+        write(reader, f"{jdex}/memberok.md", page("Member ok", body="fine"))
+        excluded = make_store(self.tmp, "excluded", atlas_id=excluded_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": reader_id, "path": reader.name},
+            {"id": excluded_id, "path": excluded.name, "mesh_member": False},
+        ]}))
+        write(self.root, f"{jdex}/evidence.md", page("Evidence", body="rawsentinel", type_="raw"))
+        write(self.root, f"{jdex}/notes.md", page("Sibling notes", body="ordinary"))
+        targets = {
+            "raw-local": f"{jdex}/evidence.md",
+            "raw-member": f"../reader/{jdex}/memberraw.md",
+            "ok-local": f"{jdex}/notes.md",
+            "ok-member": f"../reader/{jdex}/memberok.md",
+        }
+        forms = {
+            "plain": "see {} now",
+            "backticked": "see `{}` now",
+            "link": "see [a]({}) now",
+            "reference": "see [a][x]\n\n[x]: {}\n",
+        }
+        expected = {}
+        for kind, target in targets.items():
+            for form, text in forms.items():
+                path = f"notes/{kind}-{form}.md"
+                write(self.root, path, page(f"{kind} {form}", body=f"spacedneedle {text.format(target)}\n"))
+                shown = target if kind.startswith("ok") else "[redacted]"
+                expected[path] = text.format(shown).split("\n")[-2 if form == "reference" else 0]
+        write(self.root, "notes/titled.md", page(
+            f"Cites {targets['raw-local']} and {targets['raw-member']}", body="spacedneedle\n",
+        ))
+        write(self.root, "notes/excluded.md", page("Excluded", body=f"spacedneedle see ../excluded/{jdex}/secret.md now\n"))
+        expected["notes/excluded.md"] = "see [redacted] now"
+
+        def check(payload):
+            blob = json.dumps(payload)
+            for leaked in ("evidence.md", "memberraw", "secret.md"):
+                self.assertNotIn(leaked, blob)
+            hits = {h["path"]: h for h in payload["hits"]}
+            self.assertEqual(set(hits), set(expected) | {"notes/titled.md"})
+            if "title" in hits["notes/titled.md"]:  # tgrep hits carry no title
+                self.assertEqual(hits["notes/titled.md"]["title"], "Cites [redacted] and [redacted]")
+            for path, fragment in expected.items():
+                snippet = hits[path].get("snippet") or ""
+                if snippet and (not fragment.startswith("[x]:") or "[x]:" in snippet):  # tgrep: matched line only
+                    self.assertIn(fragment, snippet)
+
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.side_effect = lambda *a, **kw: [
+            {"path": path, "score": 1} for path in sorted(expected) + ["notes/titled.md"]
+        ]
+        excluded_reads = []
+        real_lstat, real_stat, real_scandir = os.lstat, os.stat, os.scandir
+
+        def record(real):
+            def call(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)):
+                    seen = Path(os.fsdecode(path))
+                    if seen != excluded and seen.is_relative_to(excluded):
+                        excluded_reads.append(str(seen))
+                return real(path, *args, **kwargs)
+            return call
+
+        limit = len(expected) + 1
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep_dir(self.tmp) / "tgrep"), \
+                patch.object(os, "lstat", record(real_lstat)), patch.object(os, "stat", record(real_stat)), \
+                patch.object(os, "scandir", record(real_scandir)):
+            for archived in (False, True):
+                for options in ({}, {"engine_override": "grep"}, {"engine_override": "bm25"},
+                                {"engine_override": "nanograph"}, {"profile": "atlas:scan"},
+                                {"profile": "atlas:ranked"}, {"profile": "atlas:ranked-graph"},
+                                {"profile": "atlas:tgrep"}):
+                    with self.subTest(scope="store", archived=archived, options=options):
+                        result = search.search(self.root, "spacedneedle", include_archived=archived, limit=limit, **options)
+                        self.assertEqual(result.code, 0, result.payload)
+                        check(result.payload)
+                        self.assertTrue(all(h.get("snippet") for h in result.payload["hits"]))
+            settings = mesh_recall.resolve_settings(self.root, "mesh")
+            for archived in (False, True):
+                for engine in (None, "grep", "bm25"):
+                    with self.subTest(scope="mesh", archived=archived, engine=engine):
+                        data, code = mesh_recall.federate(
+                            settings, "spacedneedle", engine_override=engine, include_archived=archived, limit=limit)
+                        self.assertEqual(code, 0, data)
+                        check(data)
+                        raw_data, code = mesh_recall.federate(
+                            settings, "rawsentinel", engine_override=engine, include_archived=archived)
+                        self.assertEqual((code, raw_data["hits"]), (0, []))
+        self.assertEqual(excluded_reads, [])
+        for scope in ("store", "mesh"):
+            for archived in ([], ["--include-archived"]):
+                with self.subTest(cli=scope, archived=archived):
+                    code, data = atlas_json("recall", "run", "spacedneedle", "--root", str(self.root),
+                                            "--scope", scope, "--limit", str(limit), *archived)
+                    self.assertEqual(code, 0, data)
+                    check(data)
+
+    def test_space_containing_spellings_are_redacted_whole_without_swallowing_prose(self):
+        jdex = "10 Projects/10.11 Alpha"
+        reader_id = "example.org/test-owner/reader"
+        reader = make_store(self.tmp, "reader", atlas_id=reader_id)
+        write(reader, f"{jdex}/memberraw.md", page("Member raw", type_="raw"))
+        write(reader, f"{jdex}/memberok.md", page("Member ok"))
+        excluded = make_store(self.tmp, "excluded", atlas_id="example.org/test-owner/excluded")
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": reader_id, "path": reader.name},
+            {"id": "example.org/test-owner/excluded", "path": excluded.name, "mesh_member": False},
+        ]}))
+        write(self.root, f"{jdex}/evidence.md", page("Evidence", type_="raw"))
+        write(self.root, f"{jdex}/notes.md", page("Notes"))
+        write(self.root, f"{jdex}/capture.raw.md", "raw")
+        blob = write(self.root, f"{jdex}/payload.raw.blob", "raw")
+        os.link(blob, self.root / jdex / "hard link.md")
+        (self.root / jdex / "sym link.md").symlink_to("evidence.md")
+        write(self.root, "my evidence.md", page("Root evidence", type_="raw"))
+        gate = RecallGate(self.root, {"notes/hit.md", f"{jdex}/hit.md"}, set())
+        redacted = {
+            f'quoted "{jdex}/evidence.md".': 'quoted "[redacted]".',
+            f"dot ./{jdex}/evidence.md": "dot [redacted]",
+            f"rooted /{jdex}/evidence.md": "rooted [redacted]",
+            "encoded 10%20Projects/10.11%20Alpha/evidence.md": "encoded [redacted]",
+            f"page-relative ../{jdex}/evidence.md": "page-relative [redacted]",
+            f"[angle](<{jdex}/evidence.md>)": "[angle](<[redacted]>)",
+            "[encoded](10%20Projects/10.11%20Alpha/evidence.md)": "[encoded]([redacted])",
+            f'[titled]({jdex}/evidence.md "Title")': '[titled]([redacted] "Title")',
+            f"[a][x] [x]: {jdex}/evidence.md trailing": "[a][x] [x]: [redacted] trailing",
+            f"envelope {jdex}/capture.raw.md": "envelope [redacted]",
+            f"blob {jdex}/payload.raw.blob": "blob [redacted]",
+            f"hard {jdex}/hard link.md and sym {jdex}/sym link.md": "hard [redacted] and sym [redacted]",
+            "see my evidence.md now": "see [redacted] now",
+            f"mesh-root reader/{jdex}/memberraw.md": "mesh-root [redacted]",
+            f"uri atlas://reader/{jdex}/memberraw.md ok": "uri [redacted] ok",
+            f"uri atlas://{reader_id}/{jdex}/memberraw.md ok": "uri [redacted] ok",
+            f"../excluded/{jdex}/secret.md and notes.md": "[redacted] and notes.md",
+        }
+        for text, want in redacted.items():
+            with self.subTest(text=text):
+                self.assertEqual(gate._redact_value("notes/hit.md", text), want)
+                self.assertTrue(gate.unsafe("notes/hit.md", text))
+        self.assertEqual(gate._redact_value(f"{jdex}/hit.md", "sibling [x](evidence.md)"), "sibling [x]([redacted])")
+        kept = (
+            f"ordinary {jdex}/notes.md and ../reader/{jdex}/memberok.md",
+            f"[n]({jdex}/notes.md) and `reader/{jdex}/memberok.md`",
+            f"uri atlas://reader/{jdex}/memberok.md ok",
+            "the 10.11 board met in 10 Projects to review notes and evidence for evidence.md fans",
+        )
+        for text in kept:
+            with self.subTest(text=text):
+                self.assertEqual(gate._redact_value("notes/hit.md", text), text)
+                self.assertFalse(gate._spaced_text_spans("notes/hit.md", text))
+
+    def test_snippet_windows_never_cut_a_raw_spelling(self):
+        raw = "10 Projects/10.11 Alpha Board Papers/evidence pack.md"
+        write(self.root, raw, page("Evidence", body="rawsentinel", type_="raw"))
+        pages = {}
+        for pad in range(30, 160, 7):
+            # The 120 (grep, bm25) and 160 (scan, fts5, filter, tgrep) windows fall inside ``raw`` for some pad.
+            pages[f"notes/end-{pad}.md"] = f"windowneedle {'w' * pad} {raw} tail"
+        pages["notes/start.md"] = f"Filed under {raw} windowneedle"
+        for path, body in pages.items():
+            write(self.root, path, page("Cut", body=body + "\n"))
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.side_effect = lambda *a, **kw: [{"path": path, "score": 1} for path in sorted(pages)]
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep_dir(self.tmp) / "tgrep"):
+            for query, options in (("windowneedle", {"engine_override": "grep"}),
+                                   ("windowneedle", {"engine_override": "bm25"}),
+                                   ("windowneedle", {"profile": "atlas:scan"}),
+                                   ("windowneedle", {"profile": "atlas:ranked"}),
+                                   ("windowneedle", {"profile": "atlas:tgrep"}),
+                                   ("path:notes", {"profile": "atlas:scan"})):
+                with self.subTest(query=query, options=options):
+                    result = search.search(self.root, query, limit=len(pages) + 5, **options)
+                    self.assertEqual(result.code, 0, result.payload)
+                    snippets = {h["path"]: h["snippet"] for h in result.payload["hits"] if h["path"] in pages}
+                    self.assertEqual(set(snippets), set(pages))
+                    for path, snippet in snippets.items():
+                        self.assertNotIn("Papers", snippet, path)
+                        self.assertNotIn("evid", snippet, path)
+                    self.assertIn("[redacted] windowneedle", snippets["notes/start.md"])
+
     def test_directory_symlink_alias_paths_are_redacted_without_traversal(self):
         write(self.root, "evidence/secret.md", page("Secret", body="rawsentinel", type_="raw"))
         (self.root / "notes/linked").symlink_to(self.root / "evidence", target_is_directory=True)
