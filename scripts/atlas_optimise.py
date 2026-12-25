@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -61,6 +62,7 @@ from atlas_cli.core.schema import (  # noqa: E402
     contract_filename,
     load_schema,
 )
+from atlas_cli.core.xref import IncompleteScan, RawCaptures, _mesh_roots  # noqa: E402
 
 MD_LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)((?:\s+[^)]*)?)\)")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
@@ -161,7 +163,48 @@ def _head(root: Path) -> tuple[str | None, bool | None]:
     return head, bool(status)
 
 
-def _all_md(root: Path, version: str = "1.0", unreadable: list[str] | None = None) -> list[Path]:
+class _InventoryScope:
+    def __init__(self, root: Path):
+        self.root = root
+        self.forbidden: list[Path] | None
+        try:
+            _, self.forbidden = _mesh_roots(root)
+        except IncompleteScan as exc:
+            print(f"warning: {exc}; optimiser is skipping nested paths", file=sys.stderr)
+            self.forbidden = None
+
+    def blocks(self, path: Path) -> bool:
+        if self.forbidden is None:
+            return path != self.root and path.parent != self.root
+        if not self.forbidden:
+            return False
+        absolute = Path(os.path.abspath(path))
+        return any(absolute.is_relative_to(member) for member in self.forbidden)
+
+    def markdown(self, folders: set[str] | None) -> Iterator[Path]:
+        pending = [] if self.blocks(self.root) else [self.root]
+        while pending:
+            folder = pending.pop()
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    path = folder / entry.name
+                    if (folder == self.root and entry.name == ".git") or self.blocks(path):
+                        continue
+                    markdown = entry.name.endswith(".md")
+                    if markdown and folders is not None and folder != self.root:
+                        top = folder.relative_to(self.root).parts[0]
+                        if top != "staging":
+                            folders.add(top)
+                    if self.forbidden is not None and entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif markdown and entry.is_file(follow_symlinks=False):
+                        yield path
+
+
+def _all_md(
+    root: Path, version: str = "1.0", unreadable: list[str] | None = None,
+    *, scope: _InventoryScope | None = None, folders: set[str] | None = None,
+) -> list[Path]:
     """Markdown the optimiser may read. Raw evidence never enters this shared inventory.
 
     Envelopes, hard links to an envelope or payload (by inode, across the
@@ -170,15 +213,12 @@ def _all_md(root: Path, version: str = "1.0", unreadable: list[str] | None = Non
     A concept page whose header cannot be classified is left out and listed
     in ``unreadable``.
     """
-    captures = store_raw_captures(root)
+    scope = scope or _InventoryScope(root)
+    # Hard links cannot be verified without inspecting every member.
+    captures = store_raw_captures(root) if scope.forbidden == [] else RawCaptures(lambda: None)
     out = []
-    for path in sorted(root.rglob("*.md")):
-        parts = path.relative_to(root).parts
-        if parts and parts[0] == ".git":
-            continue
+    for path in sorted(scope.markdown(folders)):
         if path.name.endswith(".raw.md"):
-            continue
-        if not path.is_file() or path.is_symlink():
             continue
         try:
             if raw_alias(root, path, captures) or is_raw_type(read_header(path, version)):
@@ -196,13 +236,15 @@ def _is_concept(root: Path, path: Path) -> bool:
     return bool(parts) and parts[0] not in NON_CONCEPT_DIRS and path.name not in RESERVED
 
 
-def _claimed_folders(root: Path) -> list[str]:
+def _claimed_folders(root: Path, scope: _InventoryScope) -> list[str]:
     claimed: list[str] = []
     overlay_dir = root / "schema.d"
-    if not overlay_dir.is_dir():
+    if scope.forbidden is None or scope.blocks(overlay_dir):
+        return claimed
+    if (scope.forbidden and overlay_dir.is_symlink()) or not overlay_dir.is_dir():
         return claimed
     for f in sorted(overlay_dir.glob("*.json")):
-        if f.name.endswith(".receipt.json"):
+        if scope.blocks(f) or (scope.forbidden and f.is_symlink()) or f.name.endswith(".receipt.json"):
             continue
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
@@ -217,15 +259,19 @@ def _claimed_folders(root: Path) -> list[str]:
 class Store:
     def __init__(self, root: Path):
         self.root = root
+        scope = _InventoryScope(root)
+        if scope.blocks(root):
+            raise Refusal("store root is not a permitted mesh member")
         schema, err = load_schema(root)
         self.contract_error = err
         self.schema = schema or {}
         self.contract_file = contract_filename(root)
         self.version = schema_version(schema) if schema else "1.0"
-        self.claimed = _claimed_folders(root)
+        self.claimed = _claimed_folders(root, scope)
         self.pages: dict[str, tuple[Path, dict, str]] = {}
         self.unreadable: list[str] = []
-        self.md_files = _all_md(root, self.version, self.unreadable)
+        self.top_folders: set[str] = set()
+        self.md_files = _all_md(root, self.version, self.unreadable, scope=scope, folders=self.top_folders)
         for path in self.md_files:
             if not _is_concept(root, path):
                 continue
@@ -2036,7 +2082,7 @@ def plan_store(
 
     # --- per top-level folder grouping
     head, dirty = _head(root)
-    folders = _top_folders(root, target)
+    folders = [".", *sorted(store.top_folders)] if target == "." else [target.split("/", 1)[0]]
     grouped: dict[str, list[dict]] = {f: [] for f in folders}
     for t in tasks:
         grouped.setdefault(t["folder"], []).append(t)
@@ -2091,16 +2137,6 @@ def plan_store(
 def _is_index_scope(root: Path, path: Path) -> bool:
     parts = path.relative_to(root).parts
     return not parts or parts[0] not in NON_CONCEPT_DIRS
-
-
-def _top_folders(root: Path, target: str) -> list[str]:
-    if target != ".":
-        return [target.split("/", 1)[0]]
-    out = ["."]
-    for d in sorted(root.iterdir()):
-        if d.is_dir() and d.name not in (".git", "staging") and any(d.rglob("*.md")):
-            out.append(d.name)
-    return out
 
 
 # ---------------------------------------------------------------------------

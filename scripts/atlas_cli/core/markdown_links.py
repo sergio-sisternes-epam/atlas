@@ -15,7 +15,9 @@ _TITLE = re.compile(
     r'''(?:[ \t]*\r?\n[ \t]*|[ \t]+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*(?=\r?$)''',
     re.MULTILINE,
 )
-_BLANK_LINE = re.compile(r"\r?\n[ \t]*(?=\r?\n)")
+_LINE_END = r"(?:\r\n|\r(?!\n)|\n)"
+_BLANK_LINE = re.compile(rf"{_LINE_END}[ \t]*(?={_LINE_END})")
+_INLINE_SPACE = re.compile(rf"[ \t]*(?:{_LINE_END}[ \t]*)?")
 _PUNCTUATION_ESCAPE = re.compile(rf"\\([{re.escape(punctuation)}])")
 _LABEL_TOKEN = re.compile(rf"{_PUNCTUATION_ESCAPE.pattern}|!?\[|\]|{_BLANK_LINE.pattern}")
 _REFERENCE_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\])*)\]")
@@ -137,12 +139,19 @@ def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
             yield start, end, text[start:end]
 
 
+def _skip_inline_space(text: str, start: int) -> int | None:
+    match = _INLINE_SPACE.match(text, start)
+    assert match is not None
+    end = match.end()
+    return None if end < len(text) and text[end] in "\r\n" else end
+
+
 def _inline_destination(text: str, after: int) -> tuple[int, int, int] | None:
     if not text.startswith("(", after):
         return None
-    start = after + 1
-    while start < len(text) and text[start] in " \t":
-        start += 1
+    start = _skip_inline_space(text, after + 1)
+    if start is None:
+        return None
     end = start
     if end < len(text) and text[end] == "<":
         end += 1
@@ -173,15 +182,16 @@ def _inline_destination(text: str, after: int) -> tuple[int, int, int] | None:
         if depth:
             return None
 
-    close = end
-    while close < len(text) and text[close] in " \t\r\n":
-        close += 1
+    close = _skip_inline_space(text, end)
+    if close is None:
+        return None
     if close < len(text) and text[close] != ")":
         title_delimiter = text[close]
         if title_delimiter not in "\"'(":
             return None
         title_close = ")" if title_delimiter == "(" else title_delimiter
         close += 1
+        title_start = close
         depth = 1 if title_delimiter == "(" else 0
         while close < len(text):
             if text[close] == "\\" and close + 1 < len(text):
@@ -194,11 +204,11 @@ def _inline_destination(text: str, after: int) -> tuple[int, int, int] | None:
                     break
                 depth -= 1
             close += 1
-        if close >= len(text):
+        if close >= len(text) or _BLANK_LINE.search(text, title_start, close):
             return None
-        close += 1
-        while close < len(text) and text[close] in " \t\r\n":
-            close += 1
+        close = _skip_inline_space(text, close + 1)
+        if close is None:
+            return None
     if close >= len(text) or text[close] != ")":
         return None
     return start, end, close + 1
