@@ -312,6 +312,7 @@ def plan_move(
     restore_reason: str = "restored",
     extra: dict[str, Any] | None = None,
     check_placement: bool = True,
+    mesh_root: Path | None = None,
 ) -> tuple[Plan, redirects.Redirects]:
     base = gitcmd.head_commit(root)
     plan = Plan(base_revision=base)
@@ -408,10 +409,13 @@ def plan_move(
             {"from": old, "to": new, "raw": raw.is_raw_path(old), "blob_oid": gitcmd.blob_oid_head(root, old)}
         )
     plan.mapping = mapping
-    # Inbox publication guard.
+    # A detached migration checkout still uses its live store's mesh.
     atlas_id = str(schema.get("atlas_id") or "")
     try:
-        inbound = [r for r in xref.inbound(root, atlas_id) if r.target_path == src or r.target_path.startswith(src + "/")] if atlas_id else []
+        inbound = [
+            r for r in xref.inbound(mesh_root or root, atlas_id)
+            if r.target_path == src or r.target_path.startswith(src + "/")
+        ] if atlas_id else []
     except (xref.IncompleteScan, OSError, UnicodeError) as e:
         raise MvError(3, "consumer unavailable: incomplete link scan", "JDEX-LINK-UNRESOLVED") from e
     if inbound and redirects.is_inbox_path(dst):

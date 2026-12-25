@@ -369,31 +369,63 @@ def _strict_listing(path: Path) -> bool:
     return True
 
 
+def _discover_lexically(root: Path) -> Mesh:
+    start = root.absolute()
+    for component in (*reversed(start.parents), start):
+        try:
+            mode = component.lstat().st_mode
+        except FileNotFoundError as e:
+            if ".." in start.parts:
+                raise MeshScopeError(f"cannot verify mesh discovery root: {start}") from e
+            break
+        except OSError as e:
+            raise MeshScopeError(f"cannot verify mesh discovery root: {start}: {e}") from e
+        if stat.S_ISLNK(mode):
+            raise MeshScopeError(f"{component} is a symlink; mesh scope does not follow it")
+    start = Path(os.path.normpath(start))
+    found_listing = False
+    for directory in (start, *start.parents):
+        listing = _listing(directory)
+        if not _strict_listing(listing):
+            continue
+        found_listing = True
+        try:
+            doc = meshfile.load(directory, required=True)
+        except (ValueError, OSError, RecursionError) as e:
+            raise MeshScopeError(f"{listing}: {e}") from e
+        if directory == start or any(
+            _lexically_at(_row_root(directory, row, i), start)
+            for i, row in enumerate(doc["stores"])
+        ):
+            return Mesh(directory, doc)
+    if found_listing:
+        raise MeshScopeError(f"cannot establish lexical mesh membership for {start}")
+    raise NoMesh(f"no atlas-mesh.json lists this store: {start}")
+
+
 def discover(root: Path | str, *, strict: bool = False, lexical_only: bool = False) -> Mesh:
     """The mesh for ``root``: a project directory with atlas-mesh.json, or a store one of its rows lists.
 
     A symlinked ``atlas-mesh.json`` is not followed (discovery fails closed).
     The file is project-level: it is read once here, and a pinned member does
-    not read it again. ``lexical_only`` never resolves candidate member rows.
+    not read it again. ``lexical_only`` never resolves the root or candidate
+    member rows and fails closed if an ancestor listing has no lexical match.
     """
-    start = Path(root).expanduser().resolve()
+    root = Path(root).expanduser()
+    if lexical_only:
+        return _discover_lexically(root)
+    start = root.resolve()
     listing = _listing(start)
-    if strict and lexical_only:
-        if _strict_listing(listing):
-            return _load_mesh(start)
-    else:
-        _refuse_listing_symlink(listing)
-        if listing.is_file():
-            return _load_mesh(start)
+    _refuse_listing_symlink(listing)
+    if listing.is_file():
+        return _load_mesh(start)
     # Lexical match first, so an invalid-id row is found without resolving
     # its root. mesh_match remains for a path row reached through a symlink,
     # and for the duplicate-id error. A symlink listing on that walk is not
     # followed.
-    project = _member_root_match(start, strict=strict, lexical_only=lexical_only)
+    project = _member_root_match(start, strict=strict)
     if project is not None:
         return _load_mesh(project)
-    if lexical_only:
-        raise NoMesh(f"no atlas-mesh.json lists this store: {start}")
     blocked = _symlink_listing_before_file(start)
     if blocked is not None:
         _refuse_listing_symlink(blocked)
@@ -437,7 +469,7 @@ def _lexically_at(candidate: Path, start: Path) -> bool:
     return os.path.normpath(candidate) == os.path.normpath(start)
 
 
-def _member_root_match(start: Path, *, strict: bool = False, lexical_only: bool = False) -> Path | None:
+def _member_root_match(start: Path, *, strict: bool = False) -> Path | None:
     """Every listed row location, including ones ``mesh_match`` does not cover.
 
     A ``path`` row, a ``subpath`` root and a pathless row all count. Id
@@ -456,15 +488,11 @@ def _member_root_match(start: Path, *, strict: bool = False, lexical_only: bool 
     """
     for directory in [start.parent, *start.parent.parents]:
         listing = _listing(directory)
-        if strict and lexical_only:
-            if not _strict_listing(listing):
-                continue
-        else:
-            if is_symlink_entry(listing):
-                note_skipped_symlink(listing, "atlas-mesh.json")
-                continue
-            if not listing.is_file():
-                continue
+        if is_symlink_entry(listing):
+            note_skipped_symlink(listing, "atlas-mesh.json")
+            continue
+        if not listing.is_file():
+            continue
         try:
             doc = meshfile.load_for_location(directory)
         except (meshfile.MeshFileError, OSError, ValueError) as e:
@@ -477,7 +505,7 @@ def _member_root_match(start: Path, *, strict: bool = False, lexical_only: bool 
             if _lexically_at(_row_root(directory, row, i), start):
                 return directory
             # Invalid ids stay lexical: resolving them would touch the root.
-            if lexical_only or not is_member_id(row.get("id")):
+            if not is_member_id(row.get("id")):
                 continue
             candidate = _contained_row_root(directory, row, i)
             if candidate is None:

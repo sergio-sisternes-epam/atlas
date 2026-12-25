@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from html import unescape
 from string import punctuation
 from urllib.parse import unquote
@@ -16,7 +17,7 @@ _TITLE = re.compile(
 )
 _BLANK_LINE = re.compile(r"\r?\n[ \t]*(?=\r?\n)")
 _PUNCTUATION_ESCAPE = re.compile(rf"\\([{re.escape(punctuation)}])")
-_LABEL_TOKEN = re.compile(rf"{_PUNCTUATION_ESCAPE.pattern}|\[|\]|{_BLANK_LINE.pattern}")
+_LABEL_TOKEN = re.compile(rf"{_PUNCTUATION_ESCAPE.pattern}|!?\[|\]|{_BLANK_LINE.pattern}")
 _DESTINATION_ESCAPE_OR_REFERENCE = re.compile(
     rf"\\([{re.escape(punctuation)}])|(&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);)"
 )
@@ -52,33 +53,39 @@ def encode_reference_destination(destination: str, *, angled: bool) -> str:
     return f"<{encoded}>" if angled else encoded
 
 
+@dataclass
+class _Opener:
+    image: bool
+    active: bool = True
+
+
 def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield inline-link destination spans, including balanced parentheses."""
     definitions = _reference_definitions(text)
     definition = next(definitions, None)
-    label_depth = 0
+    openers: list[_Opener] = []
     search_from = 0
     while token := _LABEL_TOKEN.search(text, search_from):
         search_from = token.end()
         while definition is not None and definition[1] <= token.start():
             definition = next(definitions, None)
         if definition is not None and definition[0] <= token.start():
-            label_depth = 0
+            openers.clear()
             search_from = definition[1]
             continue
         bracket = token.group()
         if bracket.startswith("\\"):
             continue
-        if bracket == "[":
-            label_depth += 1
+        if bracket in ("[", "!["):
+            openers.append(_Opener(image=bracket == "!["))
             continue
         if bracket != "]":
-            label_depth = 0
+            openers.clear()
             continue
-        if not label_depth:
+        if not openers:
             continue
-        label_depth -= 1
-        if not text.startswith("(", search_from):
+        opener = openers.pop()
+        if not opener.active or not text.startswith("(", search_from):
             continue
         search_from += 1
         start = search_from
@@ -142,6 +149,12 @@ def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
                 close += 1
         if close >= len(text) or text[close] != ")":
             continue
+        if not opener.image:
+            for enclosing in reversed(openers):
+                if not enclosing.image:
+                    if not enclosing.active:
+                        break
+                    enclosing.active = False
         search_from = close + 1
         yield start, end, text[start:end]
 

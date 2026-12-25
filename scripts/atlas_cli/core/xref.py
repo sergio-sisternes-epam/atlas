@@ -54,16 +54,18 @@ def _restricted(text: str) -> bool:
 
 def _mesh_roots(root: Path) -> tuple[list[tuple[str, Path]], list[Path]]:
     """Mounted member roots and roots that must not be inspected."""
-    from .mesh_scope import MeshScopeError, NoMesh, STATUS_OK, discover, members as mesh_members
+    from .mesh_scope import STATUS_OK, MeshScopeError, NoMesh, discover
+    from .mesh_scope import members as mesh_members
 
     try:
-        root_r = Path(root).resolve()
-        mesh = discover(root_r, strict=True, lexical_only=True)
+        root = Path(root).expanduser()
+        mesh = discover(root, strict=True, lexical_only=True)
+        root_absolute = Path(os.path.abspath(root))
         all_members = mesh_members(mesh)
         mounted = [
             (member.atlas_id, member.root)
             for member in all_members
-            if member.status == STATUS_OK and member.root.resolve() != root_r
+            if member.status == STATUS_OK and member.root != root_absolute
         ]
         forbidden = [member.root for member in all_members if member.status != STATUS_OK]
         return mounted, forbidden

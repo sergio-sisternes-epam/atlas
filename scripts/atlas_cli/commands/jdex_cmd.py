@@ -658,7 +658,8 @@ def _stage_migration(
     for m in plan.get("moves") or []:
         try:
             mplan, red = mvcmd.plan_move(
-                wt, schema, m["from"], m["to"], restore=False, reason="jdex-migration", moved_at=day, extra={"migration_id": mid}, check_placement=False
+                wt, schema, m["from"], m["to"], restore=False, reason="jdex-migration", moved_at=day,
+                extra={"migration_id": mid}, check_placement=False, mesh_root=mesh_root,
             )
         except mvcmd.MvError as e:
             if e.finding == "JDEX-LINK-UNRESOLVED":
