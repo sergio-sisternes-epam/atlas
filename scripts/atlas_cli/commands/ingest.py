@@ -33,6 +33,7 @@ from ..core import capabilities, fleet_policy, gitcmd, ingest_workspace, provena
 from ..core.capabilities import effective
 from ..core.compile_v015 import mesh_context
 from ..core.deployment import deployment, trusted_command
+from ..core.frontmatter import legacy_entries
 from ..core.overlay import merge_overlays
 from ..core.paths import INGEST_WORKSPACE_PREFIX, has_symlink_component, iter_concept_md, join_under, raw_alias, regular_file, store_root
 from ..core.recall_config import schema_version
@@ -213,7 +214,42 @@ def _find_duplicate(root: Path, content_hash: str, domain: str | None, staging: 
     return None
 
 
-def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
+def _append_legacy_edge(fm: str, edges: list[Any], edge: dict[str, str]) -> str:
+    lines = fm.splitlines(keepends=True)
+    groups = legacy_entries(fm)
+    line_index = 0
+    for group in groups:
+        source_lines = lines[line_index : line_index + len(group)]
+        line_index += len(group)
+        if not group or not re.match(r"^\s*relates_to\s*:", group[0]):
+            continue
+        indentation = next(
+            (len(match.group(1)) for line in group if (match := re.match(r"^(\s*)-\s+", line))),
+            None,
+        )
+        if indentation is None:
+            replacement = yaml.safe_dump(
+                {"relates_to": [*edges, edge]}, sort_keys=False, allow_unicode=True
+            )
+            start = sum(len(line) for line in lines[: line_index - len(group)])
+            stop = start + sum(len(line) for line in source_lines)
+            return fm[:start] + replacement + fm[stop:]
+        rendered = yaml.safe_dump([edge], sort_keys=False, allow_unicode=True)
+        rendered = "".join(" " * indentation + line for line in rendered.splitlines(keepends=True))
+        offset = sum(len(line) for line in lines[:line_index])
+        if offset and not fm[:offset].endswith(("\n", "\r")):
+            rendered = "\n" + rendered
+        return fm[:offset] + rendered + fm[offset:]
+    if fm and not fm.endswith(("\n", "\r")):
+        fm += "\n"
+    return fm + yaml.safe_dump(
+        {"relates_to": [edge]}, sort_keys=False, allow_unicode=True
+    )
+
+
+def append_derived_from(
+    page: Path, target_rel: str, target_hash: str, version: str = "2.0"
+) -> bool:
     """Append a ``derived_from`` edge to a memory page's frontmatter (idempotent)."""
     text = page.read_text(encoding="utf-8")
     if not text.startswith("---\n"):
@@ -225,7 +261,28 @@ def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
     try:
         meta = raw.load_yaml(fm)
     except yaml.YAMLError as e:
-        raise IngestError(2, "frontmatter", f"{page.name} has invalid frontmatter: {e}") from e
+        if version == "2.0":
+            raise IngestError(2, "frontmatter", f"{page.name} has invalid frontmatter: {e}") from e
+        meta = provenance.page_meta(page, version)
+        if not isinstance(meta, dict):
+            raise IngestError(2, "frontmatter", f"{page.name} frontmatter must be a mapping")
+        edges = meta.setdefault("relates_to", [])
+        if not isinstance(edges, list):
+            raise IngestError(2, "frontmatter", f"{page.name} relates_to must be a list")
+        edge = {"path": target_rel, "kind": "derived_from", "target_hash": target_hash}
+        if any(
+            isinstance(existing, dict)
+            and existing.get("path") == target_rel
+            and existing.get("target_hash") == target_hash
+            and existing.get("kind") == "derived_from"
+            for existing in edges
+        ):
+            return False
+        page.write_text(
+            "---\n" + _append_legacy_edge(fm, edges, edge) + rest,
+            encoding="utf-8",
+        )
+        return True
     if not isinstance(meta, dict):
         raise IngestError(2, "frontmatter", f"{page.name} frontmatter must be a mapping")
     edges = meta.setdefault("relates_to", [])
@@ -267,7 +324,7 @@ def _chain(root: Path, env: raw.Envelope, link: str | None, staging: str,
                "Its evidence is available through the verified provenance edge.",
                [{"path": env.path, "kind": "derived_from", "target_hash": env.content_hash}])
     elif link:
-        linked = append_derived_from(root / memory, env.path, env.content_hash)
+        linked = append_derived_from(root / memory, env.path, env.content_hash, version=version)
         if linked:
             changed.append(memory)
     progress("memory")

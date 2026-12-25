@@ -18,13 +18,13 @@ import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
 from ..core import fleet_policy as policy, gitcmd, markdown_links, provenance, raw, redirects, xref
 from ..core.capabilities import effective
-from ..core.frontmatter import WIKILINK
+from ..core.frontmatter import WIKILINK, legacy_entries
 from ..core.paths import has_symlink_component, raw_alias, store_raw_captures, store_root
 from ..core.recall_config import schema_version
 from ..core.schema import load_schema, staging_dir_name
@@ -120,13 +120,47 @@ def _mapper(mapping: dict[str, str], src: str, dst: str):
     return mapf
 
 
-def _path_scalars(frontmatter: str) -> list[yaml.ScalarNode]:
+def _path_scalars(
+    frontmatter: str, version: str = "2.0"
+) -> list[tuple[yaml.ScalarNode, int, int]]:
     """Scalar ``path`` values in any mapping, whatever the YAML presentation style."""
     try:
         root = yaml.compose(frontmatter, Loader=yaml.SafeLoader)
     except yaml.YAMLError:
-        return []
-    found: list[yaml.ScalarNode] = []
+        if version == "2.0":
+            return []
+        source_lines = frontmatter.splitlines(keepends=True)
+        groups = legacy_entries(frontmatter)
+        found: list[tuple[yaml.ScalarNode, int, int]] = []
+        line_index = 0
+        source_offset = 0
+        for group in groups:
+            lines = source_lines[line_index : line_index + len(group)]
+            line_index += len(group)
+            chunk = "".join(lines)
+            try:
+                entry_root = yaml.compose(chunk, Loader=yaml.SafeLoader)
+            except yaml.YAMLError:
+                source_offset += sum(len(line) for line in lines)
+                continue
+            line_offsets = [0]
+            for line in lines:
+                line_offsets.append(line_offsets[-1] + len(line))
+
+            def source_index(mark: yaml.Mark) -> int:
+                line_start = line_offsets[min(mark.line, len(lines))]
+                return source_offset + line_start + mark.column
+
+            found.extend(_collect_path_scalars(entry_root, source_index))
+            source_offset += sum(len(line) for line in lines)
+        return found
+    return _collect_path_scalars(root, lambda mark: mark.index)
+
+
+def _collect_path_scalars(
+    root: yaml.Node | None, source_index: Callable[[yaml.Mark], int]
+) -> list[tuple[yaml.ScalarNode, int, int]]:
+    found: list[tuple[yaml.ScalarNode, int, int]] = []
     seen: set[int] = set()
     stack = [root] if root is not None else []
     while stack:
@@ -137,7 +171,7 @@ def _path_scalars(frontmatter: str) -> list[yaml.ScalarNode]:
         if isinstance(node, yaml.MappingNode):
             for key, value in node.value:
                 if isinstance(key, yaml.ScalarNode) and key.value == "path" and isinstance(value, yaml.ScalarNode) and value.tag == "tag:yaml.org,2002:str":
-                    found.append(value)
+                    found.append((value, source_index(value.start_mark), source_index(value.end_mark)))
                 stack.append(value)
         elif isinstance(node, yaml.SequenceNode):
             stack.extend(node.value)
@@ -211,7 +245,14 @@ def _mask_code_spans(text: str) -> str:
     return "".join(masked)
 
 
-def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]) -> tuple[str, int]:
+def _rewrite_text(
+    text: str,
+    old_page: str,
+    new_page: str,
+    mapf,
+    files: set[str],
+    version: str = "2.0",
+) -> tuple[str, int]:
     """Rewrite Markdown links, wikilinks and ``relates_to`` paths in one non-raw page."""
     count = 0
     old_dir = posixpath.dirname(old_page)
@@ -271,11 +312,11 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
         if end > 0:
             fm = text[4 : end + 1]
             edits = []
-            for node in _path_scalars(fm):
+            for node, start, stop in _path_scalars(fm, version):
                 replacement = rewrite_rel(node.value)
                 if replacement is not None:
-                    span = fm[node.start_mark.index : node.end_mark.index]
-                    edits.append((node.start_mark.index, node.end_mark.index, _yaml_scalar(replacement, node.style, span)))
+                    span = fm[start:stop]
+                    edits.append((start, stop, _yaml_scalar(replacement, node.style, span)))
             for start, stop, value in sorted(edits, reverse=True):
                 fm = fm[:start] + value + fm[stop:]
                 count += 1
@@ -397,10 +438,10 @@ def plan_move(
         own = owners.get(src, [])
         if own:
             raise MvError(3, f"payload {src} moves only with its envelope {own[0]}")
+    version = schema_version(schema)
     envelopes = {f for f in moved if f.endswith(".raw.md")}
     if envelopes and reason != "jdex-migration":
         consumers: dict[str, set[str]] = {}
-        version = schema_version(schema)
         for page in pages:
             for edge in provenance.raw_edges(root, page, provenance.page_meta(root / page, version)):
                 if edge.resolved in envelopes:
@@ -437,7 +478,7 @@ def plan_move(
             text = (root / f).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        new_text, n = _rewrite_text(text, f, new_page, mapf, file_set)
+        new_text, n = _rewrite_text(text, f, new_page, mapf, file_set, version)
         if n and new_text != text:
             plan.rewrites[new_page] = new_text
             plan.rewrite_counts[new_page] = n
