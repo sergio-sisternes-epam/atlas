@@ -224,22 +224,22 @@ def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
         markdown_links.decode_reference_destination(destination)
         for _, _, destination in markdown_links.reference_destinations(body)
     )
-    for target in targets:
-        target = target.split("#", 1)[0]
-        if not target or target.startswith(("http://", "https://", "mailto:", "atlas://")):
+    for destination in targets:
+        if destination.startswith(("http://", "https://", "mailto:", "atlas://")):
             continue
-        cand = (parent / target).resolve()
-        if not cand.exists():
-            # try as root-relative
-            cand2 = (root / target.lstrip("/")).resolve()
-            if not cand2.exists():
-                issues.append(
-                    {
-                        "id": "internal_links",
-                        "path": rel(root, path),
-                        "msg": f"broken link: {target}",
-                    }
-                )
+        target, _ = markdown_links.split_local_destination(destination)
+        if not target:
+            continue
+        invalid = "\0" in target
+        if not invalid and (
+            (parent / target).resolve().exists() or (root / target.lstrip("/")).resolve().exists()
+        ):
+            continue
+        issues.append({
+            "id": "internal_links",
+            "path": rel(root, path),
+            "msg": f"broken link: {destination if invalid else target}",
+        })
     return issues
 
 

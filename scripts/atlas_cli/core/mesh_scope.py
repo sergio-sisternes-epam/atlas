@@ -84,6 +84,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -352,6 +353,22 @@ def _refuse_listing_symlink(path: Path) -> None:
     raise MeshScopeError(f"{path} is a symlink; mesh scope does not follow it")
 
 
+def _strict_listing(path: Path) -> bool:
+    """Only a missing listing can be skipped during strict lexical discovery."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise MeshScopeError(f"{path}: {e}") from e
+    if stat.S_ISLNK(mode):
+        note_skipped_symlink(path, "atlas-mesh.json")
+        raise MeshScopeError(f"{path} is a symlink; mesh scope does not follow it")
+    if not stat.S_ISREG(mode):
+        raise MeshScopeError(f"{path} is not a regular mesh listing")
+    return True
+
+
 def discover(root: Path | str, *, strict: bool = False, lexical_only: bool = False) -> Mesh:
     """The mesh for ``root``: a project directory with atlas-mesh.json, or a store one of its rows lists.
 
@@ -361,9 +378,13 @@ def discover(root: Path | str, *, strict: bool = False, lexical_only: bool = Fal
     """
     start = Path(root).expanduser().resolve()
     listing = _listing(start)
-    _refuse_listing_symlink(listing)
-    if listing.is_file():
-        return _load_mesh(start)
+    if strict and lexical_only:
+        if _strict_listing(listing):
+            return _load_mesh(start)
+    else:
+        _refuse_listing_symlink(listing)
+        if listing.is_file():
+            return _load_mesh(start)
     # Lexical match first, so an invalid-id row is found without resolving
     # its root. mesh_match remains for a path row reached through a symlink,
     # and for the duplicate-id error. A symlink listing on that walk is not
@@ -435,11 +456,15 @@ def _member_root_match(start: Path, *, strict: bool = False, lexical_only: bool 
     """
     for directory in [start.parent, *start.parent.parents]:
         listing = _listing(directory)
-        if is_symlink_entry(listing):
-            note_skipped_symlink(listing, "atlas-mesh.json")
-            continue
-        if not listing.is_file():
-            continue
+        if strict and lexical_only:
+            if not _strict_listing(listing):
+                continue
+        else:
+            if is_symlink_entry(listing):
+                note_skipped_symlink(listing, "atlas-mesh.json")
+                continue
+            if not listing.is_file():
+                continue
         try:
             doc = meshfile.load_for_location(directory)
         except (meshfile.MeshFileError, OSError, ValueError) as e:

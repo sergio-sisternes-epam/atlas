@@ -58,7 +58,7 @@ def _mesh_roots(root: Path) -> tuple[list[tuple[str, Path]], list[Path]]:
 
     try:
         root_r = Path(root).resolve()
-        mesh = discover(root_r, strict=True)
+        mesh = discover(root_r, strict=True, lexical_only=True)
         all_members = mesh_members(mesh)
         mounted = [
             (member.atlas_id, member.root)

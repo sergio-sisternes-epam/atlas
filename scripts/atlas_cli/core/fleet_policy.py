@@ -176,11 +176,9 @@ def _load_source(source: str, project: Path | None) -> tuple[bytes, dict[str, An
         try:
             ptr = parse_pointer(source)
             in_store = decode_path(ptr.in_store)
-            mesh = discover(project or Path.cwd())
-        except ValueError as e:
+            mesh = discover(project or Path.cwd(), strict=True, lexical_only=True)
+        except (ValueError, OSError, RuntimeError) as e:
             raise PolicyError(f"cannot resolve {source}: {e}") from e
-        except OSError as e:
-            raise PolicyUnavailable(f"cannot resolve {source}: {e}") from e
         target = None
         for member in members(mesh):
             if member.atlas_id != ptr.atlas_id:
@@ -399,11 +397,12 @@ def _write_record(path: Path, data: dict[str, Any]) -> None:
 
 def _read_freshness(project: Path, source: str, digest: str) -> dt.datetime | None:
     try:
-        data = json.loads(_freshness_path(project, source, digest).read_text(encoding="utf-8"))
+        path = trusted_file(_freshness_path(project, source, digest), project)
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("cached_at"), str):
             return None
         return parse_instant(data["cached_at"])
-    except (OSError, ValueError, PolicyError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
 

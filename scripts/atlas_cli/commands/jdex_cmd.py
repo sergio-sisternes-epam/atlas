@@ -1637,20 +1637,24 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
     if err:
         problems.append(err)
     for m in data.get("moves") or []:
-        target = m["from"] if rolled_back else m["to"]
-        if not (r / target).exists():
-            problems.append(f"{target} is missing")
-        if not rolled_back:
-            if red is None:
-                problems.append(f"former address {m['from']} cannot resolve without {redirects.REDIRECTS_FILE}")
-                continue
-            try:
-                got, _ = redirects.resolve(red, r, m["from"], live_first=False)
-            except redirects.RedirectError as e:
-                got = None
-                problems.append(str(e))
-            if got != target:
-                problems.append(f"former address {m['from']} does not resolve to {target}")
+        source, destination = m["from"], m["to"]
+        if rolled_back:
+            if not (r / source).exists():
+                problems.append(f"{source} is missing")
+            continue
+        if red is None:
+            problems.append(f"former address {source} cannot resolve without {redirects.REDIRECTS_FILE}")
+            continue
+        try:
+            target, _ = redirects.resolve(red, r, destination)
+            got, _ = redirects.resolve(red, r, source, live_first=False)
+        except redirects.RedirectError as e:
+            problems.append(str(e))
+            continue
+        if target is None:
+            problems.append(f"{destination} does not resolve to a live artifact")
+        elif got != target:
+            problems.append(f"former address {source} does not resolve to {target}")
     base = data.get("base_revision")
     tip = data.get("published_revision")
     expected_tag = f"atlas-migration/pre-jdex-{mid}"

@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator
 from html import unescape
 from string import punctuation
+from urllib.parse import unquote
 
 _DEFINITION = re.compile(r"^ {0,3}\[(?:\\.|[^\]\\\n])+\]:[ \t]*")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -19,6 +20,18 @@ _LABEL_TOKEN = re.compile(rf"{_PUNCTUATION_ESCAPE.pattern}|\[|\]|{_BLANK_LINE.pa
 _DESTINATION_ESCAPE_OR_REFERENCE = re.compile(
     rf"\\([{re.escape(punctuation)}])|(&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);)"
 )
+_URI_PATH_ESCAPES = str.maketrans({"%": "%25", "#": "%23", "?": "%3F"})
+
+
+def split_local_destination(destination: str) -> tuple[str, str]:
+    """Split off the fragment before decoding percent escapes in the path."""
+    path, sep, fragment = destination.partition("#")
+    return unquote(path), sep + fragment
+
+
+def encode_local_path(path: str) -> str:
+    """Escape URI delimiters, leaving Markdown escapes to the destination renderer."""
+    return path.translate(_URI_PATH_ESCAPES)
 
 
 def decode_reference_destination(destination: str) -> str:

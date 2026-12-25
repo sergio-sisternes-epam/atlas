@@ -223,8 +223,8 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
     def relink(target: str) -> str | None:
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) or target.startswith(("#", "/")):
             return None
-        path, _, frag = target.partition("#")
-        if not path:
+        path, fragment = markdown_links.split_local_destination(target)
+        if not path or "\0" in path:
             return None
         trailing = "/" if path.endswith("/") else ""
         old_target = resolve_rel(path, old_dir)
@@ -237,7 +237,7 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
         new_target = mapf(old_target)
         if new_target == old_target and old_dir == new_dir:
             return None
-        out = posixpath.relpath(new_target, new_dir or ".") + trailing + (f"#{frag}" if frag else "")
+        out = markdown_links.encode_local_path(posixpath.relpath(new_target, new_dir or ".") + trailing) + fragment
         return out if out != target else None
 
     def rewrite_rel(value: str) -> str | None:
@@ -443,11 +443,12 @@ def plan_move(
         if has_symlink_component(root, idx):
             raise MvError(3, f"index destination {idx} crosses a symlink", "REDIRECT-ESCAPE")
         title = posixpath.basename(posixpath.dirname(idx)) or "Index"
-        lines = "".join(
-            f"- [{posixpath.splitext(n)[0]}]({markdown_links.encode_reference_destination(n, angled=False)})\n"
-            for n in sorted(names)
-        )
-        plan.rewrites[idx] = f"# {title}\n\n{lines}"
+        lines = []
+        for name in sorted(names):
+            path = markdown_links.encode_local_path(name).replace(" ", "%20")
+            destination = markdown_links.encode_reference_destination(path, angled=False)
+            lines.append(f"- [{posixpath.splitext(name)[0]}]({destination})\n")
+        plan.rewrites[idx] = f"# {title}\n\n" + "".join(lines)
         plan.rewrite_counts[idx] = len(names)
     # Redirect append (+ flatten). Restore marks the lineage entry restored first.
     if restore:
