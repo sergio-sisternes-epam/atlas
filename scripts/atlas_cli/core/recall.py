@@ -376,7 +376,7 @@ class RecallGate:
             or part.startswith(INGEST_WORKSPACE_PREFIX)
             for part in parts
         ):
-            return False
+            return True
         key = (str(root), rel)
         if key in seen:
             return False
