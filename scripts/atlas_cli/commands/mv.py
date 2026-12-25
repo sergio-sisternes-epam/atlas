@@ -221,12 +221,20 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
         return posixpath.normpath(posixpath.join(base_dir, target)) if base_dir else posixpath.normpath(target)
 
     def relink(target: str) -> str | None:
-        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) or target.startswith(("#", "/")):
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) or target.startswith(("#", "//")):
             return None
         path, fragment = markdown_links.split_local_destination(target)
         if not path or "\0" in path:
             return None
         trailing = "/" if path.endswith("/") else ""
+        if path.startswith("/"):
+            old_target = posixpath.normpath(path.lstrip("/"))
+            if old_target == ".." or old_target.startswith("../"):
+                return None
+            new_target = mapf(old_target)
+            if new_target == old_target:
+                return None
+            return markdown_links.encode_local_path("/" + new_target + trailing) + fragment
         old_target = resolve_rel(path, old_dir)
         root_target = posixpath.normpath(path)
         exists = lambda p: p in files or any(f.startswith(p.rstrip("/") + "/") for f in files)

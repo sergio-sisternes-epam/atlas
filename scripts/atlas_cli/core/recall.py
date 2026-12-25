@@ -60,8 +60,6 @@ _TRAILING = ".,;:!?"
 _TEXT_TRAILING = _TRAILING + "')"
 _RAW_SUFFIXES = (".raw.md", ".raw.blob")
 _NAME_MAX = 255
-# Context redacted around a snippet window, so a cut never splits a raw spelling.
-_EXCERPT_MARGIN = 1024
 SNIPPET_WIDTH = 160
 # Lexical pre-check of a spelling (see RecallGate._probe).
 _DEAD, _MISSING, _MAYBE, _EXISTS = range(4)
@@ -685,14 +683,12 @@ class RecallGate:
     def excerpt(self, page: str, text: str, start: int, width: int) -> str:
         """About ``text[start:start + width]``, redacted before it is cut.
 
-        A raw spelling cut by a snippet window is no longer recognisable, so
-        the window is redacted with ``_EXCERPT_MARGIN`` of context each side
-        and cut afterwards. When a raw spelling crosses ``start``, the excerpt
-        starts at its ``[redacted]`` marker instead.
+        Redact the complete source so even a spelling that extends far beyond
+        the window is recognised. When a raw spelling crosses ``start``, the
+        common prefix stops where the full-text redaction diverges.
         """
-        low = max(0, start - _EXCERPT_MARGIN)
-        whole = self._redact_value(page, text[low:start + width + _EXCERPT_MARGIN])
-        skip = len(os.path.commonprefix([whole, self._redact_value(page, text[low:start])])) if start > low else 0
+        whole = self._redact_value(page, text)
+        skip = len(os.path.commonprefix([whole, self._redact_value(page, text[:start])])) if start else 0
         return whole[skip:skip + width]
 
     def _redact_value(self, page: str, value: Any, *, relation_context: bool = False) -> Any:
