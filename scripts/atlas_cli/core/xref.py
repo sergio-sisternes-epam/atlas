@@ -82,13 +82,16 @@ def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
     return out
 
 
-def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int, int]]:
+def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int, int]] | None:
     """(device, inode) of raw envelopes, payloads and admission receipts under ``roots``.
 
     Every directory a page walk could reach is inventoried, staging included;
     ``.git``, ``.atlas`` (except receipts) and symlinked directories are pruned.
     Evidence names are inventoried by ``lstat`` first. With ``include_typed``,
     a hard-linked page that matches no evidence name gets one bounded header read.
+    Returns ``None`` when the inventory is incomplete (an unreadable directory
+    or a failed metadata read), so no hard link can be proven safe; a linked
+    page whose header cannot be read is counted as evidence.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
     from .paths import has_symlink_component
@@ -98,23 +101,31 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
 
     ids: set[tuple[int, int]] = set()
     linked: dict[tuple[int, int], tuple[Path, str]] = {}
+    incomplete = False
+
+    def failed(_error: OSError) -> None:
+        nonlocal incomplete
+        incomplete = True
+
     for root in roots:
         version = None
         if include_typed:
             schema, _ = load_schema(root)
             version = schema_version(schema)
-        if not has_symlink_component(root, RECEIPTS_DIR):
-            for folder, _, files in os.walk(root / RECEIPTS_DIR, followlinks=False):
+        receipts = root / RECEIPTS_DIR
+        if not has_symlink_component(root, RECEIPTS_DIR) and os.path.lexists(receipts):
+            for folder, _, files in os.walk(receipts, followlinks=False, onerror=failed):
                 for name in files:
                     if not name.endswith(".receipt.json"):
                         continue
                     try:
                         st = os.lstat(os.path.join(folder, name))
                     except OSError:
+                        incomplete = True
                         continue
                     if stat.S_ISREG(st.st_mode):
                         ids.add((st.st_dev, st.st_ino))
-        for folder, dirs, files in os.walk(root, followlinks=False):
+        for folder, dirs, files in os.walk(root, followlinks=False, onerror=failed):
             dirs[:] = [d for d in dirs if d not in (".git", ".atlas") and not os.path.islink(os.path.join(folder, d))]
             for name in files:
                 if not name.endswith((".raw.md", ".raw.blob", ".md")):
@@ -122,6 +133,7 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
                 try:
                     st = os.lstat(os.path.join(folder, name))
                 except OSError:
+                    incomplete = True
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
@@ -129,6 +141,8 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
                     ids.add((st.st_dev, st.st_ino))
                 elif version is not None and st.st_nlink > 1:
                     linked.setdefault((st.st_dev, st.st_ino), (Path(folder) / name, version))
+    if incomplete:
+        return None
     for key, (path, version) in linked.items():
         if key in ids:
             continue
@@ -136,7 +150,7 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
             if is_raw_type(read_header(path, version)):
                 ids.add(key)
         except (FrontmatterError, OSError, UnicodeError):
-            continue
+            ids.add(key)
     return ids
 
 

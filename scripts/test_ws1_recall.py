@@ -319,6 +319,81 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
                     self.assertEqual(code, 0, data)
                     check(data["hits"], snippets=False)
 
+    def test_ordinary_uris_to_closed_members_are_redacted_without_reads(self):
+        reader_id = "example.org/test-owner/reader"
+        reader = make_store(self.tmp, "reader", atlas_id=reader_id)
+        write(reader, "notes/ok.md", page("Reader ok", body="fine"))
+        excluded = make_store(self.tmp, "excluded", atlas_id="example.org/test-owner/excluded")
+        write(excluded, "notes/secret.md", page("Secret", body="private"))
+        unmounted = self.tmp / "unmounted"
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": reader_id, "path": reader.name},
+            {"id": "example.org/test-owner/excluded", "path": excluded.name, "mesh_member": False},
+            {"id": "example.org/test-owner/unmounted", "path": unmounted.name},
+        ]}))
+        paths = set()
+        for member in ("excluded", "unmounted"):
+            rel = f"notes/{member}.md"
+            paths.add(rel)
+            refs = f"atlas://example.org/test-owner/{member}/notes/secret.md and atlas://{member}/notes/secret.md"
+            write(self.root, rel, page(f"Cites {refs}", body=f"closedneedle cites {refs}.\n"))
+        ok_refs = f"atlas://{reader_id}/notes/ok.md and atlas://reader/notes/ok.md"
+        write(self.root, "notes/open.md", page(f"Cites {ok_refs}", body=f"closedneedle cites {ok_refs}.\n"))
+        paths.add("notes/open.md")
+
+        def check(hits, *, snippets=True):
+            self.assertEqual({h["path"] for h in hits}, paths)
+            for hit in hits:
+                if hit["path"] == "notes/open.md":
+                    if "title" in hit:
+                        self.assertEqual(hit["title"], f"Cites {ok_refs}")
+                    if snippets:
+                        self.assertIn("atlas://reader/notes/ok.md", hit["snippet"])
+                        self.assertNotIn("[redacted]", hit["snippet"])
+                    continue
+                if "title" in hit:
+                    self.assertEqual(hit["title"], "Cites [redacted] and [redacted]")
+                if snippets:
+                    self.assertIn("[redacted] and [redacted]", hit["snippet"])
+                self.assertNotIn("secret.md", json.dumps(hit))
+
+        def check_member(*args, **kwargs):
+            answer = mesh_recall.store_search(*args, **kwargs)
+            if answer.hits:
+                check(answer.hits)
+            return answer
+
+        closed_reads = []
+        real_lstat, real_stat, real_scandir, real_open = os.lstat, os.stat, os.scandir, Path.open
+
+        def record(real):
+            def call(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)):
+                    seen = Path(os.fsdecode(path))
+                    if any(seen != root and seen.is_relative_to(root) for root in (excluded, unmounted)):
+                        closed_reads.append(str(seen))
+                return real(path, *args, **kwargs)
+            return call
+
+        with patch.object(Path, "open", record(real_open)), patch.object(os, "lstat", record(real_lstat)), \
+                patch.object(os, "stat", record(real_stat)), patch.object(os, "scandir", record(real_scandir)), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep_dir(self.tmp) / "tgrep"):
+            for options in ({"engine_override": "grep"}, {"engine_override": "bm25"}, {"profile": "atlas:scan"},
+                            {"profile": "atlas:ranked-graph"}, {"profile": "atlas:tgrep"}):
+                with self.subTest(scope="store", options=options):
+                    result = search.search(self.root, "closedneedle", **options)
+                    self.assertEqual(result.code, 0, result.payload)
+                    check(result.payload["hits"])
+            settings = mesh_recall.resolve_settings(self.root, "mesh")
+            for engine in (None, "grep", "bm25"):
+                with self.subTest(scope="mesh", engine=engine):
+                    data, code = mesh_recall.federate(settings, "closedneedle", engine_override=engine, search=check_member)
+                    self.assertEqual(code, 0, data)
+                    check(data["hits"], snippets=False)
+        # Mesh discovery probes the missing member's contract to report it unmounted.
+        self.assertEqual([seen for seen in closed_reads if seen != str(unmounted / "SCHEMA.json")], [])
+
     def test_mesh_member_raw_paths_hidden_in_plain_text_on_every_backend_and_scope(self):
         reader_id = "example.org/test-owner/reader"
         excluded_id = "example.org/test-owner/excluded"
@@ -802,6 +877,56 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
                     self.assertEqual(result.code, 0, result.payload)
                     self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/visible.md"])
                     self.assertNotIn("notes/payload.md", json.dumps(result.payload))
+
+    def test_incomplete_raw_inventory_excludes_unverified_hard_links(self):
+        os.link(write(self.root, "templates/payload.raw.blob", page("Payload", body="gapneedle hidden evidence\n")),
+                self.root / "notes/leak.md")
+        os.link(write(self.root, "notes/linked.md", page("Linked", body="gapneedle linked text\n")),
+                self.root / "notes/linked-copy.md")
+        write(self.root, "notes/visible.md", page("Visible", body="gapneedle ordinary text\n"))
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+        ]}))
+        real_walk, real_lstat = os.walk, os.lstat
+
+        def hide_templates(top, *args, onerror=None, **kwargs):
+            for folder, dirs, files in real_walk(top, *args, onerror=onerror, **kwargs):
+                yield folder, dirs, files
+                if "templates" in dirs:
+                    dirs.remove("templates")
+                    if onerror is not None:
+                        onerror(PermissionError(13, "denied", os.path.join(folder, "templates")))
+
+        def fail_blob_lstat(path, *args, **kwargs):
+            if os.fsdecode(path).endswith(".raw.blob"):
+                raise PermissionError(13, "denied", path)
+            return real_lstat(path, *args, **kwargs)
+
+        class FakeOs:
+            def __init__(self, **overrides):
+                self.__dict__.update(overrides)
+
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+        def recalled():
+            result = search.search(self.root, "gapneedle", engine_override="grep")
+            self.assertEqual(result.code, 0, result.payload)
+            self.assertNotIn("hidden evidence", json.dumps(result.payload))
+            return sorted(h["path"] for h in result.payload["hits"])
+
+        self.assertEqual(recalled(), ["notes/linked-copy.md", "notes/linked.md", "notes/visible.md"])
+        for name, fake in (("walk", FakeOs(walk=hide_templates)), ("lstat", FakeOs(lstat=fail_blob_lstat))):
+            with self.subTest(failure=name), patch.object(xref, "os", fake):
+                self.assertIsNone(xref._raw_inodes([self.root], include_typed=True))
+                self.assertEqual(recalled(), ["notes/visible.md"])
+                settings = mesh_recall.resolve_settings(self.root, "mesh")
+                data, code = mesh_recall.federate(settings, "gapneedle", engine_override="grep")
+                self.assertEqual(code, 0, data)
+                self.assertEqual([h["path"] for h in data["hits"]], ["notes/visible.md"])
+                optimisable = {p.relative_to(self.root).as_posix() for p in _all_md(self.root, "2.0")}
+                self.assertIn("notes/visible.md", optimisable)
+                self.assertFalse({"notes/leak.md", "notes/linked.md", "notes/linked-copy.md"} & optimisable)
 
     def test_receipt_hard_links_are_excluded_before_page_reads(self):
         member_id = "example.org/test-owner/reader"

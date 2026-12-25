@@ -358,11 +358,12 @@ class RecallGate:
                     if mesh_scope.repo_name(member.atlas_id).casefold() == name.casefold()
                 ]
                 rel = decoded
-            return (
-                len(matches) == 1
-                and matches[0].status == mesh_scope.STATUS_OK
-                and self._raw_file_reference(matches[0].root, rel, strict=True, spelled=spelled)
-            )
+            if len(matches) != 1:
+                return False
+            if matches[0].status != mesh_scope.STATUS_OK:
+                # A known closed member cannot be inspected; never name its files.
+                return True
+            return self._raw_file_reference(matches[0].root, rel, strict=True, spelled=spelled)
         except (mesh_scope.MeshScopeError, OSError, RuntimeError, ValueError):
             return False
 
