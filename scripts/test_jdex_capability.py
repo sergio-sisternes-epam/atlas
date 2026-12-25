@@ -19,6 +19,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -180,6 +181,47 @@ class DecisionTable(PolicyCase):
         self.assertEqual(jd, ["JDEX-REQUIRED"])
         write(xdg, "atlas/fleet-policy.binding.json", json.dumps({"source": pol, "digest": "sha256:" + "0" * 64}))
         self.assertEqual(self.decide(self.root, None, JUST_BEFORE, env={"XDG_CONFIG_HOME": str(xdg)})[1], ["JDEX-POLICY-UNKNOWN"])
+
+    def test_unsafe_host_bindings_are_policy_unknown(self) -> None:
+        policy = self.policy(policy_doc([entry("unmanaged")]))
+        digest = "sha256:" + hashlib.sha256(Path(policy).read_bytes()).hexdigest()
+        contents = json.dumps({"source": policy, "digest": digest})
+        xdg = self.tmp / "xdg"
+        host = xdg / "atlas" / fleet_policy.BINDING_NAME
+        host.parent.mkdir(parents=True)
+        env = {"XDG_CONFIG_HOME": str(xdg)}
+        args = (self.root, None, AT_ENFORCEMENT, "--fleet-compliance")
+
+        local = write(self.root, "binding.json", contents)
+        host.symlink_to(local)
+        for case in ("symlink", "dangling", "group writable", "world writable", "hard link"):
+            with self.subTest(case=case):
+                if case == "dangling":
+                    local.unlink()
+                elif case == "group writable":
+                    host.unlink()
+                    host.write_text(contents)
+                    host.chmod(0o664)
+                elif case == "world writable":
+                    host.chmod(0o646)
+                elif case == "hard link":
+                    host.chmod(0o600)
+                    os.link(host, local)
+                code, findings, data = self.decide(*args, env=env)
+                self.assertEqual((code, findings), (2, ["JDEX-POLICY-UNKNOWN"]))
+                self.assertEqual(data["policy"]["classification"], "unknown")
+
+        local.unlink()
+        self.assertEqual(self.decide(*args, env=env)[2]["policy"]["classification"], "unmanaged")
+        info = host.lstat()
+        foreign = SimpleNamespace(st_uid=os.geteuid() + 1, st_mode=info.st_mode, st_nlink=info.st_nlink)
+        lstat = Path.lstat
+        with patch.dict(os.environ, env), patch.object(
+            Path, "lstat", lambda path: foreign if path == host else lstat(path)
+        ), patch.object(fleet_policy, "_load_source", side_effect=AssertionError("unsafe binding was used")):
+            state = fleet_policy.load_state(STORE_ID, None, self.root, fleet_policy.parse_instant(AT_ENFORCEMENT))
+        self.assertIsNotNone(state.unknown_reason)
+        self.assertEqual(state.block()["classification"], "unknown")
 
     def test_regression_and_rollback_neutralisation(self) -> None:
         mid = "01JFR2V3K0A1B2C3D4E5F6G7H8"

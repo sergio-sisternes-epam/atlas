@@ -197,6 +197,7 @@ class EvidenceTrust(TmpCase):
         self.assertFalse((self.root / cap["envelope"]).exists())
         self.assertEqual(status(self.root), "")
         derived_page(self.root, "notes/other.md", orphan["envelope"], orphan["content_hash"])
+        git(self.root, "add", "--", "notes/other.md")
         code, data = atlas_json(*args)
         self.assertEqual(code, 0, data)
         self.assertEqual(data["handoff"]["state"], "staged")

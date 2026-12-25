@@ -333,6 +333,10 @@ class RecallGate:
 
     def _classify_uri(self, uri: str, *, spelled: bool) -> bool:
         uri = uri.split("#", 1)[0].split("?", 1)[0].rstrip(_TRAILING)
+        name, _, raw_path = uri.removeprefix("atlas://").partition("/")
+        decoded = mesh_scope.decode_path(raw_path)
+        if decoded.casefold().endswith(_RAW_SUFFIXES) and (not spelled or not any(c.isspace() for c in uri)):
+            return True
         hosts = mesh_scope.mesh_hosts(member.atlas_id for member in self.members)
         try:
             if mesh_scope.is_canonical_host(uri, hosts):
@@ -342,12 +346,11 @@ class RecallGate:
                     return self._raw_file_reference(self.root, rel, spelled=spelled)
                 matches = [member for member in self.members if member.atlas_id == key]
             else:
-                name, _, raw_path = uri.removeprefix("atlas://").partition("/")
                 matches = [
                     member for member in self.members
                     if mesh_scope.repo_name(member.atlas_id).casefold() == name.casefold()
                 ]
-                rel = mesh_scope.decode_path(raw_path)
+                rel = decoded
             return (
                 len(matches) == 1
                 and matches[0].status == mesh_scope.STATUS_OK

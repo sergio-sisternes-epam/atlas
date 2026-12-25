@@ -82,15 +82,16 @@ def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
 
 
 def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
-    """(device, inode) of every raw envelope and payload under ``roots``.
+    """(device, inode) of raw envelopes, payloads and admission receipts under ``roots``.
 
     Every directory a page walk could reach is inventoried, staging included;
-    only ``.git``, ``.atlas`` and symlinked directories are pruned. Raw file
-    names are inventoried by ``lstat`` first, so a hard link to an envelope or
-    payload is never opened; only a hard-linked page that matches no raw name
-    gets a bounded header read, once per inode.
+    ``.git``, ``.atlas`` (except receipts) and symlinked directories are pruned.
+    Evidence names are inventoried by ``lstat`` first, so only a hard-linked
+    page that matches no evidence name gets a bounded header read, once per inode.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
+    from .paths import has_symlink_component
+    from .raw import RECEIPTS_DIR
     from .recall_config import schema_version
     from .schema import load_schema
 
@@ -99,6 +100,17 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
     for root in roots:
         schema, _ = load_schema(root)
         version = schema_version(schema)
+        if not has_symlink_component(root, RECEIPTS_DIR):
+            for folder, _, files in os.walk(root / RECEIPTS_DIR, followlinks=False):
+                for name in files:
+                    if not name.endswith(".receipt.json"):
+                        continue
+                    try:
+                        st = os.lstat(os.path.join(folder, name))
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        ids.add((st.st_dev, st.st_ino))
         for folder, dirs, files in os.walk(root, followlinks=False):
             dirs[:] = [d for d in dirs if d not in (".git", ".atlas") and not os.path.islink(os.path.join(folder, d))]
             for name in files:
@@ -126,7 +138,7 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
 
 
 class RawCaptures:
-    """Raw envelopes and payloads under some store roots, inventoried once on first use."""
+    """Evidence inodes under some store roots, inventoried once on first use."""
 
     def __init__(self, roots: Callable[[], Iterable[Path]]):
         self._roots = roots
@@ -153,11 +165,10 @@ def refs_in(
 
     Staging (default and configured) and ingest workspaces hold unpublished
     drafts, so they are pruned unread. Raw captures and their aliases (the
-    ``.raw.md`` suffix, a ``type: raw`` header in any spelling, or a hard link
-    to a raw envelope or payload in ``raw_captures``) are evidence, not
-    references: a bounded header read classifies each page before its body is
-    read. In strict mode an unreadable page invalidates the scan. ``raw_captures`` defaults to
-    this store and its mounted mesh members.
+    ``.raw.md`` suffix, a ``type: raw`` header in any spelling, or an inode in
+    ``raw_captures``) are not references. A bounded header read classifies each
+    page before its body is read. In strict mode an unreadable page invalidates
+    the scan. ``raw_captures`` defaults to this store and its mounted mesh members.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
     from .mesh_scope import decode_path, is_restricted

@@ -30,6 +30,7 @@ from .capabilities import (
     effective,
     finding,
 )
+from .deployment import trusted_file
 from .migration_history import validated_rollbacks
 from .paths import has_symlink_component, join_under
 
@@ -129,7 +130,7 @@ class PolicyState:
         }
 
 
-def resolve_binding(flag: str | None) -> Binding | None:
+def resolve_binding(flag: str | None, project: Path) -> Binding | None:
     if flag:
         return Binding("flag", flag)
     env = os.environ.get(ENV_VAR, "").strip()
@@ -137,18 +138,25 @@ def resolve_binding(flag: str | None) -> Binding | None:
         return Binding("env", env)
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     host = Path(xdg) / "atlas" / BINDING_NAME
-    if host.is_file():
-        try:
-            data = json.loads(host.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return Binding("host", str(host), digest="unreadable-binding")
-        if (
-            isinstance(data, dict) and isinstance(data.get("source"), str) and data["source"].strip()
-            and ("digest" not in data or (isinstance(data["digest"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", data["digest"])))
-        ):
-            return Binding("host", data["source"], data.get("digest"))
-        return Binding("host", str(host), digest="unreadable-binding")
-    return None
+    unreadable = Binding("host", str(host), digest="unreadable-binding")
+    try:
+        info = host.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return unreadable
+    try:
+        if info.st_nlink != 1:
+            return unreadable
+        data = json.loads(trusted_file(host, project).read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return unreadable
+    if (
+        isinstance(data, dict) and isinstance(data.get("source"), str) and data["source"].strip()
+        and ("digest" not in data or (isinstance(data["digest"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", data["digest"])))
+    ):
+        return Binding("host", data["source"], data.get("digest"))
+    return unreadable
 
 
 def _load_document(source: str, project: Path | None) -> tuple[bytes, dict[str, Any]]:
@@ -549,7 +557,7 @@ def load_state(
     write_cache: bool = True,
 ) -> PolicyState:
     """Read a binding; dry runs, recall and injected CLI clocks pass write_cache=False."""
-    binding = resolve_binding(flag)
+    binding = resolve_binding(flag, project)
     state = PolicyState(binding)
     if binding is None:
         # Product default unless a cached policy declares a complete namespace for this id.

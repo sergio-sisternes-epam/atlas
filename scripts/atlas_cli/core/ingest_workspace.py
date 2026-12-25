@@ -8,6 +8,8 @@ import os
 import shutil
 import stat
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import gitcmd
@@ -83,6 +85,18 @@ def checkout(root: Path, workspace: Path) -> Path:
     if gitcmd.git_dir(candidate) != candidate / ".git":
         raise ValueError("private ingest checkout is not isolated")
     return candidate
+
+
+@contextmanager
+def index_checkout(candidate: Path, workspace: Path) -> Iterator[Path]:
+    """Check out only the proposed tree while retaining Git history and LFS objects."""
+    tree = gitcmd.out(candidate, "write-tree")
+    with tempfile.TemporaryDirectory(prefix="index-", dir=workspace) as directory:
+        root = Path(directory)
+        (root / ".git").write_text(f"gitdir: {candidate / '.git'}\n", encoding="utf-8")
+        gitcmd.git(root, "restore", "--worktree", f"--source={tree}", "--ignore-skip-worktree-bits",
+                   "--no-recurse-submodules", "--", ".")
+        yield root
 
 
 def exchange(root: Path, candidate: Path) -> None:

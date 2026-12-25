@@ -227,9 +227,9 @@ def rel(root: Path, path: Path) -> str:
 def store_raw_captures(root: Path):
     """Raw inode inventory for a store-scope walk of ``root``, built on first use.
 
-    Covers every directory of ``root`` (``templates`` and staging included)
-    and the raw captures of permitted mesh members, by ``lstat`` and bounded
-    header reads only. Excluded, unmounted and invalid members are never read.
+    Covers raw captures and admission receipts in ``root`` and permitted mesh
+    members, by ``lstat`` and bounded header reads only. Excluded, unmounted
+    and invalid members are never read.
     """
     from .xref import IncompleteScan, RawCaptures, members
 
@@ -244,7 +244,7 @@ def store_raw_captures(root: Path):
 
 
 def raw_alias(root: Path, path: Path, captures=None) -> bool:
-    """Symlink and hard-link spellings of raw files are not concepts.
+    """Symlink and hard-link spellings of evidence files are not concepts.
 
     ``captures`` (an ``xref.RawCaptures``) lets one walk share an inventory;
     by default store scope inventories ``root`` and its permitted mesh members.

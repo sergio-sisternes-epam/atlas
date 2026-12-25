@@ -9,10 +9,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from atlas_cli.commands import search, validate
-from atlas_cli.core import eligibility, mesh_recall, mesh_scope, projection, recall_index
+from atlas_cli.core import eligibility, mesh_recall, mesh_scope, projection, recall_index, xref
 from atlas_cli.core.drivers import tgrep
 from atlas_cli.core.frontmatter import FrontmatterError, read_header, split_fm_v2
+from atlas_cli.core.paths import raw_alias
 from atlas_cli.core.recall import RecallGate
+from atlas_optimise import _all_md
 from test_jdex_capability import entry, policy_doc
 from v015_testlib import TmpCase, atlas_json, contract, fake_tgrep_dir, make_store, page, write
 
@@ -263,6 +265,58 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
                 self.assertNotIn("hidden.md", json.dumps(data))
                 raw_data, code = mesh_recall.federate(settings, "rawsentinel", engine_override=engine, include_archived=archived)
                 self.assertEqual((code, raw_data["hits"]), (0, []))
+
+    def test_explicit_raw_uris_do_not_require_an_available_member(self):
+        excluded = make_store(self.tmp, "excluded", atlas_id="example.org/test-owner/excluded")
+        unmounted = self.tmp / "unmounted"
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": "example.org/test-owner/excluded", "path": excluded.name, "mesh_member": False},
+            {"id": "example.org/test-owner/unmounted", "path": unmounted.name},
+        ]}))
+        paths = set()
+        for member in ("excluded", "unmounted", "missing"):
+            rel = f"notes/{member}.md"
+            paths.add(rel)
+            refs = (f"atlas://example.org/test-owner/{member}/notes/capture%2eraw.md and "
+                    f"atlas://{member}/notes/data.RAW%2eBLOB#fragment")
+            write(self.root, rel, page(f"Cites {refs}", body=f"urineedle cites {refs}.\n"))
+
+        def check(hits, *, snippets=True):
+            self.assertEqual({h["path"] for h in hits}, paths)
+            for hit in hits:
+                if "title" in hit:
+                    self.assertEqual(hit["title"], "Cites [redacted] and [redacted]")
+                if snippets:
+                    self.assertIn("[redacted] and [redacted]", hit["snippet"])
+                self.assertNotIn("capture%2e", json.dumps(hit))
+                self.assertNotIn("data.RAW", json.dumps(hit))
+
+        def check_member(*args, **kwargs):
+            answer = mesh_recall.store_search(*args, **kwargs)
+            check(answer.hits)
+            return answer
+
+        original = Path.open
+
+        def open_page(path, *args, **kwargs):
+            self.assertFalse(path.is_relative_to(excluded) or path.is_relative_to(unmounted), path)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_page), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep_dir(self.tmp) / "tgrep"):
+            for options in ({"engine_override": "grep"}, {"engine_override": "bm25"}, {"profile": "atlas:scan"},
+                            {"profile": "atlas:ranked-graph"}, {"profile": "atlas:tgrep"}):
+                with self.subTest(scope="store", options=options):
+                    result = search.search(self.root, "urineedle", **options)
+                    self.assertEqual(result.code, 0, result.payload)
+                    check(result.payload["hits"])
+            settings = mesh_recall.resolve_settings(self.root, "mesh")
+            for engine in (None, "grep", "bm25"):
+                with self.subTest(scope="mesh", engine=engine):
+                    data, code = mesh_recall.federate(settings, "urineedle", engine_override=engine, search=check_member)
+                    self.assertEqual(code, 0, data)
+                    check(data["hits"], snippets=False)
 
     def test_mesh_member_raw_paths_hidden_in_plain_text_on_every_backend_and_scope(self):
         reader_id = "example.org/test-owner/reader"
@@ -623,6 +677,47 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
             code, data = atlas_json("recall", "run", "aliassentinel", "--root", str(self.root), "--scope", scope)
             self.assertEqual(code, 0, data)
             self.assertEqual([h["path"] for h in data["hits"]], ["notes/visible.md"])
+
+    def test_receipt_hard_links_are_excluded_before_page_reads(self):
+        member_id = "example.org/test-owner/reader"
+        member = make_store(self.tmp, "reader", atlas_id=member_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": member_id, "path": member.name},
+        ]}))
+        evidence = set()
+        aliases = []
+        for store in (self.root, member):
+            receipt = write(store, ".atlas/receipts/2026/01JFR2V3K0A1B2C3D4E5F6G7H8.receipt.json",
+                            json.dumps({"note": "receiptneedle atlas://example.org/test-owner/unmounted/notes/test.md"}))
+            alias = self.root / f"notes/{store.name}-receipt.md"
+            os.link(receipt, alias)
+            aliases.append(alias)
+            evidence.update((receipt, alias))
+        visible = write(self.root, "notes/visible.md", page("Visible", body="receiptneedle ordinary text\n"))
+        original = Path.open
+
+        def open_page(path, *args, **kwargs):
+            self.assertNotIn(path, evidence)
+            return original(path, *args, **kwargs)
+
+        settings = mesh_recall.resolve_settings(self.root, "mesh")
+        with patch.object(Path, "open", open_page):
+            for alias in aliases:
+                self.assertTrue(raw_alias(self.root, alias))
+            self.assertEqual(xref.refs_in(self.root, self.schema["atlas_id"]), [])
+            self.assertEqual(validate._unknown_atlas_uri_warnings(self.root), [])
+            optimisable = _all_md(self.root, "2.0")
+            self.assertIn(visible, optimisable)
+            self.assertTrue(evidence.isdisjoint(optimisable))
+            for engine in (None, "grep", "bm25"):
+                with self.subTest(engine=engine):
+                    result = search.search(self.root, "receiptneedle", engine_override=engine)
+                    self.assertEqual(result.code, 0, result.payload)
+                    self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/visible.md"])
+                    data, code = mesh_recall.federate(settings, "receiptneedle", engine_override=engine)
+                    self.assertEqual(code, 0, data)
+                    self.assertEqual([h["path"] for h in data["hits"]], ["notes/visible.md"])
 
     def test_tgrep_retry_recovers_after_a_query_killed_with_its_corpus(self):
         import signal

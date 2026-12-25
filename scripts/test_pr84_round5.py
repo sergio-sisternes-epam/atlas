@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -19,6 +20,7 @@ from v015_testlib import (
     atlas_json,
     commit_all,
     contract,
+    derived_page,
     git,
     jdex_tree,
     make_store,
@@ -166,12 +168,44 @@ def test_ingest_tracks_reused_untracked_and_ignored_memory(tmp_path):
         assert "notes/reused-memory.md" in git(root, "ls-files").splitlines()
         commit_all(root, "publish complete ingest chain")
         clean = case / "clean-checkout"
-        import subprocess
 
         subprocess.run(["git", "clone", "-q", str(root), str(clean)], check=True)
         with synthetic_host():
             code, compiled = atlas_json("compile", "--root", str(clean))
         assert code == 0, compiled["critical"]
+
+
+def test_ingest_no_commit_checks_provenance_in_the_index(tmp_path):
+    root = make_store(tmp_path, raw=True, schema_version="2.0")
+    existing = synthetic_capture(root, "notes", "existing", b"existing evidence\n")
+    git(root, "add", "--", existing["envelope"], existing["receipt"])
+    memory = "notes/existing-memory.md"
+    derived_page(root, memory, existing["envelope"], existing["content_hash"])
+    git(root, "add", "-N", "--", memory)
+    pending = write(root, "unrelated.txt", "not part of the handoff\n")
+    bundle = _bundle(tmp_path)
+    incoming = synthetic_capture(bundle, "notes", "incoming", b"incoming evidence\n")
+    args = ("ingest", "--root", str(root), "--bundle", str(bundle), "--no-commit")
+    before = git(root, "write-tree")
+
+    code, result = atlas_json(*args)
+    assert code == 4 and result["code"] == "RAW-ORPHAN", result
+    assert git(root, "write-tree") == before
+    assert (root / memory).is_file() and not (root / incoming["envelope"]).exists()
+
+    git(root, "add", "--", memory)
+    # Valid staged provenance must still count when its worktree copy differs.
+    draft = page("Work in progress")
+    write(root, memory, draft)
+    code, result = atlas_json(*args)
+    assert code == 0 and result["handoff"]["state"] == "staged", result
+    assert (root / memory).read_text() == draft and pending.is_file()
+    git(root, "commit", "-qm", "publish only the staged tree")
+    clean = tmp_path / "clean-checkout"
+    subprocess.run(["git", "clone", "-q", str(root), str(clean)], check=True)
+    assert not (clean / pending.name).exists() and (clean / memory).read_text() != draft
+    code, compiled = atlas_json("compile", "--root", str(clean))
+    assert code == 0 and not any(f["id"] == "RAW-ORPHAN" for f in compiled["warnings"]), compiled
 
 
 def test_move_rewrites_flow_style_relations(tmp_path):

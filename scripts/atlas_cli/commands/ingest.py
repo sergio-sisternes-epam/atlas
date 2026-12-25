@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +89,7 @@ def _require_signature(root: Path, data: dict[str, Any], requested: str | None) 
         raise IngestError(4, code, msg)
 
 
-def _preflight(root: Path) -> dict[str, Any]:
+def _ingest_schema(root: Path) -> dict[str, Any]:
     schema, err = load_schema(root)
     if schema is None:
         raise IngestError(3, "schema_present", err or "missing contract")
@@ -103,7 +103,11 @@ def _preflight(root: Path) -> dict[str, Any]:
         raise IngestError(3, issues[0]["id"], issues[0]["msg"])
     if merged.get("capabilities") != schema.get("capabilities"):
         raise IngestError(3, "schema_v2", "an overlay cannot change raw admission capabilities")
-    schema = merged
+    return merged
+
+
+def _preflight(root: Path) -> dict[str, Any]:
+    schema = _ingest_schema(root)
     caps = effective(schema)["raw"]
     if not caps["enabled"]:
         raise IngestError(3, "RAW-CAPABILITY-DISABLED", "capabilities.raw.enabled is false; raw ingestion is refused")
@@ -710,21 +714,14 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             if paths:
                 gitcmd.git(candidate, "add", "-f", "--", *paths)
             progress("index")
-            installed, errors = raw.load_receipts(candidate)
-            if errors or installed.get(str(receipt_data["receipt_id"])) != rec:
-                raise IngestError(4, "ADM-RECEIPT-MISMATCH", "admitted receipt changed during ingest")
-            # Untracked drafts are not part of the proposed publication.
-            drafts = candidate / staging
-            if (o["no_commit"] and drafts.is_dir() and not has_symlink_component(candidate, str(staging))
-                    and not gitcmd.out(candidate, "ls-files", "--", str(staging))):
-                private_drafts = Path(tempfile.mkdtemp(dir=workspace)) / "drafts"
-                drafts.rename(private_drafts)
-            else:
-                private_drafts = None
-            with mesh_context(candidate, r):
-                _graph_gate(candidate, schema, chain)
-            if private_drafts:
-                private_drafts.rename(drafts)
+            validation_checkout = (
+                ingest_workspace.index_checkout(candidate, workspace) if o["no_commit"] else nullcontext(candidate)
+            )
+            with validation_checkout as proposed, mesh_context(proposed, r):
+                installed, errors = raw.load_receipts(proposed)
+                if errors or installed.get(str(receipt_data["receipt_id"])) != rec:
+                    raise IngestError(4, "ADM-RECEIPT-MISMATCH", "admitted receipt changed during ingest")
+                _graph_gate(proposed, _ingest_schema(proposed) if o["no_commit"] else schema, chain)
             progress("validated")
             staged = gitcmd.git(candidate, "diff", "--cached", "--quiet", check=False)
             if staged.returncode not in (0, 1):
