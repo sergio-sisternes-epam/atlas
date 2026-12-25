@@ -138,7 +138,11 @@ def _raw_inodes(
             schema, _ = load_schema(root)
             version = schema_version(schema)
         receipts = root / RECEIPTS_DIR
-        if not has_symlink_component(root, RECEIPTS_DIR) and os.path.lexists(receipts):
+        if (
+            not forbidden_path(receipts)
+            and not has_symlink_component(root, RECEIPTS_DIR)
+            and os.path.lexists(receipts)
+        ):
             for folder, dirs, files in os.walk(receipts, followlinks=False, onerror=failed):
                 dirs[:] = [
                     name for name in dirs
