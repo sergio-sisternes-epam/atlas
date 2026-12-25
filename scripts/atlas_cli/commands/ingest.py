@@ -32,7 +32,7 @@ from ..core import capabilities, fleet_policy, gitcmd, provenance, raw, receipts
 from ..core.capabilities import effective, finding
 from ..core.deployment import deployment, trusted_command
 from ..core.overlay import merge_overlays
-from ..core.paths import has_symlink_component, iter_concept_md, join_under, regular_file, store_root
+from ..core.paths import INGEST_WORKSPACE_PREFIX, has_symlink_component, iter_concept_md, join_under, regular_file, store_root
 from ..core.schema import compute_stamp_shape, contract_filename, load_schema, staging_dir_name
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
@@ -442,7 +442,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         if dirty and not o["no_commit"]:
             raise IngestError(3, "dirty", f"working tree is not clean ({len(dirty)} paths); commit or use --no-commit")
 
-    workspace = Path(tempfile.mkdtemp(prefix=".atlas-ingest-", dir=r.resolve().parent))
+    workspace = Path(tempfile.mkdtemp(prefix=INGEST_WORKSPACE_PREFIX, dir=r.resolve().parent))
     keep_workspace = False
     try:
         if o["bundle"]:

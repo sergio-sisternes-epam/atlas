@@ -10,6 +10,12 @@
   trusted receipt signatures, store-specific access and bounded passage reads.
 - Recall excludes raw evidence before indexing or searching (FTS5, tgrep,
   scan and nanograph), including raw pages without the expected suffix.
+- SCHEMA 1.x pages keep legacy frontmatter parsing (`title: Retry: policy`
+  stays a string); a YAML spelling of `type: raw` or `sensitivity: restricted`
+  still classifies the page.
+- Cross-store `atlas://` checks (`LINK-INTO-INBOX`, moves and JDex migration)
+  ignore staging drafts (default and configured), ingest workspaces and raw
+  captures, including `type: raw` pages and hard links to raw files.
 - Added the JDex capability: `capabilities.jdex`, `JDEX-*` diagnostics, Wave 3
   enforcement at 2027-06-01T00:00:00+02:00, and new-store B18 from 2027-02-12.
 - Added transactional `atlas mv` with `.atlas/redirects.yaml`.

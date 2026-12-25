@@ -9,8 +9,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from atlas_cli.commands import search, validate
-from atlas_cli.core import eligibility, projection, recall_index
+from atlas_cli.core import eligibility, mesh_scope, projection, recall_index
 from atlas_cli.core.drivers import tgrep
+from atlas_cli.core.frontmatter import FrontmatterError, read_header, split_fm_v2
 from test_jdex_capability import entry, policy_doc
 from v015_testlib import TmpCase, atlas_json, contract, make_store, page, write
 
@@ -175,6 +176,120 @@ class RecallAccess(TmpCase):
         self.assertEqual(code, 2, result)
         self.assertIn("recall_index", [finding["id"] for finding in result["critical"]])
         self.assertIsNone(result["eligibility"])
+
+
+class LegacyFrontmatterRecall(TmpCase):
+    """SCHEMA 1.x keeps legacy field parsing; YAML spellings still cannot disguise raw."""
+
+    DISGUISED = {
+        "notes/quoted.md": '---\ntitle: Retry: policy\ntype: "raw"  # evidence\n---\n\nretrysentinel\n',
+        "notes/folded.md": "---\ntitle: Retry: policy\ntype: >-\n  raw\n---\n\nretrysentinel\n",
+        "notes/explicit.md": "---\ntitle: Retry: policy\n? type\n: raw\n---\n\nretrysentinel\n",
+        "notes/duplicate.md": "---\ntype: memory\ntype: raw\n---\n\nretrysentinel\n",
+        "notes/legacy.md": "---\ntype:raw\ntitle: Retry: policy\n---\n\nretrysentinel\n",
+        "notes/indented.md": "---\n  title: Retry: policy\n  type: raw\n---\n\nretrysentinel\n",
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.root = make_store(self.tmp)
+        self.schema = contract(self.root)
+        self.assertEqual(self.schema["schema_version"], "1.0")
+        self.retry = write(self.root, "notes/retry.md", page("Retry: policy", body="Retrysentinel documents the synthetic retry policy for deterministic recall tests.\n"))
+        for rel, text in self.DISGUISED.items():
+            write(self.root, rel, text)
+
+    def test_colon_value_is_recalled_by_every_backend(self):
+        root = self.root
+        manifest = eligibility.compute(root, self.schema)
+        self.assertIn("notes/retry.md", manifest["default"])
+        self.assertTrue(set(self.DISGUISED).isdisjoint(manifest["default"] + manifest["historical_extra"]))
+        self.assertEqual(manifest["excluded_counts"]["raw"], len(self.DISGUISED))
+        for engine in ("grep", "bm25"):
+            result = search.search(root, "retrysentinel", engine_override=engine)
+            self.assertEqual(result.code, 0, result.payload)
+            self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/retry.md"])
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.return_value = [{"path": "notes/retry.md", "score": 1}]
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver):
+            result = search.search(root, "retrysentinel", engine_override="nanograph")
+        self.assertEqual(result.code, 0, result.payload)
+        self.assertEqual(result.payload["engine_used"], "nanograph")
+        self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/retry.md"])
+        source = driver.bm25_search.call_args.kwargs["source"]
+        titles = {p.path: p.meta.get("title") for p in source["pages"]}
+        self.assertEqual(titles.get("notes/retry.md"), "Retry: policy")
+        self.assertTrue(set(self.DISGUISED).isdisjoint(titles))
+        code, data = atlas_json("recall", "run", "retrysentinel", "--root", str(root), "--engine", "grep")
+        self.assertEqual(code, 0, data)
+        self.assertEqual([h["path"] for h in data["hits"]], ["notes/retry.md"])
+
+    def test_v1_header_read_stays_bounded(self):
+        typed = self.root / "notes/quoted.md"
+        header = typed.read_bytes().split(b"\n---\n", 1)[0] + b"\n---\n"
+        reads = []
+        original = Path.open
+
+        def tracked(path, *args, **kwargs):
+            stream = original(path, *args, **kwargs)
+            if path in (typed, self.retry):
+                self.assertEqual((args[0], kwargs.get("buffering")), ("rb", 0))
+                close = stream.close
+
+                def record():
+                    if not stream.closed:
+                        reads.append((path, stream.tell()))
+                    close()
+                stream.close = record
+            return stream
+
+        with patch.object(Path, "open", tracked):
+            eligibility.compute(self.root, self.schema)
+        self.assertEqual(sorted(reads), sorted([(typed, len(header)), (self.retry, self.retry.read_bytes().index(b"\n---\n") + 5)]))
+
+    def test_unreadable_classifying_field_fails_closed(self):
+        write(self.root, "notes/alias.md", "---\nlabel: &kind raw\ntype: *kind\ntitle: Retry: policy\n---\n\nretrysentinel\n")
+        result = search.search(self.root, "retrysentinel", engine_override="grep")
+        self.assertEqual(result.code, 2, result.payload)
+        self.assertEqual(result.payload["code"], "eligibility_unavailable")
+
+    def test_v1_header_reads_legacy_values_and_conservative_classification(self):
+        cases = {
+            "---\ntype:memory\ntitle: Retry: policy\n---\n": {"type": "memory", "title": "Retry: policy"},
+            "---\ntitle: Retry: policy\nsensitivity: 'restricted' # mesh\n---\n": {"title": "Retry: policy", "sensitivity": "restricted"},
+            "---\n  title: Retry: policy\n  sensitivity: restricted\n---\n": {"sensitivity": "restricted"},
+            "---\ntitle: Retry: policy\rsensitivity: \"restricted\" # mesh\n---\n": {"title": "Retry: policy", "sensitivity": "restricted"},
+            "---\ntype: memory\nstatus: superseded # replaced by notes/alpha.md\n---\n": {"type": "memory", "status": "superseded"},
+        }
+        target = self.root / "notes/case.md"
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                target.write_text(text + "\nbody\n", encoding="utf-8", newline="")
+                self.assertEqual({k: v for k, v in read_header(target).items() if k in expected}, expected)
+        deep = "nested: " + "[" * 700 + "]" * 700
+        with self.assertRaisesRegex(FrontmatterError, "nesting"):
+            split_fm_v2(f"---\n{deep}\n---\n")
+        target.write_text(f"---\ntitle: Retry: policy\n{deep}\n---\n", encoding="utf-8")
+        self.assertEqual(read_header(target)["title"], "Retry: policy")
+        target.write_text("---\n{\nanchor: &sample hello,\ntype: raw,\ncopy: *sample\n}\n---\n", encoding="utf-8")
+        with self.assertRaises(FrontmatterError):
+            read_header(target)
+
+    def test_disguised_restricted_v1_page_is_withheld_from_every_mesh_engine(self):
+        write(self.root, "notes/secret.md", page("Retry: policy", "sensitivity: restricted # mesh\n", body="Meshsentinel lives only in a restricted synthetic page for this test.\n"))
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.return_value = [{"path": "notes/secret.md", "score": 1}]
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver):
+            for engine in ("grep", "bm25", "nanograph"):
+                with self.subTest(engine=engine):
+                    withheld = search.search(self.root, "meshsentinel", engine_override=engine, withhold=mesh_scope.is_restricted)
+                    self.assertEqual((withheld.code, withheld.payload["hits"]), (0, []), withheld.payload)
+                    store = search.search(self.root, "meshsentinel", engine_override=engine)
+                    self.assertEqual([h["path"] for h in store.payload["hits"]], ["notes/secret.md"], store.payload)
 
 
 if __name__ == "__main__":

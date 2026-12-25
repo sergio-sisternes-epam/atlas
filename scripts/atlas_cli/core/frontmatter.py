@@ -9,6 +9,13 @@ from .paths import is_symlink_entry, note_skipped_symlink, skipping_symlinks
 MAX_FRONTMATTER_BYTES = 1_000_000
 MAX_YAML_EVENTS = 20_000
 MAX_YAML_DEPTH = 32
+# Fields that decide what a reader may see. SCHEMA 1.x pages keep the legacy
+# parser for every field, but a YAML reading of these must not be weaker.
+CLASSIFYING_KEYS = ("type", "sensitivity")
+LIFECYCLE_KEYS = ("kva", "status")
+# A legacy key with no YAML quoting, escapes or indicators: its YAML key is
+# the same text, so it cannot spell a classifying key.
+_LEGACY_PLAIN_KEY = re.compile(r"^\w[^\"'\\#{}\[\]&*!|>%@`,?]*$")
 
 LINK_MD = re.compile(r"\[([^\]]*)\]\([^)]+\)")
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
@@ -129,6 +136,16 @@ def split_fm_v2(text: str) -> tuple[dict, str]:
         return {}, text
     block = text[3:end].strip("\n")
     body = text[end + 4 :]
+    data = _safe_yaml(block)
+    if data is None:
+        return {}, body
+    if not isinstance(data, dict):
+        raise FrontmatterError("frontmatter must be a mapping")
+    return _jsonish(data), body
+
+
+def _safe_yaml(block: str) -> Any:
+    """One YAML document under the SCHEMA 2.0 limits (no aliases, merges or custom tags)."""
     if len(block.encode("utf-8")) > MAX_FRONTMATTER_BYTES:
         raise FrontmatterError("frontmatter exceeds size limit")
     try:
@@ -175,28 +192,30 @@ def split_fm_v2(text: str) -> tuple[dict, str]:
     )
     try:
         count = 0
+        depth = 0
         for event in yaml.parse(block, Loader=yaml.SafeLoader):
             count += 1
             if count > MAX_YAML_EVENTS:
                 raise FrontmatterError("frontmatter exceeds event limit")
-            if event.__class__.__name__ == "AliasEvent":
+            kind = event.__class__.__name__
+            if kind == "AliasEvent":
                 raise FrontmatterError("YAML aliases are not supported")
+            # Bound nesting before the recursive composer runs; _jsonish keeps the exact limit.
+            if kind in ("MappingStartEvent", "SequenceStartEvent"):
+                depth += 1
+                if depth > MAX_YAML_DEPTH + 1:
+                    raise FrontmatterError("frontmatter nesting exceeds limit")
+            elif kind in ("MappingEndEvent", "SequenceEndEvent"):
+                depth -= 1
             tag = getattr(event, "tag", None) or ""
             if tag in ("tag:yaml.org,2002:merge",) or tag.startswith("!"):
                 raise FrontmatterError(f"unsupported YAML tag {tag}")
     except yaml.YAMLError as e:
         raise FrontmatterError(f"invalid YAML frontmatter: {e}") from e
     try:
-        data = yaml.load(block, Loader=UniqueSafeLoader)
+        return yaml.load(block, Loader=UniqueSafeLoader)
     except yaml.YAMLError as e:
         raise FrontmatterError(f"invalid YAML frontmatter: {e}") from e
-    except FrontmatterError:
-        raise
-    if data is None:
-        return {}, body
-    if not isinstance(data, dict):
-        raise FrontmatterError("frontmatter must be a mapping")
-    return _jsonish(data), body
 
 
 def read_header(path: Path, schema_version: str = "1.0") -> dict:
@@ -224,16 +243,82 @@ def read_header(path: Path, schema_version: str = "1.0") -> dict:
         text = data.decode("utf-8").replace("\r\n", "\n")
     except UnicodeDecodeError as e:
         raise FrontmatterError("invalid UTF-8 in frontmatter") from e
-    # Even in v1, YAML quoting/comments must not disguise a raw type from
-    # the legacy, deliberately minimal page parser.
-    meta, _ = split_fm_v2(text)
-    if "type" in meta and not isinstance(meta["type"], str):
-        raise FrontmatterError("frontmatter type must be a string")
-    if str(schema_version).strip() != "2.0":
-        legacy, _ = split_fm(text)
-        if is_raw_type(legacy):
-            return legacy
-    return meta
+    if str(schema_version).strip() == "2.0":
+        meta, _ = split_fm_v2(text)
+        if "type" in meta and not isinstance(meta["type"], str):
+            raise FrontmatterError("frontmatter type must be a string")
+        return meta
+    return _legacy_header(text)
+
+
+def _legacy_header(text: str) -> dict:
+    """SCHEMA 1.x header: legacy field values, never a weaker classification than YAML.
+
+    Fields keep :func:`split_fm` semantics, so a value such as
+    ``title: Retry: policy`` stays a string. YAML quoting, comments or block
+    scalars must still not disguise a raw type or a restricted sensitivity
+    from the legacy parser: when the block is not YAML as a whole, each
+    top-level entry that could spell a classifying key is read on its own,
+    and one that YAML cannot read safely fails closed. When the block is
+    YAML, lifecycle values are read as SCHEMA 2.0 would read them.
+    """
+    meta, _ = split_fm(text)
+    if is_raw_type(meta):
+        return meta
+    out = dict(meta)
+    try:
+        strict, _ = split_fm_v2(text)
+    except FrontmatterError:
+        views = _classifying_entries(text)
+    else:
+        views = [strict]
+        out.update({k: strict[k] for k in LIFECYCLE_KEYS if isinstance(strict.get(k), str)})
+    for view in views:
+        kind = view.get("type")
+        if kind is not None and not isinstance(kind, str):
+            raise FrontmatterError("frontmatter type must be a string")
+        if is_raw_type(view):
+            out["type"] = kind
+            return out
+        sensitivity = view.get("sensitivity")
+        if isinstance(sensitivity, str) and sensitivity.strip().lower() == "restricted":
+            out["sensitivity"] = sensitivity
+    return out
+
+
+def _classifying_entries(text: str) -> list[dict]:
+    """YAML readings of the top-level entries that could set a classifying key."""
+    end = text.find("\n---", 3)
+    block = text[3:end].strip("\n") if end != -1 else ""
+    entries: list[list[str]] = []
+    base: int | None = None
+    for line in block.splitlines():
+        body = line.lstrip(" ")
+        indent = len(line) - len(body)
+        if base is None and body and body[0] != "#":
+            base = indent
+        # Entries start at the mapping's indentation; deeper, blank, tab-led,
+        # comment, sequence and explicit-value lines continue the current one.
+        if entries and (not body or body[0] in "\t#-:" or base is None or indent > base):
+            entries[-1].append(line)
+        else:
+            entries.append([line])
+    views: list[dict] = []
+    for lines in entries:
+        entry = "\n".join(lines)
+        if ":" in entry:
+            key = lines[0].split(":", 1)[0].strip()
+            if key not in CLASSIFYING_KEYS and _LEGACY_PLAIN_KEY.match(key):
+                continue
+        elif _LEGACY_PLAIN_KEY.match(lines[0].strip()):
+            # Stray legacy text: YAML reads it as a scalar, never as a key.
+            continue
+        # Anything else (flow collections, explicit or quoted keys) must read alone or fail closed.
+        data = _safe_yaml(entry)
+        # A scalar (``type:memory``) sets no key, so the legacy reading stands.
+        if isinstance(data, dict):
+            views.append({k: data[k] for k in CLASSIFYING_KEYS if k in data})
+    return views
 
 
 def is_raw_type(meta: dict) -> bool:

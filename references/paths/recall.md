@@ -65,7 +65,10 @@ Other paths (remember, work, landscape, an Autogenesis Run) may call `atlas reca
    eligibility mode, manifest digest and exclusion counts in JSON. `--fleet-policy`
    overrides the environment and host binding for freshness checks; policy outages
    do not prevent offline recall. If eligibility itself cannot be established, store
-   recall exits 2 rather than searching everything.
+   recall exits 2 rather than searching everything. SCHEMA 1.x pages keep legacy
+   frontmatter parsing, but a YAML spelling of `type: raw` (quotes, comments, block
+   scalars) still marks raw evidence; an unreadable `type` or `sensitivity` entry
+   fails closed.
 
    Mesh scope (federated recall over the members of the project's `atlas-mesh.json`):
    `recall run "<query>" --root <root> --scope store|mesh [--rrf-k N] [--engine E] [--limit N] [--json]`.

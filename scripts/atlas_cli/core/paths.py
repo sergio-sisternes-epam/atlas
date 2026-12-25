@@ -20,6 +20,8 @@ SCHEMA_NAME = "SCHEMA.json"
 CONTRACT_NAME = "CONTRACT.json"
 CONTRACT_FILENAMES = (SCHEMA_NAME, CONTRACT_NAME)
 DEFAULT_STAGING = "staging"
+# ``atlas ingest`` private workspaces (unpublished bundles); never store content.
+INGEST_WORKSPACE_PREFIX = ".atlas-ingest-"
 SKIP_DIRS = frozenset({"staging", "templates", ".atlas-index", ".atlas", "mesh", "schema.d", ".git"})
 
 

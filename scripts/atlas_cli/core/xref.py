@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,7 +41,7 @@ def _restricted(text: str) -> bool:
         return False
     try:
         meta = load_yaml(text[3:end])
-    except yaml.YAMLError:
+    except (yaml.YAMLError, RecursionError):
         # Unparseable frontmatter cannot prove the page is public.
         return "restricted" in text[3:end].lower()
     return is_restricted(meta if isinstance(meta, dict) else None)
@@ -57,25 +59,125 @@ def members(root: Path) -> list[tuple[str, Path]]:
     return [(m.atlas_id, m.root) for m in mesh_members(mesh) if m.status == STATUS_OK and m.root.resolve() != root_r]
 
 
-def refs_in(store_root: Path, store_id: str, *, withhold_restricted: bool = False) -> list[Ref]:
-    from .mesh_scope import decode_path
+def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
+    """Resolved default and configured staging directories of the store at ``base``."""
+    from .paths import DEFAULT_STAGING
+    from .schema import staging_dir_name
+
+    out: set[Path] = set()
+    try:
+        configured = staging_dir_name(schema)
+    except (AttributeError, TypeError):
+        # A malformed consumer contract still has the default staging directory.
+        configured = DEFAULT_STAGING
+    for name in (DEFAULT_STAGING, configured):
+        try:
+            out.add((base / name).resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return out
+
+
+def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
+    """(device, inode) of every raw envelope and payload under ``roots``.
+
+    Every directory a page walk could reach is inventoried, staging included;
+    only ``.git``, ``.atlas`` and symlinked directories are pruned.
+    """
+    ids: set[tuple[int, int]] = set()
+    for root in roots:
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in (".git", ".atlas") and not os.path.islink(os.path.join(folder, d))]
+            for name in files:
+                if not name.endswith((".raw.md", ".raw.blob")):
+                    continue
+                try:
+                    st = os.lstat(os.path.join(folder, name))
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    ids.add((st.st_dev, st.st_ino))
+    return ids
+
+
+class RawCaptures:
+    """Raw envelopes and payloads under some store roots, inventoried once on first use."""
+
+    def __init__(self, roots: Callable[[], Iterable[Path]]):
+        self._roots = roots
+        self._ids: set[tuple[int, int]] | None = None
+
+    def aliased_by(self, st: os.stat_result) -> bool:
+        """True when ``st`` is a hard link to one of the raw captures."""
+        if st.st_nlink < 2:
+            return False
+        if self._ids is None:
+            self._ids = _raw_inodes(self._roots())
+        return (st.st_dev, st.st_ino) in self._ids
+
+
+def refs_in(
+    store_root: Path,
+    store_id: str,
+    *,
+    withhold_restricted: bool = False,
+    raw_captures: RawCaptures | None = None,
+) -> list[Ref]:
+    """``atlas://`` references in the published pages of one store.
+
+    Staging (default and configured) and ingest workspaces hold unpublished
+    drafts, so they are pruned unread. Raw captures and their aliases (the
+    ``.raw.md`` suffix, a ``type: raw`` header in any spelling, or a hard link
+    to a raw envelope or payload in ``raw_captures``) are evidence, not
+    references: a bounded header read classifies each page before its body is
+    read, and an unclassifiable page is skipped. ``raw_captures`` defaults to
+    this store and its mounted mesh members.
+    """
+    from .frontmatter import FrontmatterError, is_raw_type, read_header
+    from .mesh_scope import decode_path, is_restricted
+    from .paths import INGEST_WORKSPACE_PREFIX
+    from .recall_config import schema_version
+    from .schema import load_schema
 
     out: list[Ref] = []
     base = Path(store_root)
+    try:
+        real_base = base.resolve()
+        schema, _ = load_schema(base)
+    except (OSError, RuntimeError, UnicodeError):
+        return out
+    version = schema_version(schema)
+    staging = _staging_dirs(real_base, schema)
     paths = []
     for folder, dirs, files in os.walk(base, followlinks=False):
         directory = Path(folder)
-        dirs[:] = sorted(d for d in dirs if d not in (".git", ".atlas") and not (directory / d).is_symlink())
+        real = real_base / directory.relative_to(base)
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d not in (".git", ".atlas")
+            and not d.startswith(INGEST_WORKSPACE_PREFIX)
+            and real / d not in staging
+            and not (directory / d).is_symlink()
+        )
         paths.extend(directory / f for f in files if f.endswith(".md") and not (directory / f).is_symlink())
+    if raw_captures is None:
+        raw_captures = RawCaptures(lambda: [base, *(m for _, m in members(base))])
     for path in sorted(paths):
         parts = path.relative_to(base).parts
         if parts and parts[0] in (".git", ".atlas") or path.name.endswith(".raw.md"):
             continue
         try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or raw_captures.aliased_by(st):
+                continue
+            header = read_header(path, version)
+            if is_raw_type(header):
+                continue
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except (FrontmatterError, OSError, UnicodeDecodeError):
             continue
-        withheld = withhold_restricted and _restricted(text)
+        withheld = withhold_restricted and (is_restricted(header) or _restricted(text))
         page_rel = WITHHELD_PAGE if withheld else path.relative_to(base).as_posix()
         for m in URI_RE.finditer(text):
             raw = m.group(0).rstrip(".,;`'\"")
@@ -89,9 +191,15 @@ def refs_in(store_root: Path, store_id: str, *, withhold_restricted: bool = Fals
 
 def inbound(root: Path, atlas_id: str) -> list[Ref]:
     refs: list[Ref] = []
-    for mid, mroot in members(root):
+    mesh = members(root)
+    captures = RawCaptures(lambda: [Path(root), *(mroot for _, mroot in mesh)])
+    for mid, mroot in mesh:
         # Restricted consumer pages still count for link validation but are never named.
-        refs.extend(r for r in refs_in(mroot, mid, withhold_restricted=True) if r.target_id == atlas_id and r.target_path)
+        refs.extend(
+            r
+            for r in refs_in(mroot, mid, withhold_restricted=True, raw_captures=captures)
+            if r.target_id == atlas_id and r.target_path
+        )
     return refs
 
 

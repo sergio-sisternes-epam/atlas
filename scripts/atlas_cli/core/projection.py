@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .frontmatter import FrontmatterError, is_raw_type, read_header, split_fm, split_fm_v2
+from .frontmatter import CLASSIFYING_KEYS, FrontmatterError, is_raw_type, read_header, split_fm, split_fm_v2
 from .overlay import overlay_files
 from .paths import (
     CONTRACT_NAME,
@@ -42,7 +42,7 @@ SKIP_TOP = frozenset({"templates", ".atlas-index", ".atlas", "mesh", "schema.d",
 OVERLAY_DIR = "schema.d"
 # Bump whenever projection logic (parsing, roles, edges, eligibility) changes:
 # it is part of the corpus digest, so every existing generation rebuilds once.
-PROJECTION_VERSION = 4
+PROJECTION_VERSION = 5
 
 
 class ProjectionError(ValueError):
@@ -315,6 +315,8 @@ def project_store(
             continue
         if is_raw_type(meta):
             continue
+        # Engines withhold on page meta: keep the bounded header's conservative classification.
+        meta = {**meta, **{k: header[k] for k in CLASSIFYING_KEYS if k in header}}
         digest = _sha256_bytes(raw)
         entries.append((rel(root, path), digest))
         role = "navigation" if path.name == "index.md" else "concept"

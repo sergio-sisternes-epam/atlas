@@ -1,6 +1,7 @@
 """Focused regressions for the sixth PR 84 review pass."""
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -219,6 +220,81 @@ def test_inbound_refs_from_restricted_pages_are_validated_but_not_named(tmp_path
     assert "secret/plans.md" not in text and f"{OTHER_ID}:<withheld>" not in text
     assert [f["code"] for f in findings].count("LINK-INTO-INBOX") == 2
     assert f"{OTHER_ID}:notes/open.md" in text and "withheld restricted page" in text
+
+
+def _mesh(*stores: tuple[str, Path]):
+    """Patch ``xref.members`` with a mesh of ``stores``: every member except the asking root."""
+    return patch.object(
+        xref, "members", side_effect=lambda r: [(sid, p) for sid, p in stores if p.resolve() != Path(r).resolve()]
+    )
+
+
+def test_consumer_staging_drafts_are_not_inbound_dependencies(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    data = contract(other)
+    data["structure"]["staging_dir"] = "work/drafts"
+    set_contract(other, data)
+    inbox = node_id(STORE_ID, "10 Projects/10.01 Inbox/item.md")
+    for rel in ("staging/draft.md", "work/drafts/draft.md", "work/drafts/deep/draft.md", ".atlas-ingest-x1/draft.md"):
+        write(other, rel, page("Draft", body=f"Unpublished draft linking {inbox}.\n"))
+    write(other, "work/published.md", page("Published", body=f"See {node_id(STORE_ID, 'notes/alpha.md')}.\n"))
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        refs = xref.inbound(root, STORE_ID)
+        findings = link_findings(root, {"atlas_id": STORE_ID}, migration_check=True)
+        own = link_findings(other, {"atlas_id": OTHER_ID}, migration_check=False)
+        pages = [r.page for r in xref.refs_in(other, OTHER_ID)]
+    assert [(r.page, r.target_path) for r in refs] == [("work/published.md", "notes/alpha.md")]
+    assert findings == [] and own == [] and pages == ["work/published.md"]
+
+
+def test_raw_aliases_are_not_references_and_never_named(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    inbox = node_id(STORE_ID, "10 Projects/10.01 Inbox/rawsecret-target.md")
+    write(other, "notes/typed.md", f"---\ntype: raw\n---\nCaptured {inbox}\n")
+    write(other, "notes/disguised.md", f"---\ntitle: Retry: policy\ntype: 'raw' # evidence\n---\nCaptured {inbox}\n")
+    envelope = write(other, "notes/capture.raw.md", f"---\ntype: raw\n---\nCaptured {inbox}\n")
+    os.link(envelope, other / "notes/envelope-alias.md")
+    payload = write(other, "notes/capture.raw.blob", f"Hydrated payload {inbox}\n")
+    os.link(payload, other / "notes/payload.md")
+    staged = write(other, "staging/held.raw.blob", f"Staged payload {inbox}\n")
+    os.link(staged, other / "notes/staged-payload.md")
+    pruned = write(other, "templates/drafts/kept.raw.blob", f"Template payload {inbox}\n")
+    os.link(pruned, other / "notes/template-payload.md")
+    foreign = write(root, "notes/evidence.raw.blob", f"Target-store payload {inbox}\n")
+    os.link(foreign, other / "notes/cross-store.md")
+    # A legacy SCHEMA 1.x page with a colon in a value is still a live reference.
+    write(other, "notes/legacy.md", page("Retry: policy", body=f"See {node_id(STORE_ID, 'notes/alpha.md')}.\n"))
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        refs = xref.inbound(root, STORE_ID)
+        findings = link_findings(root, {"atlas_id": STORE_ID}, migration_check=True)
+        own = link_findings(other, {"atlas_id": OTHER_ID}, migration_check=True)
+    assert [(r.page, r.target_path) for r in refs] == [("notes/legacy.md", "notes/alpha.md")]
+    assert findings == [] and own == []
+    text = json.dumps([findings, own, [r.__dict__ for r in refs]])
+    assert "rawsecret" not in text and "Inbox" not in text
+
+
+def test_deeply_nested_consumer_header_does_not_abort_inbound_scan(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    deep = "nested: " + "[" * 700 + "]" * 700
+    write(other, "notes/deep.md", f"---\n{deep}\n---\nSee {node_id(STORE_ID, 'notes/alpha.md')}.\n")
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        refs = xref.inbound(root, STORE_ID)
+    assert [(r.page, r.target_path) for r in refs] == [("notes/deep.md", "notes/alpha.md")]
+
+
+def test_malformed_consumer_structure_keeps_default_staging_pruned(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    data = contract(other)
+    data["structure"] = "not a mapping"
+    set_contract(other, data)
+    write(other, "staging/draft.md", page("Draft", body=f"See {node_id(STORE_ID, '10 Projects/10.01 Inbox/item.md')}.\n"))
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        assert xref.inbound(root, STORE_ID) == []
 
 
 if __name__ == "__main__":
