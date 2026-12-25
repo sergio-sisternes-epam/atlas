@@ -216,6 +216,21 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
+def raw_alias(root: Path, path: Path) -> bool:
+    """Symlink and hard-link spellings of raw files are not concepts."""
+    if path.resolve().name.endswith((".raw.md", ".raw.blob")):
+        return True
+    if path.stat().st_nlink > 1:
+        from .raw import iter_raw_files
+
+        for group in iter_raw_files(root, check_type=False):
+            for name in group:
+                target = root / name
+                if not target.is_symlink() and target.samefile(path):
+                    return True
+    return False
+
+
 def _under_skip(root: Path, path: Path, staging_dir: str) -> bool:
     try:
         rel_parts = path.resolve().relative_to(root.resolve()).parts
@@ -288,7 +303,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             continue
         if _under_skip(root, path, staging_dir):
             continue
-        if path.name == SCHEMA_NAME:
+        if path.name == SCHEMA_NAME or raw_alias(root, path):
             continue
         yield path
 

@@ -9,7 +9,10 @@ holds signing keys; it only verifies.
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
+import os
+import re
 import subprocess
 import tempfile
 from functools import lru_cache
@@ -19,6 +22,37 @@ from typing import Any
 NAMESPACE = "atlas-admission-receipt-v1"
 PRINCIPAL = "kings-guard-admission"
 SCHEMA_FILE = "admission-receipt-v1.schema.json"
+SIGNERS_ENV = "ATLAS_ADMISSION_ALLOWED_SIGNERS"
+
+
+def trusted_signers(root: Path, requested: str | None = None) -> Path:
+    """A caller may select the configured trust anchor, never replace it."""
+    from .deployment import deployment, trusted_file
+
+    configured = deployment(root).get("admission_allowed_signers")
+    if not isinstance(configured, str) or not configured:
+        raise ValueError("trusted admission allowed-signers file is not configured")
+    signers = trusted_file(Path(configured), root)
+    for override in (requested, os.environ.get(SIGNERS_ENV)):
+        if override and Path(override).expanduser() != signers:
+            raise ValueError("allowed-signers override differs from trusted deployment")
+    return signers
+
+
+def timestamp(value: Any, *, utc_only: bool = False) -> dt.datetime:
+    """Parse a zoned RFC 3339 timestamp without relying on optional format packages."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    ):
+        raise ValueError("expected a zoned RFC 3339 timestamp")
+    instant = dt.datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+    if utc_only and instant.utcoffset() != dt.timedelta(0):
+        raise ValueError("expected a UTC timestamp")
+    try:
+        return instant.astimezone(dt.timezone.utc)
+    except OverflowError as e:
+        raise ValueError("timestamp outside supported UTC range") from e
 
 
 def jcs(value: Any) -> bytes:
@@ -63,11 +97,27 @@ def schema() -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def schema_errors(receipt: Any) -> list[str]:
+def schema_errors(receipt: Any, root: Path | None = None) -> list[str]:
     from jsonschema import Draft202012Validator, FormatChecker
 
+    from .deployment import deployment
+
     validator = Draft202012Validator(schema(), format_checker=FormatChecker())
-    return sorted(f"{e.json_path}: {e.message}" for e in validator.iter_errors(receipt))
+    errors = [f"{e.json_path}: {e.message}" for e in validator.iter_errors(receipt)]
+    if isinstance(receipt, dict) and isinstance(receipt.get("store_key"), str):
+        try:
+            host = deployment(root or Path.cwd()).get("receipt_host")
+        except ValueError as e:
+            errors.append(f"$.store_key: {e}")
+        else:
+            if not isinstance(host, str) or not host or receipt["store_key"].partition("/")[0] != host:
+                errors.append("$.store_key: missing or mismatched deployment receipt host")
+    if isinstance(receipt, dict) and "issued_at" in receipt:
+        try:
+            timestamp(receipt["issued_at"])
+        except ValueError:
+            errors.append("$.issued_at: expected a zoned RFC 3339 timestamp")
+    return sorted(errors)
 
 
 def verify_signature(receipt: dict[str, Any], allowed_signers: Path) -> tuple[bool, str, str]:
@@ -102,6 +152,9 @@ def verify_signature(receipt: dict[str, Any], allowed_signers: Path) -> tuple[bo
         except (OSError, subprocess.TimeoutExpired) as e:
             return False, "ADM-INTERNAL", f"ssh-keygen unavailable: {e}"
     if proc.returncode == 0:
+        key = str(signer.get("key_fingerprint") or "")
+        if not key or not proc.stdout.decode("utf-8", "replace").strip().endswith(" ED25519 key " + key):
+            return False, "ADM-SIGNER-UNTRUSTED", "verified signing key differs from receipt signer"
         return True, "", "Good signature"
     text = (proc.stdout + proc.stderr).decode("utf-8", "replace").lower()
     if "no principal" in text or "not found" in text or "no matching" in text:

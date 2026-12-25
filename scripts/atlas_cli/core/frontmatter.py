@@ -199,6 +199,47 @@ def split_fm_v2(text: str) -> tuple[dict, str]:
     return _jsonish(data), body
 
 
+def read_header(path: Path, schema_version: str = "1.0") -> dict:
+    """Classify a candidate without buffering bytes beyond the closing delimiter."""
+    if skipping_symlinks() and is_symlink_entry(path):
+        note_skipped_symlink(path, "page")
+        raise OSError(f"mesh scope skipped symlink page: {path}")
+    with path.open("rb", buffering=0) as stream:
+        first = stream.readline(5)
+        if not first.startswith(b"---"):
+            return {}
+        if first not in (b"---\n", b"---\r\n"):
+            raise FrontmatterError("invalid frontmatter delimiter")
+        data = bytearray(first)
+        while len(data) <= MAX_FRONTMATTER_BYTES + len(first):
+            line = stream.readline(MAX_FRONTMATTER_BYTES + len(first) + 5 - len(data))
+            if not line:
+                raise FrontmatterError("unterminated frontmatter")
+            data.extend(line)
+            if line.rstrip(b"\r\n") == b"---":
+                break
+        else:
+            raise FrontmatterError("frontmatter exceeds size limit")
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as e:
+        raise FrontmatterError("invalid UTF-8 in frontmatter") from e
+    # Even in v1, YAML quoting/comments must not disguise a raw type from
+    # the legacy, deliberately minimal page parser.
+    meta, _ = split_fm_v2(text)
+    if "type" in meta and not isinstance(meta["type"], str):
+        raise FrontmatterError("frontmatter type must be a string")
+    if str(schema_version).strip() != "2.0":
+        legacy, _ = split_fm(text)
+        if is_raw_type(legacy):
+            return legacy
+    return meta
+
+
+def is_raw_type(meta: dict) -> bool:
+    return str(meta.get("type") or "").strip().lower() == "raw"
+
+
 def read_page(path: Path, schema_version: str = "1.0") -> tuple[dict, str]:
     if skipping_symlinks() and is_symlink_entry(path):
         note_skipped_symlink(path, "page")

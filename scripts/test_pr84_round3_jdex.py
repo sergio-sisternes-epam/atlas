@@ -23,6 +23,7 @@ from v015_testlib import (  # noqa: E402
     commit_all,
     git,
     make_store,
+    migration_origin,
     page,
     registry_text,
     status,
@@ -38,6 +39,7 @@ class LegacyMappingMarksRegistry(TmpCase):
         write(self.root, "notes/misc/index.md", "# Misc\n\n- [Old](old.md)\n")
         write(self.root, "notes/misc/old.md", page("Old misc"))
         commit_all(self.root, "legacy layout with an undated subfolder")
+        migration_origin(self.root)
         self.draft = self.tmp / "draft-jdex.md"
         self.draft.write_text(registry_text(closed=False), encoding="utf-8")
         mapping = self.tmp / "mapping.jsonl"

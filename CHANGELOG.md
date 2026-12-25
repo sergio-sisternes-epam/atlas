@@ -6,20 +6,22 @@
   pointers, `.gitattributes` validation, admission receipts under
   `.atlas/receipts/`, and `RAW-*` diagnostics in `atlas compile`
   (`--verify-payloads`).
-- Added `atlas ingest`, which runs an external admission CLI fail-closed and
-  verifies receipt schema, bindings and optional SSH signatures.
-- Added `atlas evidence` (`show`, `selector`, `inspect`, `verify`).
-- Recall isolation: a compile-generated eligibility manifest keeps raw
-  artefacts and receipts out of every recall backend (fts5/bm25, tgrep, scan).
+- Added `atlas ingest` and `atlas evidence` with deployment-pinned admission,
+  trusted receipt signatures, store-specific access and bounded passage reads.
+- Recall excludes raw evidence before indexing or searching (FTS5, tgrep,
+  scan and nanograph), including raw pages without the expected suffix.
 - Added the JDex capability: `capabilities.jdex`, `JDEX-*` diagnostics, Wave 3
   enforcement at 2027-06-01T00:00:00+02:00, and new-store B18 from 2027-02-12.
 - Added transactional `atlas mv` with `.atlas/redirects.yaml`.
 - Added `atlas jdex migrate|compliance|check|verify|archive`.
+- Moves and migration gates require compile exit 0. Coordinated migrations
+  reserve a remote lock and baseline, verify the published `atlas` tip and
+  consumers, and reverse only migrated files during rollback.
 - Added Vally eval specs for Atlas skill routing and behaviour, including raw
   and JDex contracts, under `.apm/evals/` so they are not installed into
   consumers; CI fails if a consumer install contains them.
-- Store outputs are unchanged for stores that do not opt into
-  `capabilities.raw` or `capabilities.jdex`.
+- Compile and recall JSON include eligibility and capability summaries even
+  when the store has not opted into raw or JDex.
 
 ## 0.14.2 - 2026-12-14
 

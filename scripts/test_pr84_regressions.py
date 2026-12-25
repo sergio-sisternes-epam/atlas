@@ -30,10 +30,11 @@ from v015_testlib import (
     page,
     registry_text,
     set_contract,
+    sha256,
     status,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import synthetic_capture
 
 
 class ReviewRegressions(TmpCase):
@@ -181,7 +182,7 @@ class ReviewRegressions(TmpCase):
         linked.mkdir()
         (root / "10 Linked").symlink_to(linked, target_is_directory=True)
         with self.assertRaisesRegex(jdex_cmd.JdexCmdError, "JDex ID index.*symlink"):
-            jdex_cmd._stage_migration(root, {"migration_id": "test", "registry_path": reg.name},
+            jdex_cmd._stage_migration(root, {"migration_id": "test", "registry_path": reg.name, "jdex_registry_digest": sha256(reg.read_bytes())},
                                       "steward", fleet_policy.parse_now(NOW), [], "tag", "branch")
         self.assertEqual(list(linked.iterdir()), [])
 
@@ -204,6 +205,7 @@ class ReviewRegressions(TmpCase):
     def test_checker_failures_are_critical_for_each_command(self):
         root = make_store(self.tmp, jdex=dict(JDEX_CAP))
         jdex_tree(root)
+        commit_all(root, "tracked JDex")
         for command, output, exit_code in (
             ("check-index", "", 1), ("check-index", "{}", 0),
             ("check-tree", "not-json", 0), ("check-tree", '{"findings":[null]}', 0),

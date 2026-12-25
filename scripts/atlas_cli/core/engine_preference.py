@@ -18,11 +18,12 @@ unavailable; no index is built for an unavailable driver.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import index_location, meshfile
 
@@ -218,12 +219,29 @@ def _fts5_freshness(store: Path, schema: dict[str, Any] | None) -> dict[str, Any
     return {**out, "freshness": "missing", "generation": None, "digest": None}
 
 
+def nanograph_source(store: Path, predicate: Callable[[Any], bool] | None = None) -> dict[str, Any]:
+    """Bind a recall generation to its exact subset, separate from graph queries."""
+    from . import eligibility, graph
+
+    source = graph.load_source(store)
+    if predicate is None:
+        manifest = eligibility.compute(store, source["schema"])
+        allowed = set(manifest["default"])
+        pages = [page for page in source["pages"] if page.path in allowed]
+    else:
+        pages = [page for page in source["pages"] if predicate(page)]
+    if len(pages) == len(source["pages"]):
+        return source
+    key = [source["corpus_digest"], [p.page_id for p in pages]]
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    return {**source, "pages": pages, "corpus_digest": digest}
+
+
 def _nanograph_freshness(store: Path) -> dict[str, Any]:
-    from . import graph
     from .driver_overlay import get_driver
 
     driver = get_driver("nanograph")
-    digest = str(graph.load_source(store).get("corpus_digest") or "")
+    digest = str(nanograph_source(store).get("corpus_digest") or "")
     out: dict[str, Any] = {"corpus_digest": _short(digest)}
     det = driver.detect()
     base = driver.index_base(store)
@@ -302,11 +320,10 @@ def refresh_index(store: Path, schema: dict[str, Any] | None, engine: str, force
         lock_warnings = list(fresh.warnings)
         build_note = None
     else:
-        from . import graph
         from .driver_overlay import get_driver
 
         driver = get_driver("nanograph")
-        source = graph.load_source(store)
+        source = nanograph_source(store)
         driver.ensure_index(store, source, allow_legacy=False, force=force)
         info = driver.last_index or {}
         gen = info.get("generation")

@@ -23,9 +23,9 @@ from v015_testlib import (
     registry_text,
     set_contract,
     status,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import sign as _sign, synthetic_capture
 
 OTHER_ID = "example.org/test-owner/other"
 MID = "01JFR2V3K0A1B2C3D4E5F6G7H8"
@@ -41,17 +41,6 @@ def _signer(tmp_path: Path) -> tuple[Path, Path]:
     pub = (tmp_path / "admission_key.pub").read_text().strip()
     signers.write_text(f'{receipts.PRINCIPAL} namespaces="{receipts.NAMESPACE}" {pub}\n')
     return key, signers
-
-
-def _sign(receipt_path: Path, key: Path) -> None:
-    data = json.loads(receipt_path.read_text())
-    data["signature"]["value"] = ""
-    proc = subprocess.run(
-        ["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", receipts.NAMESPACE, "-q"],
-        input=receipts.signed_bytes(data), capture_output=True, check=True,
-    )
-    data["signature"]["value"] = proc.stdout.decode("ascii")
-    receipt_path.write_text(json.dumps(data, indent=2) + "\n")
 
 
 def _downgrade(root: Path, cap: dict[str, str]) -> None:
@@ -70,7 +59,8 @@ def test_evidence_show_and_selector_verify_configured_signers(tmp_path):
     _sign(root / secret["receipt"], key)
     derived_page(root, "notes/good.md", good["envelope"], good["content_hash"])
     derived_page(root, "notes/secret.md", secret["envelope"], secret["content_hash"])
-    env = {"ATLAS_ADMISSION_ALLOWED_SIGNERS": str(signers)}
+    write(tmp_path, "atlas/deployment.json", json.dumps({"admission_allowed_signers": str(signers), "receipt_host": STORE_ID.split("/")[0]}))
+    env = {"ATLAS_ADMISSION_ALLOWED_SIGNERS": str(signers), "XDG_CONFIG_HOME": str(tmp_path)}
     show = ("evidence", "--edge", "1", "--max-tokens", "10", "--root", str(root))
 
     code, result = atlas_json(show[0], "notes/good.md", *show[1:], env=env)
@@ -135,7 +125,10 @@ def test_modified_hydrated_and_untracked_blobs_still_fail_integrity(tmp_path):
 
 
 def _applied_migration(tmp_path: Path) -> tuple[Path, str]:
+    from v015_testlib import migration_origin
+
     root = make_store(tmp_path)
+    migration_origin(root)
     draft = tmp_path / "draft-jdex.md"
     draft.write_text(registry_text(closed=False), encoding="utf-8")
     mapping = tmp_path / "mapping.jsonl"

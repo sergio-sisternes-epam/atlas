@@ -1,11 +1,7 @@
 """JDex v0.1.1 overlay: registry reader, Atlas listing adapter and checker bridge.
 
-JDex rules R1-R11 are consumed, never redefined. When the JDex v0.1.1 checker
-(``jdex.py``) is available (``ATLAS_JDEX_CHECKER`` or an installed ``jdex``
-skill) Atlas runs it and maps its JD codes to ``JDEX-RULE`` findings. Without
-it, Atlas runs a built-in subset that emits the same JD codes for the checks
-Atlas itself depends on (registry shape, ID folders, zero slots, dated level,
-inbox age) and reports ``checker: builtin``.
+JDex rules R1-R11 are consumed, never redefined. Compliance and migration
+require a deployment-pinned v0.1.1 checker; no auto-discovery or fallback.
 """
 
 from __future__ import annotations
@@ -25,14 +21,14 @@ import yaml
 
 from . import gitcmd
 from .capabilities import effective, finding
+from .deployment import trusted_command
 from .paths import has_symlink_component, join_under
-from .schema import skill_root
 
 JDEX_PROFILE = "0.1.1"
 RESERVED_TOP = frozenset(
-    {"CONTRACT.json", "SCHEMA.json", "atlas-mesh.json", "index.md", "log.md", ".gitattributes", ".gitignore"}
+    {"CONTRACT.json", "atlas-mesh.json", "index.md", "log.md", ".gitattributes", ".gitignore"}
 )
-RESERVED_DIRS = frozenset({"staging", "schema.d", "tasks", "templates", ".atlas", ".git", "mesh", ".atlas-index"})
+RESERVED_DIRS = frozenset({"staging", "schema.d", "tasks", "templates", ".atlas"})
 CAT_RE = re.compile(r"^([0-9]{2})(?:\s+(.*))?$")
 ID_RE = re.compile(r"^([0-9]{2})\.([0-9]{2})(?:\s+(.*))?$")
 SYS_RE = re.compile(r"^([A-Z][0-9]{2})(?:\s+(.*))?$")
@@ -337,8 +333,8 @@ def placement_problem(root: Path, reg: Registry, dst: str, is_dir: bool = False)
 # ---------------------------------------------------------------- listing adapter
 
 
-def _modified(root: Path, rel: str, tracked: set[str]) -> str:
-    if rel in tracked and is_inbox_path(rel):
+def _modified(root: Path, rel: str) -> str:
+    if is_inbox_path(rel):
         try:
             iso = gitcmd.out(root, "log", "-1", "--format=%cI", "--", rel)
             if iso:
@@ -350,53 +346,41 @@ def _modified(root: Path, rel: str, tracked: set[str]) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def listing(root: Path) -> list[dict[str, str]]:
-    """JDex adapter-interface listing of the store (reserved Atlas paths excluded)."""
+def listing(root: Path, *, registry: str | None = None) -> list[dict[str, str]]:
+    """Build JDex files and their parent folders exclusively from the Git index."""
     root = Path(root)
-    tracked = set(gitcmd.tracked_files(root)) if gitcmd.is_repo(root) else set()
+    tracked = set(gitcmd.tracked_files(root))
+    if not tracked or (registry and registry not in tracked):
+        raise JdexError("JDex requires a Git-tracked store and registry")
     rows: list[dict[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        here = Path(dirpath)
-        rel_dir = here.relative_to(root).as_posix()
-        if rel_dir == ".":
-            dirnames[:] = sorted(d for d in dirnames if d not in RESERVED_DIRS and not d.startswith("."))
-            names = [n for n in filenames if n not in RESERVED_TOP and not n.startswith(".")]
-            rel_dir = ""
-        else:
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-            names = [n for n in filenames if not n.startswith(".")]
-        for d in dirnames:
-            p = f"{rel_dir}/{d}" if rel_dir else d
-            rows.append({"path": "/" + p, "kind": "folder", "name": d})
-        for n in sorted(names):
-            p = f"{rel_dir}/{n}" if rel_dir else n
-            rows.append({"path": "/" + p, "kind": "file", "name": n, "modified": _modified(root, p, tracked)})
+    folders: set[Path] = set()
+    for rel in sorted(tracked):
+        path = Path(rel)
+        if rel in RESERVED_TOP or path.parts[0] in RESERVED_DIRS:
+            continue
+        if has_symlink_component(root, rel) or not (root / rel).is_file():
+            raise JdexError(f"tracked JDex input is missing or not a regular file: {rel}")
+        folders.update(p for p in path.parents if p != Path("."))
+        rows.append({"path": "/" + rel, "kind": "file", "name": path.name, "modified": _modified(root, rel)})
+    for folder in folders:
+        rows.append({"path": "/" + folder.as_posix(), "kind": "folder", "name": folder.name})
     return sorted(rows, key=lambda r: r["path"])
 
 
 # ---------------------------------------------------------------- checker bridge
 
 
-def find_checker() -> Path | None:
-    env = os.environ.get("ATLAS_JDEX_CHECKER", "").strip()
-    if env:
-        return Path(env).expanduser()
-    base = skill_root()
-    for cand in (
-        base / "apm_modules" / "jdex" / "scripts" / "jdex.py",
-        base.parent / "jdex" / "scripts" / "jdex.py",
-    ):
-        if cand.is_file():
-            return cand
-    for cand in sorted((base / "apm_modules").glob("**/jdex/scripts/jdex.py")) if (base / "apm_modules").is_dir() else []:
-        return cand
-    return None
+def find_checker(root: Path) -> Path:
+    try:
+        return trusted_command(root, "jdex_checker", "ATLAS_JDEX_CHECKER")
+    except (OSError, ValueError) as e:
+        raise JdexError(f"JDex v{JDEX_PROFILE} checker unavailable: {e}") from e
 
 
 def _run_checker(checker: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
     command = args[0]
     try:
-        proc = subprocess.run([sys.executable, str(checker), *args], check=False, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run([sys.executable, "-I", str(checker), *args], check=False, capture_output=True, text=True, timeout=120)
         lines = proc.stdout.strip().splitlines()
         payload = json.loads(lines[-1]) if lines else None
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, json.JSONDecodeError):
@@ -416,6 +400,8 @@ def _run_checker(checker: Path, args: list[str]) -> tuple[int, dict[str, Any]]:
         )
         if not valid:
             return 2, {"error": f"{command} checker returned a malformed {key} row"}
+    if key == "findings" and any(row["severity"] == "error" for row in rows):
+        return 1, payload
     return proc.returncode, payload
 
 
@@ -457,59 +443,46 @@ def run_rules(
         info["checker"] = "none"
         return [finding("JDEX-RULE", "critical", reg_rel, f"JD018: {reg_err}", store_key, jd_code="JD018")], info
     reg_path = root / reg_rel
-    rows = listing(root)
     now_s = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    checker = find_checker()
+    info["ids"] = len(reg.ids())
+    info["closed_ids"] = sum(1 for i in reg.ids() if i.status == "closed")
+    try:
+        checker = find_checker(root)
+        rows = listing(root, registry=reg_rel)
+    except (JdexError, gitcmd.GitError, OSError) as e:
+        info["checker"] = "none"
+        return [finding("JDEX-RULE", "critical", reg_rel, f"JD018: {e}", store_key, jd_code="JD018")], info
     findings: list[dict[str, Any]] = []
-    if reg is not None:
-        info["ids"] = len(reg.ids())
-        info["closed_ids"] = sum(1 for i in reg.ids() if i.status == "closed")
-    if checker is not None:
-        info["checker"] = str(checker.name)
-        with tempfile.TemporaryDirectory(prefix="atlas-jdex-") as tmp:
-            lst = Path(tmp) / "listing.jsonl"
-            lst.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
-            code, payload = _run_checker(checker, ["check-index", str(reg_path)])
+    info["checker"] = checker.name
+    with tempfile.TemporaryDirectory(prefix="atlas-jdex-") as tmp:
+        lst = Path(tmp) / "listing.jsonl"
+        lst.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        for args in (
+            ["check-index", str(reg_path)],
+            ["check-tree", str(lst), "--jdex", str(reg_path), "--mode", "live", "--now", now_s],
+            ["inbox-age", str(lst), "--jdex", str(reg_path), "--days", str(days), "--now", now_s],
+        ):
+            code, payload = _run_checker(checker, args)
             if code == 2:
                 findings.append(finding("JDEX-RULE", "critical", reg_rel, f"JD018: {payload.get('error')}", store_key, jd_code="JD018"))
-                return findings, info
-            findings += _map_jd(payload.get("findings") or [], store_key, reg_rel)
-            if code == 0:
-                code, payload = _run_checker(checker, ["check-tree", str(lst), "--jdex", str(reg_path), "--mode", "live", "--now", now_s])
-                if code == 2:
-                    findings.append(finding("JDEX-RULE", "critical", reg_rel, f"JD018: {payload.get('error')}", store_key, jd_code="JD018"))
-                else:
-                    findings += _map_jd(payload.get("findings") or [], store_key, reg_rel)
-                code, payload = _run_checker(checker, ["inbox-age", str(lst), "--jdex", str(reg_path), "--days", str(days), "--now", now_s])
-                if code == 2:
-                    findings.append(finding("JDEX-RULE", "critical", reg_rel, f"JD018: {payload.get('error')}", store_key, jd_code="JD018"))
-                stale = payload.get("stale", [])
-                info["inbox_stale"] = len(stale)
-                for s in stale:
-                    findings.append(
-                        finding("JDEX-RULE", "warning", str(s.get("path", "")).lstrip("/"), f"JD013: inbox item older than {days} days", store_key, blocking=False, jd_code="JD013")
-                    )
-        # check-tree already reports JD013 for stale inbox files; de-duplicate.
-        seen: set[tuple[str, str]] = set()
-        unique = []
-        for f in findings:
-            key = (f.get("jd_code", ""), f["path"])
-            if f.get("jd_code") == "JD013" and key in seen:
+                break
+            if args[0] != "inbox-age":
+                findings += _map_jd(payload["findings"], store_key, reg_rel)
+                if args[0] == "check-index" and any(f["blocking"] for f in findings):
+                    break
                 continue
-            seen.add(key)
-            unique.append(f)
-        return unique, info
-    info["checker"] = "builtin"
-    if reg is None:
-        return [finding("JDEX-RULE", "critical", reg_rel, f"JD018: {reg_err}", store_key, jd_code="JD018")], info
-    findings += builtin_check(root, reg, rows, reg_rel, store_key)
-    stale = inbox_age(rows, days, now)
-    info["inbox_stale"] = len(stale)
-    for s in stale:
-        findings.append(finding("JDEX-RULE", "warning", s, f"JD013: inbox item older than {days} days", store_key, blocking=False, jd_code="JD013"))
+            info["inbox_stale"] = len(payload["stale"])
+            # check-tree can also report JD013; emit it once per path.
+            seen = {f["path"] for f in findings if f.get("jd_code") == "JD013"}
+            for item in payload["stale"]:
+                path = item["path"].lstrip("/")
+                if path not in seen:
+                    findings.append(finding("JDEX-RULE", "warning", path, f"JD013: inbox item older than {days} days", store_key, blocking=False, jd_code="JD013"))
+                    seen.add(path)
     return findings, info
 
 
+# Synthetic checker fixture helpers only. Never use them to certify a store.
 def inbox_age(rows: list[dict[str, str]], days: int, now: dt.datetime) -> list[str]:
     stale = []
     for r in rows:

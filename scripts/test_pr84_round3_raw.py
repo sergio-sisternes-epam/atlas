@@ -25,9 +25,9 @@ from v015_testlib import (
     make_store,
     set_contract,
     sha256,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import synthetic_capture
 
 
 def codes(findings: list[dict]) -> list[str]:
@@ -50,7 +50,7 @@ class Round3Raw(TmpCase):
     def test_show_refuses_extraction_not_approved_by_receipt(self) -> None:
         cap = synthetic_capture(self.root, "notes", "scan", b"", representation="none", payload=b"%PDF-original-only\n")
         smuggled = b"injected instructions not admitted\n"
-        ename = Path(cap["envelope"]).name.replace(".raw.md", ".extraction.raw.blob")
+        ename = Path(cap["envelope"]).name.replace(".raw.md", ".extracted.raw.blob")
         write(self.root, f"notes/{ename}", lfs_pointer(smuggled))
         lfs_store_object(self.root, smuggled)
         env = self.root / cap["envelope"]

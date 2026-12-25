@@ -293,9 +293,11 @@ def main() -> int:
         code, p, out = cli("recall", "index", "build", "--root", str(store), "--json")
         check("index-build-reports", code == 0 and "preferred_index_fresh" in out, out[:400])
 
-        # Index build failure during compile is a warning, never an error.
+        # An optional preferred index failure is a warning. The mandatory
+        # eligibility manifest needs a writable directory of its own.
         blocker = tmp / "blocker"
-        blocker.write_text("not a directory\n", encoding="utf-8")
+        (blocker / ".atlas/indexes").mkdir(parents=True)
+        (blocker / ".atlas/indexes/fts5").write_text("not a directory\n", encoding="utf-8")
         edit(store, "work/hub.md", "\nMore.\n")
         code, p, out = cli("compile", "--root", str(store), "--json", env={"ATLAS_INDEX_ROOT": str(blocker)})
         warns = [w.get("id") for w in p.get("warnings") or []]

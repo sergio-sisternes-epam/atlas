@@ -145,6 +145,7 @@ def run(
     migration_check: bool = False,
     now: dt.datetime | None = None,
     schema_v2_validated: bool = False,
+    write_cache: bool = False,
 ) -> V015Result:
     res = V015Result()
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -181,16 +182,15 @@ def run(
     res.extras["raw"] = report.summary()
 
     # Provenance selectors (step 4) + orphans
-    if report.envelopes or eff["raw"]["enabled"]:
-        pages = list(iter_concept_md(root, staging))
-        crit, warn, referenced = provenance.check_store(root, pages, report.envelopes, store_key, verify_payloads=verify_payloads)
-        res.critical.extend(crit)
-        res.warnings.extend(warn)
-        for rel in sorted(report.envelopes):
-            if rel not in referenced:
-                res.warnings.append(
-                    caps_core.finding("RAW-ORPHAN", "warning", rel, "no memory derives from this capture", store_key, blocking=False)
-                )
+    pages = list(iter_concept_md(root, staging))
+    crit, warn, referenced = provenance.check_store(root, pages, report.envelopes, store_key, verify_payloads=verify_payloads)
+    res.critical.extend(crit)
+    res.warnings.extend(warn)
+    for rel in sorted(report.envelopes):
+        if rel not in referenced:
+            res.warnings.append(
+                caps_core.finding("RAW-ORPHAN", "warning", rel, "no memory derives from this capture", store_key, blocking=False)
+            )
 
     # Redirects (step 5)
     crit, warn = redirects.validate(root, store_key)
@@ -206,7 +206,7 @@ def run(
             res.add(f)
         res.extras["jdex"] = info
     else:
-        res.extras["jdex"] = {"enabled": False}
+        res.extras["jdex"] = {"enabled": False, "registry": eff["jdex"]["registry"], "ids": 0, "closed_ids": 0, "inbox_stale": 0}
 
     # Fleet policy (step 7)
     project = root
@@ -216,7 +216,7 @@ def run(
         project = index_location.resolve(root).project_root
     except Exception:  # noqa: BLE001 - policy cache falls back to the store root
         project = root
-    state = fleet_policy.load_state(store_key or "", fleet_policy_src, Path(project), now)
+    state = fleet_policy.load_state(store_key or "", fleet_policy_src, Path(project), now, write_cache=write_cache)
     decision = fleet_policy.decide(root, schema, state, now, store_key=store_key, fleet_compliance=fleet_compliance)
     if decision is not None:
         res.add(decision)

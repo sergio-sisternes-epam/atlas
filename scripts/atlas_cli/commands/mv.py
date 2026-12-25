@@ -22,7 +22,7 @@ from typing import Any
 
 import yaml
 
-from ..core import gitcmd, markdown_links, raw, redirects, xref
+from ..core import fleet_policy as policy, gitcmd, markdown_links, provenance, raw, redirects, xref
 from ..core.capabilities import effective
 from ..core.paths import has_symlink_component, store_root
 from ..core.schema import load_schema
@@ -50,7 +50,6 @@ class Plan:
     redirects_flattened: int = 0
     unresolved: list[dict[str, Any]] = field(default_factory=list)
     mapping: dict[str, str] = field(default_factory=dict)
-    redirect_appended: bool = True
 
 
 def _norm(p: str) -> str:
@@ -301,9 +300,13 @@ def plan_move(
     owners = _payload_owners(root, safe_files)
     for f in moved:
         new_folder = posixpath.dirname(mapping[f])
-        if not f.endswith(".raw.md") or posixpath.dirname(f) == new_folder:
+        if not f.endswith(".raw.md"):
             continue
         env = raw.read_envelope(root, f)
+        if env.meta.get("payload") and posixpath.basename(mapping[f]) != posixpath.basename(f):
+            raise MvError(3, "renaming this envelope would break its immutable payload stem")
+        if posixpath.dirname(f) == new_folder:
+            continue
         for value in (env.meta.get("payload"), (env.meta.get("extraction") or {}).get("payload") if isinstance(env.meta.get("extraction"), dict) else None):
             prel = raw._payload_rel(f, value)
             if not prel or prel in mapping:
@@ -316,6 +319,18 @@ def plan_move(
         own = owners.get(src, [])
         if own:
             raise MvError(3, f"payload {src} moves only with its envelope {own[0]}")
+    envelopes = {f for f in moved if f.endswith(".raw.md")}
+    if envelopes and reason != "jdex-migration":
+        consumers: dict[str, set[str]] = {}
+        for page in safe_files:
+            if not page.endswith(".md") or page.endswith(".raw.md"):
+                continue
+            for edge in provenance.raw_edges(root, page, provenance.page_meta(root / page)):
+                if edge.resolved in envelopes:
+                    consumers.setdefault(edge.resolved, set()).add(page)
+        for capture, pages in consumers.items():
+            if len(pages) > 1 and pages.difference(mapping):
+                raise MvError(3, f"shared raw {capture} must stay at its canonical home")
     for old, new in mapping.items():
         _check_path(root, old, "<src>")
         _check_path(root, new, "<dst>")
@@ -367,12 +382,7 @@ def plan_move(
         for e in red.active():
             if str(e.get("from")) == dst and str(e.get("to")) == src:
                 e["restored_at"] = moved_at
-    if redirects.is_inbox_path(dst):
-        # A .01 Inbox address is never published through a redirect (LINK-INTO-INBOX);
-        # only items without inbound cross-store references reach this point.
-        plan.redirect_appended = False
-    else:
-        red, plan.redirects_flattened = redirects.append(red, src, dst, moved_at, restore_reason if restore else reason, **(extra or {}))
+    red, plan.redirects_flattened = redirects.append(red, src, dst, moved_at, restore_reason if restore else reason, **(extra or {}))
     # Inbound cross-store references must resolve to the new address via the redirect.
     mapping_red = {str(e["from"]): str(e["to"]) for e in red.active()}
     for ref in inbound:
@@ -393,17 +403,27 @@ def _compile_exit(root: Path, fleet_policy: str | None = None, now: str | None =
         data = json.loads(buf.getvalue())
     except json.JSONDecodeError:
         data = {}
-    return int(code), list(data.get("critical") or [])
+    return int(code), list(data.get("critical") or []) + [
+        f for f in data.get("warnings", []) if f.get("id") not in cmd_validate.NON_BLOCKING_WARNING_IDS
+    ]
 
 
-def _restore_base(root: Path, base: str | None, created: list[str]) -> None:
-    if base:
-        gitcmd.git(root, "reset", "-q", "--hard", base, check=False)
-    for rel in created:
-        p = root / rel
-        if p.is_file() and not gitcmd.blob_oid_head(root, rel):
-            p.unlink(missing_ok=True)
-    for rel in sorted({posixpath.dirname(c) for c in created}, key=len, reverse=True):
+def _restore_base(root: Path, plan: Plan, originals: dict[str, bytes | None], index_tree: str) -> None:
+    if gitcmd.head_commit(root) != plan.base_revision:
+        raise MvError(4, "HEAD changed during move; refusing to overwrite concurrent changes")
+    for m in reversed(plan.moves):
+        src, dst = root / m["from"], root / m["to"]
+        if dst.exists() and not src.exists():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            dst.rename(src)
+    for rel, original in originals.items():
+        if original is None:
+            (root / rel).unlink(missing_ok=True)
+        else:
+            (root / rel).write_bytes(original)
+    gitcmd.git(root, "restore", "--staged", f"--source={index_tree}", "--", ".")
+    paths = set(plan.mapping.values()) | set(originals)
+    for rel in sorted({posixpath.dirname(c) for c in paths}, key=len, reverse=True):
         d = root / rel
         while rel and d.is_dir() and not any(d.iterdir()):
             d.rmdir()
@@ -413,19 +433,20 @@ def _restore_base(root: Path, base: str | None, created: list[str]) -> None:
 
 def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redirects, *, no_commit: bool, message: str, validate: bool = True, fleet_policy: str | None = None, now: str | None = None) -> str | None:
     """Apply a plan in the working tree; returns the commit or None (staged). Raises MvError(4)."""
-    base = plan.base_revision
-    if plan.redirect_appended and has_symlink_component(root, redirects.REDIRECTS_FILE):
+    if has_symlink_component(root, redirects.REDIRECTS_FILE):
         raise MvError(3, f"{redirects.REDIRECTS_FILE} crosses a symlink", "REDIRECT-MALFORMED")
-    created = [m["to"] for m in plan.moves]
-    created.extend(page for page in plan.rewrites if not (root / page).exists())
-    if plan.redirect_appended and not (root / redirects.REDIRECTS_FILE).exists():
-        created.append(redirects.REDIRECTS_FILE)
-    pre_code, _ = _compile_exit(root, fleet_policy, now) if validate else (0, [])
+    originals: dict[str, bytes | None] = {}
+    # A migration can already have staged a registry or an earlier move.
+    index_tree = gitcmd.out(root, "write-tree")
+    reverse = {dst: src for src, dst in plan.mapping.items()}
+    for path in {*plan.rewrites, redirects.REDIRECTS_FILE}:
+        rel = reverse.get(path, path)
+        originals[rel] = (root / rel).read_bytes() if (root / rel).exists() else None
     try:
         for m in plan.moves:
             dest = root / m["to"]
             dest.parent.mkdir(parents=True, exist_ok=True)
-            gitcmd.git(root, "mv", "-k", "--", m["from"], m["to"])
+            gitcmd.git(root, "mv", "--", m["from"], m["to"])
             if not dest.exists():
                 raise MvError(4, f"git mv failed for {m['from']}")
         for rel in sorted({posixpath.dirname(m["from"]) for m in plan.moves}, key=len, reverse=True):
@@ -436,15 +457,11 @@ def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redir
                 d = root / rel
         for page, text in plan.rewrites.items():
             (root / page).write_text(text, encoding="utf-8")
-        staged = set(plan.rewrites)
-        if plan.redirect_appended:
-            try:
-                redirects.save(root, red)
-            except redirects.RedirectError as e:
-                raise MvError(4, str(e), "REDIRECT-MALFORMED") from e
-            staged.add(redirects.REDIRECTS_FILE)
-        if staged:
-            gitcmd.git(root, "add", "--", *sorted(staged))
+        try:
+            redirects.save(root, red)
+        except redirects.RedirectError as e:
+            raise MvError(4, str(e), "REDIRECT-MALFORMED") from e
+        gitcmd.git(root, "add", "--", *sorted({*plan.rewrites, redirects.REDIRECTS_FILE}))
         for m in plan.moves:
             if m["raw"] and m["blob_oid"]:
                 got = gitcmd.out(root, "rev-parse", f":{m['to']}")
@@ -452,7 +469,9 @@ def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redir
                     raise MvError(4, f"raw file {m['from']} changed bytes during the move")
         if validate:
             code, critical = _compile_exit(root, fleet_policy, now)
-            if code == 2 or code > max(pre_code, 0):
+            if code != 0:
+                if any(f.get("code", f.get("id")) == "JDEX-LINK-UNRESOLVED" for f in critical):
+                    raise MvError(3, "unresolved migration reference", "JDEX-LINK-UNRESOLVED")
                 detail = "; ".join(f"{c.get('id')} {c.get('path')}: {c.get('msg')}" for c in critical[:3]) or f"compile exit {code}"
                 raise MvError(4, f"compile --migration-check failed on the staged result: {detail}")
         if no_commit:
@@ -460,7 +479,7 @@ def execute(root: Path, schema: dict[str, Any], plan: Plan, red: redirects.Redir
         gitcmd.git(root, "commit", "-q", "-m", message)
         return gitcmd.head_commit(root)
     except BaseException:
-        _restore_base(root, base, created)
+        _restore_base(root, plan, originals, index_tree)
         raise
 
 
@@ -512,7 +531,7 @@ def run(
                 "base_revision": plan.base_revision,
                 "moves": plan.moves,
                 "rewrites": [{"page": p, "count": n} for p, n in sorted(plan.rewrite_counts.items())],
-                "redirects_appended": 1 if plan.redirect_appended else 0,
+                "redirects_appended": 1,
                 "redirects_flattened": plan.redirects_flattened,
                 "unresolved": plan.unresolved,
                 "commit": None,
@@ -530,7 +549,10 @@ def run(
         payload.update({"ok": False, "error": str(e), "code": e.finding, "exit": e.exit_code})
         _emit(payload, as_json)
         return e.exit_code
-    except gitcmd.GitError as e:
+    except policy.PolicyError as e:
+        _emit({"ok": False, "error": str(e)}, as_json)
+        return 2
+    except (gitcmd.GitError, OSError) as e:
         payload.update({"ok": False, "error": str(e), "exit": 4})
         _emit(payload, as_json)
         return 4

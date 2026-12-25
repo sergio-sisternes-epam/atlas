@@ -1,8 +1,8 @@
 """``atlas jdex``: JDex migration, compliance, archival and checks (cli-contracts section 5).
 
 Planning, execution, publication, rollback and compliance are separate operations.
-Nothing here pushes unless ``--publish`` is used on a store that is not
-``--local-only``; nothing deletes evidence or rewrites history.
+Coordinated apply reserves the server lock and baseline. Only publish
+advances remote atlas; --local-only operations never contact origin.
 """
 
 from __future__ import annotations
@@ -22,19 +22,18 @@ from typing import Any
 import yaml
 
 from .. import __version__
-from ..core import fleet_policy, gitcmd, jdex, raw, redirects, xref
+from ..core import fleet_policy, gitcmd, jdex, migration_refs, raw, redirects, xref
 from ..core.capabilities import CAPABILITY_RELEASE, WAVE3_ENFORCEMENT_AT, effective
-from ..core.compile_v015 import mesh_context
+from ..core.compile_v015 import link_findings, mesh_context
+from ..core.migration_history import MIGRATION_DIR, reverse_files, staging_rollback, tree, valid_moves, validated_rollbacks
 from ..core.paths import has_symlink_component, store_root
-from ..core.schema import CONTRACT_NAME, SCHEMA_NAME, find_contract_path, load_schema
+from ..core.schema import CONTRACT_NAME, SCHEMA_NAME, find_contract_path, load_schema, staging_dir_name
 from . import mv as mvcmd
 
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 TOOL_VERSION = f"atlas {__version__} / jdex {jdex.JDEX_PROFILE}"
-MIGRATION_DIR = ".atlas/jdex-migration"
 BLOCKER_CODES = ("JDEX-LINK-UNRESOLVED", "PLAN-COLLISION", "PLAN-RESERVED-ADDRESS", "PLAN-UNVERIFIED-DEPENDENCY")
 BOUNDARIES = ("standard", "internal", "epam", "confidential_local_only")
-RESERVED_SRC = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json"})
 RESERVED_TOP = frozenset({"staging", "schema.d", "tasks", "templates", ".atlas", ".git", "mesh", ".atlas-index"})
 
 
@@ -150,7 +149,7 @@ def build_plan(
     if not gitcmd.is_repo(root) or gitcmd.head_commit(root) is None:
         raise JdexCmdError(2, "the store root must be a Git repository with at least one commit")
     store_key = str(schema.get("atlas_id") or "")
-    state = fleet_policy.load_state(store_key, fleet_policy_src, _project(root), now)
+    state = fleet_policy.load_state(store_key, fleet_policy_src, _project(root), now, write_cache=False)
     boundary = _boundary(schema, state)
     if boundary == "confidential_local_only" and not local_only:
         raise JdexCmdError(6, "confidential_local_only stores require --local-only")
@@ -164,14 +163,20 @@ def build_plan(
         reg = jdex.parse_registry_text(reg_text)
     except jdex.JdexError as e:
         raise JdexCmdError(2, f"check-index failed: {e}") from e
-    checker = jdex.find_checker()
-    if checker is not None:
+    try:
+        checker = jdex.find_checker(root)
+    except jdex.JdexError as e:
+        raise JdexCmdError(2, str(e), "JDEX-RULE") from e
+
+    def check_index(text: str) -> None:
         with tempfile.TemporaryDirectory(prefix="atlas-jdex-plan-") as tmp:
             p = Path(tmp) / "jdex.md"
-            p.write_text(reg_text, encoding="utf-8")
+            p.write_text(text, encoding="utf-8")
             code, payload = jdex._run_checker(checker, ["check-index", str(p)])
             if code != 0:
                 raise JdexCmdError(2, f"check-index failed: {payload.get('error') or payload.get('findings')}")
+    check_index(reg_text)
+    initial_registry = reg_text
     files = set(gitcmd.tracked_files(root))
     atlas_id = store_key
     inbound_refs = xref.inbound(root, atlas_id) if atlas_id else []
@@ -199,9 +204,11 @@ def build_plan(
         name = f"{cat.ac} {cat.name}".strip()
         return f"{base}/{name}" if base else name
 
-    for row in _read_mapping(mapping_path):
+    rows = _read_mapping(mapping_path)
+    reserved = RESERVED_TOP | {staging_dir_name(schema)}
+    for row in rows:
         src = mvcmd._norm(row["src"])
-        if src.split("/", 1)[0] in RESERVED_TOP or src in RESERVED_SRC:
+        if src.split("/", 1)[0] in reserved or src in mvcmd.RESERVED:
             blockers.append({"code": "PLAN-RESERVED-ADDRESS", "detail": f"{src} is a reserved Atlas path and is not moved"})
             continue
         kind = "folder" if is_dir_src(src) else "file"
@@ -209,13 +216,6 @@ def build_plan(
             moved_to = redirects.resolve_path(root, src)
             if moved_to and moved_to != src and (root / moved_to).exists():
                 continue  # already migrated through a recorded redirect (idempotence)
-            if row.get("inbox"):
-                ac = str(row["inbox"]).split(".")[0]
-                try:
-                    if (root / f"{cat_folder(ac, row.get('sys'))}/{ac}.01 Inbox/{posixpath.basename(src)}").is_file():
-                        continue  # already triaged into its inbox (inbox moves carry no redirect)
-                except KeyError:
-                    pass
             blockers.append({"code": "PLAN-UNVERIFIED-DEPENDENCY", "detail": f"{src} is not a tracked file or folder"})
             continue
         if row.get("triage"):
@@ -277,6 +277,18 @@ def build_plan(
         targets[dst] = src
         oid = gitcmd.blob_oid_head(root, src) if kind == "file" else gitcmd.out(root, "rev-parse", f"HEAD:{src}")
         moves.append({"from": src, "to": dst, "kind": kind, "raw": raw.is_raw_path(src), "blob_oid": oid})
+    if not effective(schema)["jdex"]["enabled"]:
+        assigned = {mvcmd._norm(row["src"]) for row in rows}
+        unplaced = set()
+        for path in files:
+            top = path.split("/", 1)[0]
+            if top in reserved or path in mvcmd.RESERVED or path == reg_rel:
+                continue
+            if any(path == src or path.startswith(src + "/") for src in assigned):
+                continue
+            if jdex.placement_problem(root, reg, path) is not None:
+                unplaced.add(top if not any(src.startswith(top + "/") for src in assigned) else path)
+        triage.extend({"src": src, "reason": "no placement supplied; assign an ID or category"} for src in sorted(unplaced))
     # Reject overlapping moves (a move nested inside another moved folder).
     for a in moves:
         for b in moves:
@@ -299,6 +311,8 @@ def build_plan(
         if any(r.target_path == s or r.target_path.startswith(s + "/") for s in moved_prefixes):
             consumers[r.store] = consumers.get(r.store, 0) + 1
     # Digest the planned registry (legacy marks included): --apply writes exactly these bytes.
+    if reg_text != initial_registry:
+        check_index(reg_text)
     reg_digest = "sha256:" + hashlib.sha256(reg_text.encode("utf-8")).hexdigest()
     already = reg_text == store_text and effective(schema)["jdex"]["enabled"]
     plan: dict[str, Any] = {
@@ -319,9 +333,12 @@ def build_plan(
         "moves": moves,
         "inbox": inbox,
         "triage": triage,
-        "link_impact": {"outbound": outbound, "inbound": [{"consumer": k, "references": v} for k, v in sorted(consumers.items())]},
+        "link_impact": {"outbound": outbound, "inbound": (
+            [{"references": sum(consumers.values())}] if local_only else
+            [{"consumer": k, "references": v} for k, v in sorted(consumers.items())]
+        )},
         "blockers": blockers,
-        "expected_redirects": sum(1 for m in moves if not redirects.is_inbox_path(m["to"])),
+        "expected_redirects": len(moves),
         # Additive (not in the cli-contracts plan shape): what --apply writes.
         "registry_path": reg_rel,
         "jdex_registry": None if already else reg_text,
@@ -345,12 +362,18 @@ def migrate_dry_run(root: str | None, draft: str | None, mapping: str | None, ou
         code = e.exit_code if isinstance(e, JdexCmdError) else 2
         _emit({"ok": False, "error": str(e)}, as_json, "migrate --dry-run")
         return code
-    plan_path = None
-    if out:
-        d = Path(out)
+    try:
+        d = Path(out) if out else Path(tempfile.mkdtemp(prefix="atlas-jdex-plan-"))
+        if not _outside(r, d):
+            raise OSError("plan directory must be outside the store")
         d.mkdir(parents=True, exist_ok=True)
         plan_path = d / f"{plan['migration_id']}.plan.json"
-        plan_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        with plan_path.open("x", encoding="utf-8") as stream:
+            plan_path.chmod(0o600)
+            stream.write(json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+    except OSError as e:
+        _emit({"ok": False, "error": str(e)}, as_json, "migrate --dry-run")
+        return 2
     payload = dict(plan)
     payload["ok"] = not plan["blockers"] and not plan["triage"]
     payload["plan_path"] = str(plan_path) if plan_path else None
@@ -364,19 +387,13 @@ def migrate_dry_run(root: str | None, draft: str | None, mapping: str | None, ou
 
 
 def _raw_oids(root: Path, ref: str = "HEAD") -> list[str]:
-    out = gitcmd.out(root, "ls-tree", "-r", ref)
-    oids = []
-    for line in out.splitlines():
-        meta, _, path = line.partition("\t")
-        if raw.is_raw_path(path):
-            oids.append(meta.split()[2])
-    return sorted(oids)
+    return sorted(oid for path, oid in tree(root, ref).items() if raw.is_raw_path(path))
 
 
 def _staged_raw_oids(root: Path) -> list[str]:
-    out = gitcmd.out(root, "ls-files", "-s")
+    out = gitcmd.out(root, "ls-files", "-sz")
     oids = []
-    for line in out.splitlines():
+    for line in out.split("\0"):
         meta, _, path = line.partition("\t")
         if raw.is_raw_path(path):
             oids.append(meta.split()[1])
@@ -387,7 +404,7 @@ def _today(now: dt.datetime) -> str:
     return now.astimezone(dt.timezone.utc).date().isoformat()
 
 
-def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, staging: str | None, local_only: bool, now: str | None, as_json: bool) -> int:
+def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, staging: str | None, local_only: bool, now: str | None, as_json: bool, fleet_policy_src: str | None = None) -> int:
     r = store_root(root)
     lock = None
     worktree: Path | None = None
@@ -402,8 +419,10 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
             raise JdexCmdError(2, "not a plan_version 1 plan")
         if plan.get("digest") != plan_digest(plan):
             raise JdexCmdError(3, "plan digest does not verify (the plan was modified)", "PLAN-DIGEST")
-        if plan.get("confidentiality_boundary") == "confidential_local_only" and not local_only:
-            raise JdexCmdError(6, "confidential_local_only stores require --local-only")
+        if not valid_moves(plan.get("moves")):
+            raise JdexCmdError(2, "plan moves must name store-relative from/to paths")
+        if (plan.get("local_only") or plan.get("confidentiality_boundary") == "confidential_local_only") and not local_only:
+            raise JdexCmdError(6, "this plan requires --local-only")
         schema, err = load_schema(r)
         if schema is None:
             raise JdexCmdError(2, err or "missing contract")
@@ -411,8 +430,6 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
             raise JdexCmdError(3, "plan store_key does not match this store", "PLAN-STALE")
         if gitcmd.head_commit(r) != plan.get("base_revision"):
             raise JdexCmdError(3, "HEAD is not the plan base_revision", "PLAN-STALE")
-        if plan.get("blockers") or plan.get("triage"):
-            raise JdexCmdError(3, "plan has blockers or triage items")
         dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]
         if dirty:
             raise JdexCmdError(5, "working tree is not clean")
@@ -432,7 +449,11 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
         dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]
         if dirty:
             raise JdexCmdError(5, "working tree is not clean")
-        mid = str(plan["migration_id"])
+        if plan.get("blockers") or plan.get("triage"):
+            raise JdexCmdError(3, "plan has blockers or triage items")
+        mid = _receipt_id(str(plan.get("migration_id")))
+        if mid != plan.get("migration_id"):
+            raise JdexCmdError(2, "invalid migration id")
         branch = f"atlas-migration/{mid}"
         tag = f"atlas-migration/pre-jdex-{mid}"
         if staging:
@@ -443,22 +464,31 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
         else:
             tmp_parent = Path(tempfile.mkdtemp(prefix="atlas-jdex-staging-"))
             worktree = tmp_parent / mid
-        raw_before = _raw_oids(r, plan["base_revision"])
-        gitcmd.git(r, "tag", tag, plan["base_revision"])
-        payload["baseline_tag"] = tag
+        if not _outside(r, worktree):
+            raise JdexCmdError(2, "staging worktree must be outside the store")
+        base = plan["base_revision"]
+        raw_before = _raw_oids(r, base)
+        if not local_only:
+            _check_publish_boundary(r, fleet_policy_src, now)
+        migration_refs.confirm_coverage(r, plan["store_key"], base)
+        if not local_only:
+            migration_refs.acquire(r, mid)
         try:
-            gitcmd.git(r, "worktree", "add", "-q", "-b", branch, str(worktree), plan["base_revision"])
-        except gitcmd.GitError as e:
-            gitcmd.git(r, "tag", "-d", tag, check=False)
-            raise JdexCmdError(4, f"cannot create staging worktree: {e}") from e
-        try:
-            commit = _stage_migration(worktree, plan, approved_by, when, raw_before, tag, branch, local_only, mesh_root=r)
+            migration_refs.secure_baseline(r, mid, base, local_only)
+            payload["baseline_tag"] = tag
+            gitcmd.git(r, "worktree", "add", "-q", "-b", branch, str(worktree), base)
+            try:
+                commit = _stage_migration(worktree, plan, approved_by, when, raw_before, tag, branch, local_only,
+                                          mesh_root=r, fleet_policy_src=fleet_policy_src, now=now)
+            except BaseException:
+                gitcmd.git(r, "worktree", "remove", "--force", str(worktree))
+                gitcmd.git(r, "branch", "-D", branch)
+                raise
+            gitcmd.git(r, "worktree", "remove", "--force", str(worktree))
         except BaseException:
-            gitcmd.git(r, "worktree", "remove", "--force", str(worktree), check=False)
-            gitcmd.git(r, "branch", "-D", branch, check=False)
-            gitcmd.git(r, "tag", "-d", tag, check=False)
+            if not local_only:
+                migration_refs.release(r, mid)
             raise
-        gitcmd.git(r, "worktree", "remove", "--force", str(worktree), check=False)
         payload.update(
             {
                 "ok": True,
@@ -475,10 +505,10 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
         payload.update({"ok": False, "error": str(e), "code": e.finding})
         _emit(payload, as_json, "migrate --apply")
         return e.exit_code
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, gitcmd.GitError, fleet_policy.PolicyError) as e:
+    except (OSError, ValueError, gitcmd.GitError) as e:
         payload.update({"ok": False, "error": str(e)})
         _emit(payload, as_json, "migrate --apply")
-        return 4 if isinstance(e, gitcmd.GitError) else 2
+        return 4 if lock is not None else 2
     finally:
         if lock is not None:
             from ..core.schema_upgrade import release_store_lock
@@ -486,7 +516,6 @@ def migrate_apply(plan_file: str, root: str | None, approved_by: str | None, sta
             release_store_lock(lock)
         if tmp_parent is not None:
             shutil.rmtree(tmp_parent, ignore_errors=True)
-        gitcmd.git(r, "worktree", "prune", check=False)
     _emit(payload, as_json, "migrate --apply")
     return 0
 
@@ -498,6 +527,11 @@ def _consumer_problems(mesh_root: Path, data: dict[str, Any]) -> list[str]:
     if not isinstance(impact, dict) or not isinstance(impact.get("inbound"), list):
         return ["JDEX-LINK-UNRESOLVED: invalid recorded inbound consumers"]
     consumers = impact["inbound"]
+    if data.get("local_only") and len(consumers) == 1 and isinstance(consumers[0], dict) and "consumer" not in consumers[0]:
+        targets = [m["from"] for m in data["moves"]]
+        count = sum(any(ref.target_path == p or ref.target_path.startswith(p + "/") for p in targets)
+                    for ref in xref.inbound(mesh_root, data["store_key"]))
+        return [] if count == consumers[0].get("references") else ["JDEX-LINK-UNRESOLVED: local inbound count changed"]
     if any(not isinstance(row, dict) or not isinstance(row.get("consumer"), str) or not row["consumer"] for row in consumers):
         return ["JDEX-LINK-UNRESOLVED: invalid recorded inbound consumers"]
     mounted = {store_id for store_id, _ in xref.members(mesh_root)}
@@ -507,7 +541,7 @@ def _consumer_problems(mesh_root: Path, data: dict[str, Any]) -> list[str]:
 
 def _stage_migration(
     wt: Path, plan: dict[str, Any], approved_by: str, when: dt.datetime, raw_before: list[str], tag: str, branch: str, local_only: bool = False,
-    mesh_root: Path | None = None,
+    mesh_root: Path | None = None, fleet_policy_src: str | None = None, now: str | None = None,
 ) -> str:
     mid = str(plan["migration_id"])
     day = _today(when)
@@ -521,9 +555,9 @@ def _stage_migration(
         reg = jdex.parse_registry_text(reg_text)
     except jdex.JdexError as e:
         raise JdexCmdError(4, str(e), "JDEX-RULE") from e
+    if "sha256:" + hashlib.sha256(reg_text.encode("utf-8")).hexdigest() != plan.get("jdex_registry_digest"):
+        raise JdexCmdError(4, "registry text does not match jdex_registry_digest")
     if plan.get("jdex_registry"):
-        if hashlib.sha256(reg_text.encode("utf-8")).hexdigest() != str(plan["jdex_registry_digest"])[7:]:
-            raise JdexCmdError(4, "registry text does not match jdex_registry_digest")
         idx = p.parent / "index.md"
         if has_symlink_component(wt, idx.relative_to(wt).as_posix()):
             raise JdexCmdError(4, "JDex registry index crosses a symlink", "JDEX-RULE")
@@ -568,6 +602,7 @@ def _stage_migration(
     gitcmd.git(wt, "add", "--", contract_path.name)
     schema, _ = load_schema(wt)
     assert schema is not None
+    actual_moves = []
     for m in plan.get("moves") or []:
         try:
             mplan, red = mvcmd.plan_move(
@@ -575,6 +610,13 @@ def _stage_migration(
             )
         except mvcmd.MvError as e:
             raise JdexCmdError(4, f"move {m['from']} -> {m['to']}: {e}") from e
+        if mplan.unresolved:
+            raise JdexCmdError(3, "unresolved migration reference", "JDEX-LINK-UNRESOLVED")
+        actual_moves.append({k: m.get(k) for k in ("from", "to", "kind", "raw")})
+        for item in mplan.moves:
+            if item["from"] != m["from"] and not item["from"].startswith(m["from"] + "/"):
+                actual_moves.append({"from": item["from"], "to": item["to"], "kind": "file", "raw": True})
+                red, _ = redirects.append(red, item["from"], item["to"], day, "jdex-migration", migration_id=mid)
         try:
             mvcmd.execute(wt, schema, mplan, red, no_commit=True, message="", validate=False)
         except mvcmd.MvError as e:
@@ -593,8 +635,8 @@ def _stage_migration(
         "local_only": bool(local_only or plan.get("local_only") or plan.get("confidentiality_boundary") == "confidential_local_only"),
         "registry": reg_rel,
         "jdex_registry_digest": plan["jdex_registry_digest"],
-        "moves": [{"from": m["from"], "to": m["to"], "kind": m.get("kind"), "raw": m.get("raw")} for m in plan.get("moves") or []],
-        "redirects_appended": len(plan.get("moves") or []),
+        "moves": actual_moves,
+        "redirects_appended": len(actual_moves),
         "raw_blob_oids": len(raw_before),
         "link_impact": plan.get("link_impact"),
         "published_revision": None,
@@ -602,19 +644,27 @@ def _stage_migration(
     rp = wt / receipt_rel
     rp.parent.mkdir(parents=True, exist_ok=True)
     rp.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if rp.stat().st_size > 1024 * 1024:
+        raise JdexCmdError(4, "migration receipt exceeds 1 MiB")
     gitcmd.git(wt, "add", "--", rp.relative_to(wt).as_posix())
     if _staged_raw_oids(wt) != raw_before:
         raise JdexCmdError(4, "raw blob oids changed during staging")
     consumer_problems = _consumer_problems(mesh_root or wt, receipt)
     if consumer_problems:
-        raise JdexCmdError(4, "; ".join(consumer_problems), "JDEX-LINK-UNRESOLVED")
+        raise JdexCmdError(3, "; ".join(consumer_problems), "JDEX-LINK-UNRESOLVED")
     with mesh_context(wt, mesh_root or wt):
-        code, critical = mvcmd._compile_exit(wt)
-    if code == 2:
+        code, critical = mvcmd._compile_exit(wt, fleet_policy_src, now)
+    if code != 0:
+        if _unresolved(critical):
+            raise JdexCmdError(3, "unresolved migration reference", "JDEX-LINK-UNRESOLVED")
         detail = "; ".join(f"{c.get('id') or c.get('code')} {c.get('path')}: {c.get('msg')}" for c in critical[:3])
         raise JdexCmdError(4, f"compile --migration-check failed in staging: {detail}")
     gitcmd.git(wt, "commit", "-q", "-m", f"atlas jdex migrate: {mid} (approved by {approved_by})")
     return gitcmd.head_commit(wt) or ""
+
+
+def _unresolved(findings: list[dict[str, Any]]) -> bool:
+    return any(f.get("code", f.get("id")) == "JDEX-LINK-UNRESOLVED" for f in findings)
 
 
 # ---------------------------------------------------------------- publish / rollback
@@ -640,7 +690,7 @@ def _check_publish_boundary(root: Path, fleet_policy_src: str | None, now: str |
     schema, err = load_schema(root)
     if schema is None:
         raise JdexCmdError(4, err or "missing contract")
-    state = fleet_policy.load_state(str(schema.get("atlas_id") or ""), fleet_policy_src, _project(root), fleet_policy.parse_now(now))
+    state = fleet_policy.load_state(str(schema.get("atlas_id") or ""), fleet_policy_src, _project(root), fleet_policy.parse_now(now), write_cache=False)
     if state.unknown_reason:
         raise JdexCmdError(6, f"fleet policy unavailable: {state.unknown_reason}")
     if state.binding is not None and state.source != "live":
@@ -680,10 +730,13 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
         base = gitcmd.head_commit(r)
         if [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]:
             raise JdexCmdError(5, "working tree is not clean")
-        if base is None or not _is_ancestor(r, base, tip):
+        if gitcmd.out(r, "symbolic-ref", "-q", "HEAD", check=False) != migration_refs.ATLAS:
+            raise JdexCmdError(4, "publication requires the local atlas branch")
+        if base is None or base != data.get("base_revision") or not _is_ancestor(r, base, tip):
             raise JdexCmdError(4, "migration revision is not a fast-forward of the current store")
-        remote = gitcmd.git(r, "remote", "get-url", "origin", check=False)
-        destination = gitcmd.out(r, "symbolic-ref", "HEAD") if remote.returncode == 0 else None
+        if gitcmd.git(r, "remote", "get-url", "origin", check=False).returncode:
+            raise JdexCmdError(4, "publication requires origin")
+        migration_refs.check_cutover(r, mid, base)
         with tempfile.TemporaryDirectory(prefix="atlas-jdex-publish-") as tmp:
             wt = Path(tmp) / "store"
             gitcmd.git(r, "worktree", "add", "-q", "--detach", str(wt), tip)
@@ -699,36 +752,47 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
                 data["published_revision"] = tip
                 (wt / rp_rel).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
                 gitcmd.git(wt, "add", "--", rp_rel)
-                gitcmd.git(wt, "commit", "-q", "-m", f"atlas jdex migrate: publish {mid}")
-                publication = gitcmd.out(wt, "rev-parse", "HEAD")
-                verification = _verify_migration(wt, mid, data, mesh_root=r)
+                verification = _verify_migration(wt, mid, data, mesh_root=r, fleet_policy_src=fleet_policy_src, now=now)
                 if verification["rolled_back"]:
                     raise JdexCmdError(4, "cannot publish a rolled-back migration")
                 if not verification["ok"]:
-                    raise JdexCmdError(4, "publication verification failed: " + "; ".join(verification["problems"]))
-                if gitcmd.head_commit(r) != base:
-                    raise JdexCmdError(4, "store HEAD changed during publication verification")
+                    unresolved = verification.get("unresolved")
+                    raise JdexCmdError(3 if unresolved else 4, "publication verification failed: " + "; ".join(verification["problems"]),
+                                       "JDEX-LINK-UNRESOLVED" if unresolved else None)
+                if gitcmd.out(wt, "rev-parse", f"{tip}^") != base:
+                    raise JdexCmdError(4, "expected a single migration commit on the planned baseline")
                 _check_publish_boundary(r, fleet_policy_src, now)
+                migration_refs.check_cutover(r, mid, base)
+                if gitcmd.head_commit(r) != base or gitcmd.out(r, "symbolic-ref", "HEAD") != migration_refs.ATLAS:
+                    raise JdexCmdError(4, "store HEAD changed during publication verification")
+                gitcmd.git(wt, "commit", "-q", "-m", f"atlas jdex migrate: publish {mid}")
+                publication = gitcmd.out(wt, "rev-parse", "HEAD")
                 gitcmd.git(r, "merge", "-q", "--ff-only", publication)
             finally:
                 gitcmd.git(r, "worktree", "remove", "--force", str(wt))
-        pushed = False
-        if destination is not None:
-            try:
-                gitcmd.git(r, "push", "-q", "origin", f"{publication}:{destination}")
-            except gitcmd.GitError as e:
-                # Nothing was published: restore the pre-publication branch so --publish can be retried.
-                restored = gitcmd.git(r, "reset", "-q", "--keep", base, check=False).returncode == 0
-                state = f"local store restored to {base}" if restored else f"local store left at {publication}; reset it to {base} before retrying"
-                raise JdexCmdError(4, f"push failed ({state}): {e}") from e
-            gitcmd.git(r, "fetch", "-q", "origin")
-            pushed = True
-        payload.update({"ok": True, "migration_id": mid, "published_revision": data["published_revision"], "commit": gitcmd.head_commit(r), "pushed": pushed, "compliance_state": "validated" if pushed else "migrated"})
+        try:
+            gitcmd.git(r, "push", "-q", "origin", f"{publication}:{migration_refs.ATLAS}")
+        except gitcmd.GitError as e:
+            if migration_refs.remote_oid(r, migration_refs.ATLAS) == base and gitcmd.head_commit(r) == publication:
+                gitcmd.git(r, "reset", "-q", "--keep", base)
+            raise JdexCmdError(4, f"push failed: {e}") from e
+        gitcmd.git(r, "fetch", "-q", "--no-tags", "origin", migration_refs.ATLAS)
+        if gitcmd.out(r, "rev-parse", "FETCH_HEAD") != publication or gitcmd.head_commit(r) != publication:
+            raise JdexCmdError(4, "fetched atlas tip or local HEAD differs from publication commit")
+        problems = _consumer_problems(r, data)
+        links = link_findings(r, candidate, True)
+        if problems or links:
+            unresolved = bool(problems) or _unresolved(links)
+            problems.extend(f"{f['code']}: {f['msg']}" for f in links)
+            raise JdexCmdError(3 if unresolved else 4, "; ".join(problems),
+                               "JDEX-LINK-UNRESOLVED" if unresolved else links[0]["code"])
+        migration_refs.release(r, mid)
+        payload.update({"ok": True, "migration_id": mid, "published_revision": tip, "commit": publication, "pushed": True, "compliance_state": "validated"})
     except JdexCmdError as e:
-        payload.update({"ok": False, "error": str(e)})
+        payload.update({"ok": False, "error": str(e), "code": e.finding})
         _emit(payload, as_json, "migrate --publish")
         return e.exit_code
-    except (OSError, json.JSONDecodeError, gitcmd.GitError, fleet_policy.PolicyError) as e:
+    except (OSError, ValueError, gitcmd.GitError) as e:
         payload.update({"ok": False, "error": str(e)})
         _emit(payload, as_json, "migrate --publish")
         return 4
@@ -739,109 +803,172 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
     return 0
 
 
-def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: bool, now: str | None, as_json: bool) -> int:
+def _reverse_plan(root: Path, mid: str, data: dict[str, Any], parent: str, day: str) -> tuple[mvcmd.Plan, redirects.Redirects]:
+    mapping = reverse_files(root, data, parent)
+    files = set(gitcmd.tracked_files(root))
+    red, err = redirects.load(root)
+    if err:
+        raise JdexCmdError(3, err)
+    red = red or redirects.Redirects(1, [])
+    plan = mvcmd.Plan(base_revision=parent, mapping=mapping)
+    for src, dst in mapping.items():
+        mvcmd._check_path(root, src, "migrated file")
+        mvcmd._check_path(root, dst, "original file")
+        if src not in files or not (root / src).is_file() or (root / dst).exists():
+            raise JdexCmdError(3, f"missing {src} or occupied {dst}; steward resolution required")
+        plan.moves.append({"from": src, "to": dst, "raw": raw.is_raw_path(src), "blob_oid": gitcmd.blob_oid_head(root, src)})
+    links: dict[str, str] = {}
+    for m in data["moves"]:
+        src, dst = m["to"], m["from"]
+        lineage = [e for e in red.active() if e.get("from") == dst and e.get("to") == src
+                   and e.get("migration_id") == mid and e.get("reason") == "jdex-migration"]
+        if len(lineage) != 1 or (root / dst).exists():
+            raise JdexCmdError(3, f"conflicting lineage for {dst}; steward resolution required")
+        lineage[0]["restored_at"] = day
+        later = [p for p in files - mapping.keys() if p.startswith(src + "/")]
+        if not later:
+            links[src] = dst
+            continue
+        for new, old in mapping.items():
+            if not new.startswith(src + "/"):
+                continue
+            folder = posixpath.dirname(new)
+            remaining = sorted(p for p in later if posixpath.dirname(p) == folder and p.endswith(".md") and not raw.is_raw_path(p))
+            if posixpath.basename(new) == "index.md" and remaining:
+                # Keep this navigation address live; the edited index itself travels back.
+                plan.rewrites[new] = "# Index\n\n" + f"- [Restored index](<{posixpath.relpath(old, folder)}>)\n" + "".join(
+                    f"- [{Path(p).stem}](<{Path(p).name}>)\n" for p in remaining
+                )
+            else:
+                links[new] = old
+    for src, dst in links.items():
+        red, _ = redirects.append(red, src, dst, day, "migration-rollback", migration_id=mid)
+
+    def remap(path: str) -> str:
+        return mapping.get(path) or redirects._step(links, path) or path
+
+    for path in files:
+        if not path.endswith(".md") or raw.is_raw_path(path) or has_symlink_component(root, path):
+            continue
+        target = mapping.get(path, path)
+        text, count = mvcmd._rewrite_text((root / path).read_text(encoding="utf-8"), path, target, remap, files)
+        if count:
+            plan.rewrites[target] = text
+    return plan, red
+
+
+def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: bool, now: str | None, as_json: bool, fleet_policy_src: str | None = None) -> int:
     from ..core.schema_upgrade import acquire_store_lock
 
     r = store_root(root)
     payload: dict[str, Any] = {"ok": False, "dry_run": dry_run}
     lock = None
+    wt = None
+    temporary = None
     try:
         try:
             lock = acquire_store_lock(r, "jdex-rollback")
         except FileExistsError as e:
-            raise JdexCmdError(5, "store writer lock is busy") from e
+            raise JdexCmdError(3, "store writer lock is busy") from e
         base = gitcmd.head_commit(r)
         mid = _receipt_id(receipt)
         when = fleet_policy.parse_now(now)
         branch = f"atlas-migration/{mid}"
+        if not base or gitcmd.out(r, "symbolic-ref", "-q", "HEAD", check=False) != migration_refs.ATLAS:
+            raise JdexCmdError(3, "rollback requires the local atlas branch")
         rp_rel = f"{MIGRATION_DIR}/{mid}.json"
         if has_symlink_component(r, rp_rel):
             raise JdexCmdError(4, "migration receipt crosses a symlink")
         published = (r / rp_rel).is_file()
-        if not published:
-            if not _branch_exists(r, branch):
-                raise JdexCmdError(2, f"migration {mid} is neither published nor staged")
-            payload.update({"ok": True, "migration_id": mid, "published": False, "deleted_branch": branch})
-            if not dry_run:
-                gitcmd.git(r, "worktree", "prune", check=False)
-                gitcmd.git(r, "branch", "-D", branch)
-            _emit(payload, as_json, "migrate --rollback")
-            return 0
+        if not published and not _branch_exists(r, branch):
+            raise JdexCmdError(2, f"migration {mid} is neither published nor staged")
         rollback_rel = f"{MIGRATION_DIR}/{mid}.rollback.json"
         if has_symlink_component(r, rollback_rel):
             raise JdexCmdError(4, "rollback receipt crosses a symlink")
         if (r / rollback_rel).exists():
             raise JdexCmdError(3, f"migration {mid} is already rolled back")
-        dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]
-        if dirty:
-            raise JdexCmdError(5, "working tree is not clean")
-        data = json.loads((r / rp_rel).read_text(encoding="utf-8"))
+        if any(not p.startswith(mvcmd.IGNORED_DIRTY) for p in gitcmd.dirty_paths(r)):
+            raise JdexCmdError(3, "working tree is not clean")
+        data = json.loads((r / rp_rel).read_text(encoding="utf-8") if published else gitcmd.out(r, "show", f"{branch}:{rp_rel}"))
         current_schema, err = load_schema(r)
         if current_schema is None:
             raise JdexCmdError(4, err or "missing contract")
         binding = _receipt_binding_problems(data, mid, str(current_schema.get("atlas_id") or ""))
         if binding:
             raise JdexCmdError(4, "migration receipt is not bound to this store: " + "; ".join(binding))
-        baseline_tag, receipt_moves = _rollback_inputs(r, data)
-        baseline = f"refs/tags/{baseline_tag}"
+        if data.get("local_only") and not local_only:
+            raise JdexCmdError(6, "this migration requires --local-only")
+        if not local_only:
+            _check_publish_boundary(r, fleet_policy_src, now)
+        if not published:
+            if local_only != bool(data.get("local_only")):
+                raise JdexCmdError(6, "cannot release the coordinated migration lock under --local-only")
+            payload.update({"ok": True, "migration_id": mid, "published": False, "deleted_branch": branch})
+            if not dry_run:
+                if not local_only:
+                    migration_refs.release(r, mid)
+                gitcmd.git(r, "branch", "-D", branch)
+            _emit(payload, as_json, "migrate --rollback")
+            return 0
+        if data.get("baseline_tag") != f"atlas-migration/pre-jdex-{mid}":
+            raise JdexCmdError(4, "migration receipt baseline_tag is missing or invalid")
+        baseline = f"refs/tags/{data['baseline_tag']}"
+        if gitcmd.out(r, "rev-parse", baseline) != data.get("base_revision"):
+            raise JdexCmdError(4, "baseline tag does not match the receipt revision")
         baseline_files = gitcmd.out(r, "ls-tree", "--name-only", baseline, "--", CONTRACT_NAME, SCHEMA_NAME).splitlines()
         if len(baseline_files) != 1:
             raise JdexCmdError(4, "pre-migration tag must contain exactly one store contract")
         baseline_contract = json.loads(gitcmd.out(r, "show", f"{baseline}:{baseline_files[0]}"))
         baseline_caps = baseline_contract.get("capabilities") or {}
-        moves = list(reversed(receipt_moves))
-        for m in moves:
-            if not (r / m["to"]).exists():
-                raise JdexCmdError(3, f"{m['to']} no longer exists; steward resolution required")
-            if (r / m["from"]).exists():
-                raise JdexCmdError(3, f"{m['from']} is occupied; steward resolution required")
-        payload.update({"migration_id": mid, "published": True, "moves": [{"from": m["to"], "to": m["from"]} for m in moves]})
+        plan, red = _reverse_plan(r, mid, data, base, _today(when))
+        payload.update({"migration_id": mid, "published": True, "moves": [{"from": k, "to": v} for k, v in plan.mapping.items()]})
         if dry_run:
             payload["ok"] = True
             _emit(payload, as_json, "migrate --rollback")
             return 0
-        if has_symlink_component(r, rollback_rel):
-            raise JdexCmdError(4, "rollback receipt crosses a symlink")
-        try:
-            contract_path, contract = _load_contract(r)
+        temporary = tempfile.TemporaryDirectory(prefix="atlas-jdex-rollback-")
+        stage = Path(temporary.name) / "store"
+        if not _outside(r, stage):
+            raise JdexCmdError(4, "rollback worktree must be outside the store")
+        gitcmd.git(r, "worktree", "add", "-q", "--detach", str(stage), base)
+        wt = stage
+        with mesh_context(wt, r), staging_rollback(wt):
+            contract_path, contract = _load_contract(wt)
             caps = contract.setdefault("capabilities", {})
             if "jdex" in baseline_caps:
                 caps["jdex"] = baseline_caps["jdex"]
             else:
                 caps.pop("jdex", None)
             _write_contract(contract_path, contract)
-            gitcmd.git(r, "add", "--", contract_path.name)
-            schema, _ = load_schema(r)
-            assert schema is not None
-            day = _today(when)
-            for m in moves:
-                mplan, red = mvcmd.plan_move(
-                    r, schema, m["to"], m["from"], restore=not redirects.is_inbox_path(m["to"]), reason="migration-rollback", moved_at=day,
-                    restore_reason="migration-rollback", extra={"migration_id": mid}, check_placement=False,
-                )
-                mplan.base_revision = base
-                mvcmd.execute(r, schema, mplan, red, no_commit=True, message="", validate=False)
+            gitcmd.git(wt, "add", "--", contract_path.name)
+            if plan.moves:
+                mvcmd.execute(wt, current_schema, plan, red, no_commit=True, message="", validate=False)
             rb = {
                 "receipt_version": 1,
                 "rollback_of": mid,
+                "store_key": data["store_key"],
                 "rolled_back_at": when.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "tool_version": TOOL_VERSION,
                 "base_revision": base,
-                "moves_reverted": len(moves),
+                "moves_reverted": len(plan.moves),
                 "published_rollback": True,
             }
-            rbp = r / MIGRATION_DIR / f"{mid}.rollback.json"
+            rbp = wt / rollback_rel
             rbp.write_text(json.dumps(rb, indent=2) + "\n", encoding="utf-8")
-            gitcmd.git(r, "add", "--", rbp.relative_to(r).as_posix())
-            code, critical = mvcmd._compile_exit(r)
-            if code == 2:
+            gitcmd.git(wt, "add", "--", rollback_rel)
+            problems = _consumer_problems(r, data)
+            if problems:
+                raise JdexCmdError(4, "; ".join(problems))
+            if _staged_raw_oids(wt) != _raw_oids(r, base) or mid not in validated_rollbacks(wt, data["store_key"]):
+                raise JdexCmdError(4, "rollback does not prove a complete reversal")
+            code, critical = mvcmd._compile_exit(wt, fleet_policy_src, now)
+            if code != 0:
                 detail = "; ".join(f"{c.get('id')} {c.get('path')}: {c.get('msg')}" for c in critical[:3])
                 raise JdexCmdError(4, f"compile --migration-check failed: {detail}")
-            gitcmd.git(r, "commit", "-q", "-m", f"atlas jdex migrate: rollback {mid}")
-        except BaseException:
-            gitcmd.git(r, "reset", "-q", "--hard", base or "HEAD", check=False)
-            (r / MIGRATION_DIR / f"{mid}.rollback.json").unlink(missing_ok=True)
-            raise
+            if gitcmd.head_commit(r) != base or gitcmd.out(r, "symbolic-ref", "HEAD") != migration_refs.ATLAS:
+                raise JdexCmdError(3, "atlas changed during rollback")
+            gitcmd.git(wt, "commit", "-q", "-m", f"atlas jdex migrate: rollback {mid}")
+            gitcmd.git(r, "merge", "-q", "--ff-only", gitcmd.out(wt, "rev-parse", "HEAD"))
         payload.update({"ok": True, "commit": gitcmd.head_commit(r), "rollback_receipt": f"{MIGRATION_DIR}/{mid}.rollback.json"})
     except JdexCmdError as e:
         payload.update({"ok": False, "error": str(e)})
@@ -851,7 +978,7 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
         payload.update({"ok": False, "error": str(e)})
         _emit(payload, as_json, "migrate --rollback")
         return 3
-    except (OSError, json.JSONDecodeError, gitcmd.GitError, fleet_policy.PolicyError) as e:
+    except (OSError, ValueError, gitcmd.GitError) as e:
         payload.update({"ok": False, "error": str(e)})
         _emit(payload, as_json, "migrate --rollback")
         return 4
@@ -860,7 +987,10 @@ def migrate_rollback(receipt: str, root: str | None, dry_run: bool, local_only: 
             from ..core.schema_upgrade import release_store_lock
 
             release_store_lock(lock)
-    _ = local_only
+        if wt is not None:
+            gitcmd.git(r, "worktree", "remove", "--force", str(wt))
+        if temporary is not None:
+            temporary.cleanup()
     _emit(payload, as_json, "migrate --rollback")
     return 0
 
@@ -879,8 +1009,8 @@ def store_report(
     require_header: bool = True,
 ) -> dict[str, Any]:
     key = store_key or str(schema.get("atlas_id") or "")
-    state = fleet_policy.load_state(key, flag, _project(root), now, require_header=require_header)
-    decision = fleet_policy.decide(root, schema, state, now, store_key=key, fleet_compliance=fleet_compliance)
+    state = fleet_policy.load_state(key, flag, _project(root), now, require_header=require_header, write_cache=False)
+    decision = fleet_policy.decide(root, schema, state, now, store_key=key, fleet_compliance=True)
     findings: list[dict[str, Any]] = [decision] if decision else []
     eff = effective(schema)["jdex"]
     inbox_stale = 0
@@ -921,8 +1051,10 @@ def _attest(report: dict[str, Any], root: Path | None, now: dt.datetime) -> dict
                     continue
                 try:
                     data = json.loads(p.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        plan = data.get("plan_digest")
+                    if isinstance(data, dict) and data.get("store_key") == report["store_key"] and data.get("migration_id") == p.stem:
+                        digest = data.get("plan_digest")
+                        if isinstance(digest, str) and re.fullmatch("sha256:[0-9a-f]{64}", digest):
+                            plan = digest
                 except (OSError, json.JSONDecodeError):
                     pass
     counts: dict[str, int] = {}
@@ -1127,30 +1259,13 @@ def _receipt_binding_problems(data: Any, mid: str, store_key: str) -> list[str]:
         problems.append("migration migration_id does not match the receipt filename")
     if not store_key or data.get("store_key") != store_key:
         problems.append("migration store_key does not match this store")
+    if not valid_moves(data.get("moves")):
+        problems.append("migration receipt moves must name store-relative from/to paths")
     return problems
 
 
-def _rollback_inputs(r: Path, data: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
-    """Validated ``baseline_tag`` and ``moves`` of a bound migration receipt."""
-    tag = data.get("baseline_tag")
-    if not isinstance(tag, str) or not tag or tag.startswith("-"):
-        raise JdexCmdError(4, "migration receipt baseline_tag is missing or invalid")
-    if gitcmd.git(r, "check-ref-format", f"refs/tags/{tag}", check=False).returncode != 0:
-        raise JdexCmdError(4, "migration receipt baseline_tag is missing or invalid")
-    moves = data.get("moves")
-    if moves is None:
-        moves = []
-    if not isinstance(moves, list):
-        raise JdexCmdError(4, "migration receipt moves must be a list")
-    out: list[dict[str, str]] = []
-    for m in moves:
-        if not isinstance(m, dict) or not all(isinstance(m.get(k), str) and m[k] and not redirects.path_problem(m[k]) for k in ("from", "to")):
-            raise JdexCmdError(4, "migration receipt moves must name store-relative from/to paths")
-        out.append({"from": m["from"], "to": m["to"]})
-    return tag, out
-
-
-def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Path | None = None) -> dict[str, Any]:
+def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Path | None = None,
+                      fleet_policy_src: str | None = None, now: str | None = None) -> dict[str, Any]:
     schema, _ = load_schema(r)
     store_key = str((schema or {}).get("atlas_id") or "")
     problems = _receipt_binding_problems(data, mid, store_key)
@@ -1164,9 +1279,12 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
     rollback_linked = has_symlink_component(r, rollback_rel)
     if rollback_linked:
         problems.append("rollback receipt crosses a symlink")
-    rolled_back = not migration_dir_linked and not rollback_linked and (r / rollback_rel).is_file()
+    rolled_back = mid in validated_rollbacks(r, store_key)
+    if not migration_dir_linked and not rollback_linked and (r / rollback_rel).is_file() and not rolled_back:
+        problems.append("rollback receipt does not prove a completed reversal")
+    consumers = _consumer_problems(mesh_root or r, data)
+    problems.extend(consumers)
     if not rolled_back:
-        problems.extend(_consumer_problems(mesh_root or r, data))
         if not eff["enabled"]:
             problems.append("capabilities.jdex is not enabled")
         if eff.get("migration_receipt") != f"{MIGRATION_DIR}/{mid}.json":
@@ -1178,7 +1296,7 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
         target = m["from"] if rolled_back else m["to"]
         if not (r / target).exists():
             problems.append(f"{target} is missing")
-        if not rolled_back and not redirects.is_inbox_path(m["to"]):
+        if not rolled_back:
             if red is None:
                 problems.append(f"former address {m['from']} cannot resolve without {redirects.REDIRECTS_FILE}")
                 continue
@@ -1195,13 +1313,14 @@ def _verify_migration(r: Path, mid: str, data: dict[str, Any], *, mesh_root: Pat
             problems.append("raw blobs present at the baseline are missing at HEAD")
     # A detached worktree is not listed as a member of the live mesh: validate it in that mesh.
     with mesh_context(r, mesh_root or r):
-        code, critical = mvcmd._compile_exit(r)
-    if code not in (0, 1):
+        code, critical = mvcmd._compile_exit(r, fleet_policy_src, now)
+    if code != 0:
         problems.extend(
             [f"{c.get('id') or c.get('code')} {c.get('path')}: {c.get('msg')}" for c in critical[:5]]
             or [f"compile --migration-check exited {code}"]
         )
-    return {"ok": not problems, "migration_id": mid, "rolled_back": rolled_back, "compile_exit": code, "problems": problems}
+    return {"ok": not problems, "migration_id": mid, "rolled_back": rolled_back, "compile_exit": code,
+            "unresolved": bool(consumers) or _unresolved(critical), "problems": problems}
 
 
 # ---------------------------------------------------------------- archive

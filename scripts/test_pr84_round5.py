@@ -19,9 +19,9 @@ from v015_testlib import (
     jdex_tree,
     make_store,
     page,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import configure_admission, synthetic_capture
 
 
 def _bundle(tmp_path: Path, name: str = "bundle") -> Path:
@@ -93,7 +93,7 @@ def test_move_rewrites_flow_style_relations(tmp_path):
 
 def _counting_classify():
     calls: list[str] = []
-    real = eligibility.read_page
+    real = eligibility.read_header
 
     def counted(path, version):
         calls.append(Path(path).name)
@@ -108,29 +108,31 @@ def _age(root: Path, *rels: str) -> None:
         os.utime(root / rel, (old, old))
 
 
-def test_eligibility_cache_skips_unchanged_pages_and_rereads_changed(tmp_path):
+def test_eligibility_cache_skips_unchanged_raw_and_rechecks_admissions(tmp_path):
     root = make_store(tmp_path)
-    write(root, "notes/beta.md", page("Beta"))
+    write(root, "notes/beta.md", page("Beta", type_="raw"))
     schema = contract(root)
     calls, counted = _counting_classify()
-    with patch.object(eligibility, "RACY_WINDOW_NS", 0), patch.object(eligibility, "read_page", side_effect=counted):
+    with patch.object(eligibility, "RACY_WINDOW_NS", 0), patch.object(eligibility, "read_header", side_effect=counted):
         first = eligibility.compute(root, schema, cache=True, save_cache=True)
         assert {"alpha.md", "beta.md"} <= set(calls)
         calls.clear()
         again = eligibility.compute(root, schema, cache=True, save_cache=True)
-        assert calls == [] and again["default"] == first["default"]
+        assert "beta.md" not in calls and "alpha.md" in calls and again["default"] == first["default"]
+        calls.clear()
         write(root, "notes/beta.md", page("Beta", "status: deprecated\n"))
         third = eligibility.compute(root, schema, cache=True, save_cache=True)
-        assert calls == ["beta.md"]
+        assert "beta.md" in calls
         assert "notes/beta.md" not in third["default"] and {"path": "notes/beta.md", "historical": False} in third["exits_extra"]
         calls.clear()
         write(root, "notes/gamma.md", page("Gamma"))
         fourth = eligibility.compute(root, schema, cache=True, save_cache=True)
-        assert calls == ["gamma.md"] and "notes/gamma.md" in fourth["default"]
+        assert "gamma.md" in calls and "notes/gamma.md" in fourth["default"]
 
 
 def test_recall_reuses_compile_cache_without_writing(tmp_path):
     root = make_store(tmp_path)
+    write(root, "notes/typed.md", page("Typed", type_="raw"))
     schema = contract(root)
     calls, counted = _counting_classify()
     with patch.object(eligibility, "RACY_WINDOW_NS", 0):
@@ -138,17 +140,18 @@ def test_recall_reuses_compile_cache_without_writing(tmp_path):
         cache_file = eligibility._cache_path(root)
         stamp = cache_file.stat().st_mtime_ns
         write(root, "notes/beta.md", page("Beta"))
-        with patch.object(eligibility, "read_page", side_effect=counted):
+        with patch.object(eligibility, "read_header", side_effect=counted):
             manifest, _ = eligibility.for_recall(root, schema)
-    assert calls == ["beta.md"] and "notes/beta.md" in manifest["default"]
+    assert "typed.md" not in calls and "beta.md" in calls and "notes/beta.md" in manifest["default"]
     assert cache_file.stat().st_mtime_ns == stamp
 
 
 def test_eligibility_cache_does_not_store_racy_entries(tmp_path):
     root = make_store(tmp_path)
+    write(root, "notes/alpha.md", page("Alpha", type_="raw"))
     schema = contract(root)
     calls, counted = _counting_classify()
-    with patch.object(eligibility, "read_page", side_effect=counted):
+    with patch.object(eligibility, "read_header", side_effect=counted):
         eligibility.compute(root, schema, cache=True, save_cache=True)
         calls.clear()
         eligibility.compute(root, schema, cache=True, save_cache=True)
@@ -159,7 +162,7 @@ def test_eligibility_cache_hit_cannot_admit_raw_or_staging_paths(tmp_path):
     root = make_store(tmp_path)
     schema = contract(root)
     write(root, "notes/secret.md", page("Secret"))
-    write(root, "notes/typed.md", page("Typed"))
+    write(root, "notes/typed.md", page("Typed", type_="raw"))
     with patch.object(eligibility, "RACY_WINDOW_NS", 0):
         eligibility.compute(root, schema, cache=True, save_cache=True)
         # A stale or forged "page" entry for a path that is now raw or staging is ignored.
@@ -170,7 +173,7 @@ def test_eligibility_cache_hit_cannot_admit_raw_or_staging_paths(tmp_path):
         (root / "notes/x.raw.md").write_text(page("Raw by name"))
         write(root, "notes/typed.md", page("Typed", type_="raw"))
         _age(root, "staging/secret.md", "notes/x.raw.md")
-        for rel in ("staging/secret.md", "notes/x.raw.md"):
+        for rel in ("staging/secret.md", "notes/x.raw.md", "notes/typed.md"):
             entries[rel] = {"key": eligibility._freshness_key(root / rel), "class": "page"}
         eligibility._save_page_cache(root, eligibility._cache_header(schema, "1.0"), entries)
         manifest = eligibility.compute(root, schema, cache=True, save_cache=True)
@@ -186,7 +189,7 @@ def test_eligibility_skips_outside_store_markdown_symlink_before_classification(
     link = root / "notes/escape.md"
     link.symlink_to(outside)
     calls, counted = _counting_classify()
-    with patch.object(eligibility, "read_page", side_effect=counted):
+    with patch.object(eligibility, "read_header", side_effect=counted):
         manifest = eligibility.compute(root, contract(root))
     allowed, _ = eligibility.allowed_paths(manifest, include_archived=True)
     assert "notes/escape.md" not in allowed
@@ -194,6 +197,7 @@ def test_eligibility_skips_outside_store_markdown_symlink_before_classification(
 
 
 def test_ingest_streams_source_and_lfs_object_hashes(tmp_path):
+    configure_admission()
     root = make_store(tmp_path, raw=True)
     source_bytes = b"streamed source\n"
     source = tmp_path / "source.bin"
@@ -211,7 +215,7 @@ def test_ingest_streams_source_and_lfs_object_hashes(tmp_path):
         "policy_version": None, "approval_ref": None, "allowed_signers": None,
         "link": None, "no_commit": True, "as_json": True,
     }
-    with patch.object(ingest, "_run_admission", side_effect=admit), patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
+    with patch.object(ingest, "admission_command", return_value=["unused"]), patch.object(ingest, "_run_admission", side_effect=admit), patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
         assert ingest._run(root, str(source), **source_opts) == 0
         assert source.resolve() in [Path(call.args[0]).resolve() for call in stream.call_args_list]
 
@@ -305,12 +309,14 @@ def test_migration_rollback_rejects_symlinked_input_receipt(tmp_path):
 def test_explicit_missing_jdex_checker_fails_instead_of_using_builtin(tmp_path):
     root = make_store(tmp_path, jdex=dict(JDEX_CAP))
     jdex_tree(root)
+    commit_all(root, "tracked JDex")
     schema = contract(root)
     checker = tmp_path / "missing-checker.py"
     with patch.dict(os.environ, {"ATLAS_JDEX_CHECKER": str(checker)}):
-        assert jdex.find_checker() == checker
+        with unittest.TestCase().assertRaises(jdex.JdexError):
+            jdex.find_checker(root)
         findings, info = jdex.run_rules(root, schema, now=fleet_policy.parse_now("2026-12-20T00:00:00Z"))
-    assert info["checker"] == checker.name
+    assert info["checker"] == "none"
     assert any(f.get("code") == "JDEX-RULE" and f.get("severity") == "critical" for f in findings), findings
 
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote
 
-from . import recall_index
+from . import eligibility, recall_index
 from .drivers import fts5 as fts5_driver
 from .drivers import scan as scan_driver
 from .drivers import tgrep as tgrep_driver
@@ -27,6 +29,28 @@ _FIELD_TOKEN = re.compile(
     re.I,
 )
 EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
+
+
+def preview_target(page: str, target: str, gate: Callable[[str], bool] | None) -> bool:
+    """Only preview local links that can themselves be recalled."""
+    path = unquote(target.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/").strip()
+    if not path or mentions_raw_path(path):
+        return False
+    if gate is None or "://" in path:
+        return True
+    return gate(posixpath.normpath(path.lstrip("/"))) or gate(posixpath.normpath(posixpath.join(posixpath.dirname(page), path)))
+
+
+def mentions_raw_path(value: Any) -> bool:
+    text = unquote(str(value)).lower()
+    return ".raw.md" in text or ".raw.blob" in text
+
+
+def redact_preview(hit: dict) -> None:
+    """A normal document may quote an evidence path in its prose or title."""
+    for key in ("title", "snippet", "type", "kva", "status", "work_id", "growth"):
+        if key in hit and mentions_raw_path(hit[key]):
+            hit[key] = ""
 
 
 def split_filters(query: str) -> tuple[dict[str, str], str]:
@@ -95,6 +119,7 @@ def run_recall(
     limit: int | None = None,
     withhold: Callable[[dict], bool] | None = None,
     gate: Callable[[str], bool] | None = None,
+    omitted: list[dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """``withhold`` (mesh scope): pages whose frontmatter matches are not eligible, before ranking."""
     schema, err, effective = _effective(root)
@@ -115,6 +140,16 @@ def run_recall(
         return {"ok": False, "error": str(e)}, 2
 
     filters, rest = split_filters(query)
+    if gate is None:
+        # A direct profile probe must use the same eligibility as recall run.
+        omitted = [] if allow_partial else None
+        try:
+            manifest, _ = eligibility.for_recall(root, schema, omitted=omitted)
+        except eligibility.EligibilityError as e:
+            return {"ok": False, "error": str(e), "complete": False}, 2
+        asked_exit = any(filters.get(key, "").lower() in EXIT_STATES for key in ("kva", "status"))
+        allowed, _ = eligibility.allowed_paths(manifest, include_exits=include_exits or asked_exit)
+        gate = allowed.__contains__
     policy = resolved["effective"]
     max_hits = int(limit if limit is not None else policy["limits"]["max_hits"])
     coarse = str((policy.get("coarse") or {}).get("driver") or "scan")
@@ -126,7 +161,7 @@ def run_recall(
     ephemeral = False
     generation_id = None
     fast_path = False
-    omitted: list[dict[str, str]] = []
+    omitted = list(omitted or [])
     projection_pages: list[ProjectedPage]
     corpus_digest = ""
     complete = True
@@ -135,7 +170,9 @@ def run_recall(
     index_note: str | None = None
     index_rebuilt: bool | None = None
     extra_warnings: list[dict[str, str]] = []
-    fast_gen = recall_index.find_generation(root, schema=schema, fast_path=True)
+    # A full-tree freshness hash would itself read excluded bodies for scan.
+    restricted = coarse in ("scan", "tgrep") or bool(omitted)
+    fast_gen = None if restricted else recall_index.find_generation(root, schema=schema, fast_path=True)
     if fast_gen is not None:
         projection_pages = recall_index.pages_from_db(fast_gen.db)
         corpus_digest = str(fast_gen.pointer.get("corpus_digest") or "")
@@ -145,14 +182,17 @@ def run_recall(
         fast_path = True
     else:
         try:
-            projection = project_store(root, schema, allow_partial=allow_partial)
+            projection = project_store(
+                root, schema, allow_partial=allow_partial,
+                gate=gate if restricted else None, withhold=withhold if restricted else None,
+            )
         except ProjectionError as e:
             return {"ok": False, "error": str(e), "complete": False}, 2
         projection_pages = projection["pages"]
         corpus_digest = str(projection["corpus_digest"])
-        complete = bool(projection["complete"])
-        omitted = list(projection["omitted"])
-        if recall_enabled(effective) and complete:
+        omitted.extend(projection["omitted"])
+        complete = not omitted
+        if recall_enabled(effective) and complete and not restricted:
             # Same freshness + atomic publish path as a preferred bm25 engine.
             try:
                 fresh = recall_index.ensure_fresh(
@@ -225,7 +265,7 @@ def run_recall(
             conn = recall_index.open_db(db_path)
             try:
                 weights = ((policy.get("rank") or {}).get("weights")) or None
-                ranked = fts5_driver.search(conn, rest or query, 0, weights)
+                ranked = fts5_driver.search(conn, rest or query, 0, weights, allowed={h["path"] for h in hits})
             finally:
                 conn.close()
                 if fts_ephemeral and db_path is not None:
@@ -279,12 +319,14 @@ def run_recall(
         page = by_id.get(hit["path"])
         if page:
             hit["relates_to"] = [
-                {"path": e["target"], "kind": e["kind"]} for e in page.edges[:5]
-            ]
+                {"path": e["target"], "kind": e["kind"]} for e in page.edges
+                if preview_target(page.path, e["target"], gate)
+            ][:5]
             for key in ("kva", "status", "work_id", "growth"):
                 val = page.meta.get(key)
                 if val not in (None, ""):
                     hit[key] = val
+        redact_preview(hit)
 
     max_hops = int((policy.get("retrieve") or {}).get("max_hops") or policy["limits"]["max_hops"])
     neighbourhood_block = None

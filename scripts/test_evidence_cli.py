@@ -20,9 +20,9 @@ from v015_testlib import (  # noqa: E402
     git,
     make_store,
     page,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import synthetic_capture  # noqa: E402
 
 BODY = b"".join(f"line {i:03d} of the synthetic transcript\n".encode() for i in range(1, 201))
 
@@ -92,7 +92,7 @@ class Evidence(TmpCase):
         rels = synthetic_capture(self.root, "notes", "secret", b"restricted line\n", sensitivity="restricted")
         derived_page(self.root, "notes/derived.md", rels["envelope"], rels["content_hash"])
         self.assertEqual(self.ev("--edge", "1", "--max-tokens", "5")[0], 3)
-        self.assertEqual(self.ev("--edge", "1", "--max-tokens", "5", env={"ATLAS_EVIDENCE_AUTHORISED": "1"})[0], 0)
+        self.assertEqual(self.ev("--edge", "1", "--max-tokens", "5", env={"ATLAS_EVIDENCE_AUTHORISED": "1"})[0], 3)
 
     def test_unhydrated_extraction_is_exit_5(self) -> None:
         rels = synthetic_capture(

@@ -21,21 +21,25 @@ import yaml
 
 from . import gitcmd
 from .capabilities import (
+    RAW_DEFAULTS,
     RAW_GITATTRIBUTES,
     effective,
     finding,
 )
+from .frontmatter import FrontmatterError, is_raw_type, read_header
 from .paths import has_symlink_component, join_under, regular_file
+from .receipts import timestamp
 
 ENVELOPE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]{0,79}-[0-9a-f]{8}\.raw\.md$")
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 OID_RE = re.compile(r"^[0-9a-f]{64}$")
-DATE_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 LFS_VERSION_LINE = b"version https://git-lfs.github.com/spec/v1"
 MAX_POINTER_BYTES = 200
 MAX_RECEIPT_BYTES = 8192
 MAX_OBJECT_BYTES = 2 * 1024**3
+MAX_HEADER_BYTES = RAW_DEFAULTS["frontmatter_max_bytes"]
+MAX_INLINE_BYTES = RAW_DEFAULTS["inline_max_bytes"]
 RECEIPTS_DIR = ".atlas/receipts"
 UNSAFE_PATH = "must be a non-symlink path inside the store"
 DEFERRED = "deferred until payload verification"
@@ -183,10 +187,24 @@ def unsafe_path(root: Path, rel_path: str) -> bool:
     return join_under(Path(root), rel_path) is None or has_symlink_component(Path(root), rel_path)
 
 
-def read_envelope(root: Path, rel_path: str) -> Envelope:
-    if unsafe_path(root, rel_path):
+def read_envelope(root: Path, rel_path: str, *, header_only: bool = False) -> Envelope:
+    path = Path(root) / rel_path
+    if unsafe_path(root, rel_path) or not regular_file(path):
         return Envelope(path=rel_path, data=b"", error=f"raw envelope {UNSAFE_PATH}")
-    return parse_envelope(rel_path, (Path(root) / rel_path).read_bytes())
+    with path.open("rb", buffering=0 if header_only else -1) as source:
+        if header_only:
+            header = bytearray()
+            while len(header) <= MAX_HEADER_BYTES:
+                line = source.readline(MAX_HEADER_BYTES + 1 - len(header))
+                if not line:
+                    break
+                header.extend(line)
+                if line == b"---\n" and len(header) > len(line):
+                    break
+            data = bytes(header)
+        else:
+            data = source.read(MAX_HEADER_BYTES + MAX_INLINE_BYTES + 1)
+    return parse_envelope(rel_path, data)
 
 
 def parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
@@ -217,7 +235,7 @@ def parse_lfs_pointer(data: bytes) -> tuple[str, int] | None:
     return oid[7:].decode("ascii"), int(size)
 
 
-def _index_pointer(root: Path, rel_path: str) -> tuple[str, int] | None:
+def _index_pointer(root: Path, rel_path: str) -> bytes | None:
     """Pointer recorded for ``rel_path`` in the Git index (what ``git lfs`` cleaned), if any."""
     try:
         proc = gitcmd.git(Path(root), "--literal-pathspecs", "ls-files", "-s", "-z", "--", rel_path, check=False)
@@ -238,30 +256,29 @@ def _index_pointer(root: Path, rel_path: str) -> tuple[str, int] | None:
         data = gitcmd.git(Path(root), "cat-file", "blob", blob, check=False)
     except (gitcmd.GitError, ValueError):
         return None
-    return parse_lfs_pointer(data.stdout) if data.returncode == 0 else None
+    return data.stdout if data.returncode == 0 else None
 
 
 def read_payload_pointer(root: Path, rel_path: str) -> tuple[tuple[str, int] | None, bool]:
     """``((oid, size) | None, hydrated)`` for a ``.raw.blob`` in the working tree.
 
-    A worktree pointer is used as-is. A normal ``git lfs`` checkout replaces the
-    pointer with payload bytes: those are accepted only when the file is tracked
-    with a valid index pointer *and* the bytes hash to that pointer's oid and size
-    (``hydrated`` is then true). Modified hydrated files and untracked non-pointer
-    blobs yield ``None``.
+    A smudged checkout supplies only size metadata here. The selected reader
+    must verify its bytes separately; pointer-only compile never streams them.
     """
     path = Path(root) / rel_path
-    with path.open("rb") as fh:
-        ptr = parse_lfs_pointer(fh.read(MAX_POINTER_BYTES))
-    if ptr is not None:
-        return ptr, False
-    tracked = _index_pointer(root, rel_path)
-    if tracked is None or path.stat().st_size != tracked[1]:
-        return None, False
-    got, got_size = _stream_sha256(path)
-    if got != tracked[0] or got_size != tracked[1]:
-        return None, False
-    return tracked, True
+    size = path.stat().st_size
+    indexed = _index_pointer(root, rel_path)
+    tracked = parse_lfs_pointer(indexed) if indexed else None
+    if tracked and indexed and size == tracked[1] and size != len(indexed):
+        return tracked, True
+    if size < MAX_POINTER_BYTES:
+        with path.open("rb") as fh:
+            ptr = parse_lfs_pointer(fh.read(MAX_POINTER_BYTES))
+        if ptr is not None:
+            return ptr, False
+    if tracked and size == tracked[1]:
+        return tracked, True
+    return None, False
 
 
 def make_lfs_pointer(oid: str, size: int) -> bytes:
@@ -288,7 +305,7 @@ def credential_in_uri(uri: str) -> str | None:
     return None
 
 
-def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = "staging") -> tuple[list[str], list[str]]:
+def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = "staging", *, check_type: bool = False) -> tuple[list[str], list[str]]:
     """(envelopes, payloads) store-relative POSIX paths, sorted."""
     envelopes: list[str] = []
     payloads: list[str] = []
@@ -305,6 +322,13 @@ def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = 
                 envelopes.append(rel)
             elif name.endswith(".raw.blob"):
                 payloads.append(rel)
+            elif check_type and name.endswith(".md") and regular_file(here / name):
+                try:
+                    if is_raw_type(read_header(here / name)):
+                        envelopes.append(rel)
+                except (FrontmatterError, OSError, UnicodeError):
+                    # Malformed Markdown is diagnosed by the normal page checks.
+                    continue
     return sorted(envelopes), sorted(payloads)
 
 
@@ -348,7 +372,11 @@ def load_receipts(root: Path) -> tuple[dict[str, Receipt], list[dict[str, Any]]]
             continue
         if not path.name.endswith(".receipt.json"):
             continue
-        raw = path.read_bytes()
+        with path.open("rb") as source:
+            raw = source.read(MAX_RECEIPT_BYTES + 1)
+        if len(raw) > MAX_RECEIPT_BYTES:
+            problems.append({"path": rel, "msg": f"receipt exceeds {MAX_RECEIPT_BYTES} bytes"})
+            continue
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -358,19 +386,21 @@ def load_receipts(root: Path) -> tuple[dict[str, Receipt], list[dict[str, Any]]]
             problems.append({"path": rel, "msg": "receipt must be a JSON object"})
             continue
         rid = str(data.get("receipt_id") or "")
-        expected_name = f"{rid}.receipt.json"
-        year = str(data.get("issued_at") or "")[:4]
-        if path.name != expected_name or path.parent.name != year or path.parent.parent != base:
-            problems.append({"path": rel, "msg": f"receipt path must be {RECEIPTS_DIR}/<issued_at year>/{expected_name}"})
-        if len(raw) > MAX_RECEIPT_BYTES:
-            problems.append({"path": rel, "msg": f"receipt exceeds {MAX_RECEIPT_BYTES} bytes"})
+        if rel != receipt_path_for(data):
+            problems.append({"path": rel, "msg": f"receipt path must be {RECEIPTS_DIR}/<issued_at UTC year>/{rid}.receipt.json"})
+        if rid in receipts:
+            problems.append({"path": rel, "msg": "duplicate receipt_id"})
         if rid:
             receipts[rid] = Receipt(rel, data, len(raw))
     return receipts, problems
 
 
 def receipt_path_for(receipt: dict[str, Any]) -> str:
-    return f"{RECEIPTS_DIR}/{str(receipt.get('issued_at') or '')[:4]}/{receipt.get('receipt_id')}.receipt.json"
+    try:
+        year = timestamp(receipt.get("issued_at")).year
+    except ValueError:
+        return ""
+    return f"{RECEIPTS_DIR}/{year:04d}/{receipt.get('receipt_id')}.receipt.json"
 
 
 def receipt_location_matches(root: Path, env: Envelope, rec: Receipt) -> bool:
@@ -400,16 +430,37 @@ def attribute_problems(root: Path, raw_paths: list[str], require_lines: bool) ->
     """(path, msg) pairs for the storage boundary (RAW-ATTRIBUTES)."""
     problems: list[tuple[str, str]] = []
     ga = Path(root) / ".gitattributes"
-    text = ga.read_text(encoding="utf-8", errors="replace") if ga.is_file() else ""
+    text = ga.read_text(encoding="utf-8", errors="replace") if regular_file(ga) else ""
     if require_lines:
         present = set(text.splitlines())
         for line in RAW_GITATTRIBUTES:
             if line not in present:
                 problems.append((".gitattributes", f"root .gitattributes must contain the exact line {line!r}"))
-    probes = ["sample.raw.md", "sample.raw.blob", *raw_paths]
+    probes = ["sample.raw.md", "sample.raw.blob", *(p for p in raw_paths if is_raw_path(p))]
     if gitcmd.is_repo(root):
+        # Check overrides even in empty folders, before their first capture.
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in SKIP_WALK]
+            if ".gitattributes" not in files:
+                continue
+            folder = Path(directory).relative_to(root)
+            attrs_file = Path(directory) / ".gitattributes"
+            if not regular_file(attrs_file):
+                problems.append(((folder / ".gitattributes").as_posix(), "unsafe attributes file"))
+                continue
+            probes.extend((folder / name).as_posix() for name in ("sample.raw.md", "sample.raw.blob"))
+            for pattern, _ in _attr_lines(attrs_file.read_text(encoding="utf-8", errors="replace")):
+                sample = pattern.lstrip("/").replace("**/", "").replace("*", "sample").replace("?", "x")
+                if ".." in Path(sample).parts:
+                    continue
+                if is_raw_path(sample):
+                    probes.append((folder / sample).as_posix())
+                prefix = sample.rpartition("/")[0]
+                for name in ("sample.raw.md", "sample.raw.blob"):
+                    probes.append((folder / prefix / name).as_posix())
+        probes = list(dict.fromkeys(probes))
         try:
-            attrs = gitcmd.check_attr(root, probes, ("filter", "text"))
+            attrs = gitcmd.check_attr(root, probes, ("filter", "text", "diff", "merge"))
         except gitcmd.GitError as e:
             return problems + [(".gitattributes", f"git check-attr failed: {e}")]
         for path in probes:
@@ -417,8 +468,8 @@ def attribute_problems(root: Path, raw_paths: list[str], require_lines: bool) ->
             if path.endswith(".raw.md"):
                 if a.get("filter") != "unset" or a.get("text") != "unset":
                     problems.append((path, f"git check-attr shows filter={a.get('filter')} text={a.get('text')} (expected unset/unset)"))
-            elif a.get("filter") != "lfs" or a.get("text") != "unset":
-                problems.append((path, f"git check-attr shows filter={a.get('filter')} text={a.get('text')} (expected lfs/unset)"))
+            elif a.get("text") != "unset" or any(a.get(k) != "lfs" for k in ("filter", "diff", "merge")):
+                problems.append((path, "git check-attr expected filter=lfs diff=lfs merge=lfs -text"))
     else:
         rows = _attr_lines(text)
         for path in probes:
@@ -442,8 +493,8 @@ def attribute_problems(root: Path, raw_paths: list[str], require_lines: bool) ->
             if path.endswith(".raw.md"):
                 if state.get("filter") != "unset" or state.get("text") != "unset":
                     problems.append((path, f".gitattributes resolves filter={state.get('filter')} text={state.get('text')} (expected unset/unset)"))
-            elif state.get("filter") != "lfs" or state.get("text") != "unset":
-                problems.append((path, f".gitattributes resolves filter={state.get('filter')} text={state.get('text')} (expected lfs/unset)"))
+            elif state.get("text") != "unset" or any(state.get(k) != "lfs" for k in ("filter", "diff", "merge")):
+                problems.append((path, ".gitattributes expected filter=lfs diff=lfs merge=lfs -text"))
     # De-duplicate probe noise: only report sample probes when no real path covers it.
     seen: set[tuple[str, str]] = set()
     out: list[tuple[str, str]] = []
@@ -461,7 +512,7 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
     """Published raw envelopes/payloads changed or deleted outside identical-blob relocation."""
     if not gitcmd.is_repo(root) or gitcmd.head_commit(root) is None:
         return []
-    specs = [":(glob)**/*.raw.md", ":(glob)**/*.raw.blob"]
+    specs = [":(glob)**/*.raw.md", ":(glob)**/*.raw.blob", f":(glob){RECEIPTS_DIR}/**/*.receipt.json"]
     problems: list[tuple[str, str]] = []
     try:
         log = gitcmd.out(
@@ -476,9 +527,22 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
             "--",
             *specs,
         )
-        wt = gitcmd.out(
-            root, "-c", "core.quotepath=off", "diff", "--name-status", "-M100%", "--diff-filter=MDRT", "HEAD", "--", *specs
-        )
+        # A worktree diff of smudged payloads runs the LFS clean filter. Compare
+        # those pointers via the index and stat instead, never via git diff.
+        diff = ("-c", "core.quotepath=off", "diff", "--name-status", "-M100%", "--diff-filter=MDRT")
+        staged = gitcmd.out(root, *diff, "--cached", "HEAD", "--", *specs)
+        wt = gitcmd.out(root, *diff, "--", specs[0], specs[2])
+        blobs = gitcmd.git(root, "ls-files", "-z", "--", specs[1]).stdout
+        for entry in blobs.split(b"\0"):
+            if not entry:
+                continue
+            rel = os.fsdecode(entry)
+            if unsafe_path(root, rel) or not regular_file(root / rel):
+                problems.append((rel, "published raw payload deleted or replaced in working tree"))
+            else:
+                pointer, hydrated = read_payload_pointer(root, rel)
+                if not pointer or (not hydrated and (root / rel).read_bytes() != _index_pointer(root, rel)):
+                    problems.append((rel, "published raw pointer modified in working tree"))
     except gitcmd.GitError as e:
         return [(".", f"cannot read Git history for raw immutability: {e}")]
     commit = ""
@@ -487,6 +551,8 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
             commit = line[2:12]
             continue
         problems.extend(_status_problem(line, f"commit {commit}"))
+    for line in staged.splitlines():
+        problems.extend(_status_problem(line, "index"))
     for line in wt.splitlines():
         problems.extend(_status_problem(line, "working tree"))
     return problems
@@ -548,12 +614,8 @@ def _payload_rel(envelope_rel: str, value: Any) -> str | None:
     return f"{folder}/{v}" if folder else v
 
 
-def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> tuple[bytes | None, str | None]:
-    """Bytes of the declared representation (inline body or local extraction object).
-
-    Returns (bytes, None) or (None, reason). Never downloads. With ``verify_lfs``
-    false the extraction object is never opened: the reason names ``DEFERRED``.
-    """
+def representation_source(root: Path, env: Envelope, verify_lfs: bool = True) -> tuple[bytes | Path | None, str | None]:
+    """Locate a representation, checking extraction metadata but not reading payload bytes."""
     rep = env.representation
     if rep in ("verbatim", "extracted"):
         return env.body, None
@@ -571,17 +633,30 @@ def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> t
         return None, f"extraction payload {rel} missing"
     if ptr is None:
         return None, f"extraction payload {rel} is not an LFS pointer"
+    if "sha256:" + ptr[0] != extraction.get("content_hash") or ptr[1] > MAX_OBJECT_BYTES:
+        return None, f"extraction payload {rel} pointer is corrupt"
     if not verify_lfs:
         return None, f"extraction payload {rel} object check {DEFERRED}"
-    obj = gitcmd.lfs_object_path(Path(root), ptr[0])
-    if obj is None or not obj.is_file():
-        if not hydrated:
-            return None, f"extraction payload {rel} is not hydrated"
-        obj = Path(root) / rel
-    data = obj.read_bytes()
-    if len(data) != ptr[1] or sha256_hex(data) != ptr[0]:
+    obj = Path(root) / rel if hydrated else gitcmd.lfs_object_path(Path(root), ptr[0])
+    if obj is None or not regular_file(obj):
+        return None, f"extraction payload {rel} is not hydrated"
+    if obj.stat().st_size != ptr[1]:
         return None, f"extraction payload {rel} object is corrupt"
-    return data, None
+    return obj, None
+
+
+def representation_text(root: Path, env: Envelope, verify_lfs: bool = True) -> tuple[bytes | None, str | None]:
+    """Small representations only; larger ones must use streaming selector validation."""
+    source, why = representation_source(root, env, verify_lfs)
+    if isinstance(source, Path):
+        with source.open("rb") as stream:
+            data = stream.read(MAX_INLINE_BYTES + 1)
+        if len(data) > MAX_INLINE_BYTES:
+            return None, "large extraction requires streaming"
+        if sha256_tag(data) != env.meta["extraction"]["content_hash"]:
+            return None, "extraction payload is corrupt"
+        return data, None
+    return source, why
 
 
 def utf8_ok(data: bytes) -> bool:
@@ -618,8 +693,11 @@ def check_envelope_fields(env: Envelope, limits: dict[str, Any]) -> list[tuple[s
     for key, allowed in (("origin", ORIGINS), ("sensitivity", SENSITIVITIES), ("representation", REPRESENTATIONS), ("redaction", REDACTIONS)):
         if key in meta and meta.get(key) not in allowed:
             out.append(("frontmatter", "critical", f"{key} must be one of {', '.join(allowed)}"))
-    if "captured_at" in meta and not (isinstance(meta["captured_at"], str) and DATE_TIME_RE.match(meta["captured_at"])):
-        out.append(("frontmatter", "critical", "captured_at must be an RFC 3339 timestamp"))
+    if "captured_at" in meta:
+        try:
+            timestamp(meta["captured_at"], utc_only=True)
+        except ValueError:
+            out.append(("frontmatter", "critical", "captured_at must be an RFC 3339 UTC timestamp"))
     ch = meta.get("content_hash")
     if "content_hash" in meta and not (isinstance(ch, str) and HASH_RE.match(ch)):
         out.append(("frontmatter", "critical", "content_hash must be sha256:<64 lowercase hex>"))
@@ -642,9 +720,18 @@ def check_envelope_fields(env: Envelope, limits: dict[str, Any]) -> list[tuple[s
     extraction = meta.get("extraction")
     if rep in ("extracted", "none") and not meta.get("payload"):
         out.append(("frontmatter", "critical", f"representation {rep} requires payload"))
+    if rep == "verbatim" and ("payload" in meta or "extraction" in meta):
+        out.append(("frontmatter", "critical", "verbatim cannot declare a payload or extraction"))
+    if isinstance(extraction, dict) and bool(extraction.get("payload")) != (rep == "none"):
+        out.append(("frontmatter", "critical", "extraction.payload must be present only for an external extraction"))
     if rep == "extracted" and not isinstance(extraction, dict):
         out.append(("frontmatter", "critical", "representation extracted requires extraction"))
     if extraction is not None and isinstance(extraction, dict):
+        if "extracted_at" in extraction:
+            try:
+                timestamp(extraction["extracted_at"], utc_only=True)
+            except ValueError:
+                out.append(("frontmatter", "critical", "extraction.extracted_at must be an RFC 3339 UTC timestamp"))
         ech = extraction.get("content_hash")
         if not (isinstance(ech, str) and HASH_RE.match(ech)):
             out.append(("frontmatter", "critical", "extraction.content_hash must be sha256:<64 lowercase hex>"))
@@ -697,8 +784,9 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
         if rel is None or rel_folder != env_folder:
             out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} must name a .raw.blob in the envelope folder"))
             continue
-        if not rel.endswith(".raw.blob"):
-            out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel} is not a .raw.blob"))
+        expected = env.stem + (".raw.blob" if label == "payload" else ".extracted.raw.blob")
+        if value != expected:
+            out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} must name {expected}"))
             continue
         report.payload_paths.append(rel)
         p = Path(root) / rel
@@ -735,10 +823,8 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
         if want_size is not None and size != want_size:
             out.append(("RAW-HASH-MISMATCH", "critical", f"{label} pointer size {size} != content_bytes {want_size}"))
         if verify:
-            obj = gitcmd.lfs_object_path(Path(root), oid)
-            if (obj is None or not obj.is_file()) and hydrated:
-                obj = p
-            if obj is None or not obj.is_file():
+            obj = p if hydrated else gitcmd.lfs_object_path(Path(root), oid)
+            if obj is None or not regular_file(obj):
                 out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel}: LFS object {oid[:12]} is missing"))
                 continue
             got, got_size = _stream_sha256(obj)
@@ -782,7 +868,7 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     if raw_cap.get("security_domain") and r.get("security_domain") != raw_cap.get("security_domain"):
         mismatches.append("security_domain (capabilities.raw)")
     atlas_id = schema.get("atlas_id")
-    if atlas_id and r.get("store_key") != atlas_id:
+    if not atlas_id or r.get("store_key") != atlas_id:
         mismatches.append("store_key (atlas_id)")
     extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else None
     rext = r.get("extraction") if isinstance(r.get("extraction"), dict) else None
@@ -793,6 +879,11 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     raw_payloads = r.get("payloads")
     if raw_payloads is not None and not (isinstance(raw_payloads, list) and all(isinstance(item, dict) for item in raw_payloads)):
         mismatches.append("payloads")
+    roles = (["original"] if env.meta.get("payload") else []) + (["extraction"] if extraction and extraction.get("payload") else [])
+    if sorted(str(item.get("role")) for item in _receipt_payloads(r)) != sorted(roles):
+        mismatches.append("payloads (roles)")
+    if rext and not extraction:
+        mismatches.append("extraction")
     for item in _receipt_payloads(r):
         if item.get("role") == "original" and item.get("lfs_oid") != str(env.meta.get("content_hash") or "")[7:]:
             mismatches.append("payloads[original].lfs_oid")
@@ -831,7 +922,7 @@ def validate_store(
     report = RawReport()
     root = Path(root)
     caps = effective(schema)["raw"]
-    envelopes, payloads = iter_raw_files(root)
+    envelopes, payloads = iter_raw_files(root, check_type=True)
     if not envelopes and not payloads and not caps["enabled"]:
         # Published raw history still binds: deleting every raw file must not hide RAW-MUTATED.
         for path, msg in mutation_problems(root):
@@ -855,7 +946,7 @@ def validate_store(
     from .receipts import schema_errors
 
     for rec in receipts.values():
-        errs = schema_errors(rec.data)
+        errs = schema_errors(rec.data, root)
         if errs:
             add("RAW-RECEIPT-MISSING", "critical", rec.path, "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3]))
     for rel in envelopes:

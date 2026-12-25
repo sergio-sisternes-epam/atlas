@@ -291,12 +291,14 @@ class Recovery(RawCase):
 
 
 class CapabilitiesAndCompat(RawCase):
-    def test_v013_store_output_unchanged(self) -> None:
+    def test_v013_store_has_additive_json_fields_without_new_findings(self) -> None:
         root = make_store(self.tmp, capabilities=False)
         code, data = self.compile(root)
         self.assertEqual(code, 0)
         for key in ("capabilities", "policy", "jdex", "raw", "eligibility"):
-            self.assertNotIn(key, data)
+            self.assertIn(key, data)
+        self.assertFalse(data["critical"] or data["warnings"])
+        self.assertTrue(Path(data["eligibility"]["path"]).is_file())
         self.assertFalse((root / ".atlas" / "indexes" / "eligibility").exists())
 
     def test_capabilities_block_requires_restamp(self) -> None:
@@ -339,8 +341,12 @@ class CapabilitiesAndCompat(RawCase):
         self.assertEqual(code, 0, data["critical"])
         self.assertEqual(data["capabilities"]["raw"]["security_domain"], DOMAIN)
         self.assertIsNone(data["policy"])
-        self.assertEqual(data["jdex"], {"enabled": False})
+        self.assertEqual(data["jdex"], {
+            "enabled": False, "registry": data["capabilities"]["jdex"]["registry"],
+            "ids": 0, "closed_ids": 0, "inbox_stale": 0,
+        })
         elig = data["eligibility"]
+        self.assertEqual(Path(elig["path"]), self.tmp / ".atlas/indexes/eligibility" / contract(root)["atlas_id"] / "eligibility.json")
         manifest = json.loads(Path(elig["path"]).read_text())
         self.assertEqual(manifest["store_revision"], tree(root))
         self.assertEqual(manifest["rules_version"], "0.14.0")

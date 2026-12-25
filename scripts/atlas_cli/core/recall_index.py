@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import index_location, index_publish
+from .frontmatter import is_raw_type
 from .ignore_guard import ensure_indexes_ignored
 from .index_location import IndexLocationError
 from .paths import is_symlink_entry, leading_symlink, mesh_symlink, note_skipped_symlink, skipping_symlinks
@@ -158,7 +159,7 @@ def _write_sqlite(path: Path, pages: list[ProjectedPage], digest: str) -> int:
             )
         conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
         for page in pages:
-            if page.role == "log":
+            if page.role == "log" or is_raw_type(page.meta) or page.path.endswith((".raw.md", ".raw.blob")):
                 continue
             conn.execute(
                 "INSERT INTO pages VALUES (?,?,?,?,?,?,?,?,?)",

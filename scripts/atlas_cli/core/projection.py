@@ -20,15 +20,16 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .frontmatter import FrontmatterError, read_page
+from .frontmatter import FrontmatterError, is_raw_type, read_header, split_fm, split_fm_v2
 from .overlay import overlay_files
 from .paths import (
     CONTRACT_NAME,
     SCHEMA_NAME,
     is_symlink_entry,
     note_skipped_symlink,
+    raw_alias,
     rel,
     skipping_symlinks,
     store_root,
@@ -41,7 +42,7 @@ SKIP_TOP = frozenset({"templates", ".atlas-index", ".atlas", "mesh", "schema.d",
 OVERLAY_DIR = "schema.d"
 # Bump whenever projection logic (parsing, roles, edges, eligibility) changes:
 # it is part of the corpus digest, so every existing generation rebuilds once.
-PROJECTION_VERSION = 3
+PROJECTION_VERSION = 4
 
 
 class ProjectionError(ValueError):
@@ -82,7 +83,7 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
     if skipping_symlinks() and is_symlink_entry(root):
         return []
     staging = staging_dir_name(schema)
-    skip = set(SKIP_TOP) | {staging}
+    skip = set(SKIP_TOP) | {"staging", staging}
     out: list[Path] = []
     root_r = root.resolve()
     staging_r = (root / staging).resolve()
@@ -108,13 +109,13 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
             if mesh and is_symlink_entry(path):
                 continue
             target = path.resolve()
-            if target.name.endswith((".raw.md", ".raw.blob")) or target.is_relative_to(staging_r):
+            if target.is_relative_to(staging_r):
                 continue
             if target.is_relative_to(root_r):
                 target_parts = target.relative_to(root_r).parts
                 if any(part in skip for part in target_parts[:-1]):
                     continue
-            if path.is_file():
+            if path.is_file() and (not target.is_relative_to(root_r) or not raw_alias(root, path)):
                 out.append(path)
     return sorted(out)
 
@@ -236,6 +237,7 @@ def content_digest(root: Path, schema: dict[str, Any] | None, paths: list[Path] 
     such a corpus is incomplete and never matches a complete generation.
     """
     entries: list[tuple[str, str]] = _input_entries(root)
+    version = schema_version(schema)
     for path in eligible_paths(root, schema) if paths is None else paths:
         if skipping_symlinks() and is_symlink_entry(path):
             note_skipped_symlink(path, "page")
@@ -243,8 +245,10 @@ def content_digest(root: Path, schema: dict[str, Any] | None, paths: list[Path] 
         if not _contained(root, path):
             return None
         try:
+            if path.name.endswith((".raw.md", ".raw.blob")) or is_raw_type(read_header(path, version)):
+                continue
             raw = path.read_bytes()
-        except OSError:
+        except (OSError, FrontmatterError):
             return None
         entries.append((rel(root, path), _sha256_bytes(raw)))
     return _corpus_digest(entries)
@@ -278,6 +282,9 @@ def project_store(
     root: Path,
     schema: dict[str, Any] | None,
     allow_partial: bool = False,
+    *,
+    gate: Callable[[str], bool] | None = None,
+    withhold: Callable[[dict], bool] | None = None,
 ) -> dict[str, Any]:
     version = schema_version(schema)
     pages: list[ProjectedPage] = []
@@ -291,24 +298,28 @@ def project_store(
         if not _contained(root, path):
             omitted.append({"path": rel(root, path), "reason": "root_escape"})
             continue
-        try:
-            raw = path.read_bytes()
-        except OSError as e:
-            omitted.append({"path": rel(root, path), "reason": f"unreadable:{e}"})
+        if gate is not None and not gate(rel(root, path)):
             continue
-        digest = _sha256_bytes(raw)
-        entries.append((rel(root, path), digest))
-        role = "navigation" if path.name == "index.md" else "concept"
-        if path.name == "log.md":
-            role = "log"
         try:
-            meta, body = read_page(path, version)
+            header = read_header(path, version)
+            if is_raw_type(header) or (withhold is not None and withhold(header)):
+                continue
+            raw = path.read_bytes()
+            text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            meta, body = split_fm_v2(text) if version == "2.0" else split_fm(text)
         except FrontmatterError as e:
             omitted.append({"path": rel(root, path), "reason": f"parse:{e}"})
             continue
         except OSError as e:
             omitted.append({"path": rel(root, path), "reason": f"unreadable:{e}"})
             continue
+        if is_raw_type(meta):
+            continue
+        digest = _sha256_bytes(raw)
+        entries.append((rel(root, path), digest))
+        role = "navigation" if path.name == "index.md" else "concept"
+        if path.name == "log.md":
+            role = "log"
         page_id = rel(root, path)
         pages.append(
             ProjectedPage(

@@ -15,26 +15,28 @@ attributes, store state); 4 admission denied or verification failed;
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ..core import gitcmd, raw, receipts
-from ..core.capabilities import effective
-from ..core.paths import has_symlink_component, join_under, regular_file, store_root
-from ..core.schema import load_schema, staging_dir_name
+from ..core import capabilities, fleet_policy, gitcmd, provenance, raw, receipts
+from ..core.capabilities import effective, finding
+from ..core.deployment import deployment, trusted_command
+from ..core.overlay import merge_overlays
+from ..core.paths import has_symlink_component, iter_concept_md, join_under, regular_file, store_root
+from ..core.schema import compute_stamp_shape, contract_filename, load_schema, staging_dir_name
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 ADMISSION_ENV = "ATLAS_RAW_ADMISSION_CMD"
-SIGNERS_ENV = "ATLAS_ADMISSION_ALLOWED_SIGNERS"
 
 
 class IngestError(Exception):
@@ -61,27 +63,91 @@ def _emit(as_json: bool, payload: dict[str, Any]) -> None:
         print(f"atlas ingest — FAIL [{payload.get('code')}]: {payload.get('error')}")
 
 
-def admission_command(flag: str | None) -> list[str] | None:
-    raw_cmd = flag or os.environ.get(ADMISSION_ENV, "").strip()
-    if raw_cmd:
-        return shlex.split(raw_cmd)
-    found = shutil.which("atlas-raw-admission")
-    return [found] if found else None
+def admission_command(root: Path, flag: str | None) -> list[str]:
+    try:
+        command = trusted_command(root, "raw_admission", ADMISSION_ENV)
+    except ValueError as e:
+        raise IngestError(5, "ADM-INTERNAL", f"untrusted admission command: {e}") from e
+    if flag and flag != str(command):
+        raise IngestError(5, "ADM-INTERNAL", "--admission-cmd differs from trusted deployment")
+    return [str(command)]
+
+
+def _trusted_signers(root: Path, requested: str | None) -> Path:
+    try:
+        return receipts.trusted_signers(root, requested)
+    except ValueError as e:
+        raise IngestError(4, "ADM-SIGNER-UNTRUSTED", f"receipt signature unchecked: {e}") from e
+
+
+def _require_signature(root: Path, data: dict[str, Any], requested: str | None) -> None:
+    ok, code, msg = receipts.verify_signature(data, _trusted_signers(root, requested))
+    if not ok:
+        raise IngestError(4, code, msg)
 
 
 def _preflight(root: Path) -> dict[str, Any]:
     schema, err = load_schema(root)
     if schema is None:
         raise IngestError(3, "schema_present", err or "missing contract")
+    name = contract_filename(root) or "CONTRACT.json"
+    _, stamp_error = compute_stamp_shape(name, schema)
+    if stamp_error:
+        raise IngestError(3, "stamp_shape", stamp_error)
+    merged, issues, _ = merge_overlays(schema, root)
+    issues += capabilities.validate(schema, name) + capabilities.validate(merged, name)
+    if issues:
+        raise IngestError(3, issues[0]["id"], issues[0]["msg"])
+    if merged.get("capabilities") != schema.get("capabilities"):
+        raise IngestError(3, "schema_v2", "an overlay cannot change raw admission capabilities")
+    schema = merged
     caps = effective(schema)["raw"]
     if not caps["enabled"]:
         raise IngestError(3, "RAW-CAPABILITY-DISABLED", "capabilities.raw.enabled is false; raw ingestion is refused")
     if not gitcmd.is_repo(root):
         raise IngestError(3, "RAW-ATTRIBUTES", "raw ingestion needs the store to be a Git repository root")
+    store = schema.get("atlas_id")
+    try:
+        grants = deployment(root).get("raw_ingest_stores")
+    except ValueError as e:
+        raise IngestError(3, "ADM-RAW-DISABLED", str(e)) from e
+    if not isinstance(store, str) or not store or not isinstance(grants, dict) or grants.get(store) != caps["security_domain"]:
+        raise IngestError(3, "ADM-RAW-DISABLED", "store and security domain are not enabled for raw admission in the deployment")
+    state = fleet_policy.load_state(store, None, root, dt.datetime.now(dt.timezone.utc), write_cache=False)
+    if state.unknown_reason or (state.binding and not state.entry):
+        raise IngestError(3, "ADM-POLICY-UNKNOWN", "cannot establish store confidentiality")
+    if (state.entry or {}).get("confidentiality_boundary") == "confidential_local_only" or schema.get("confidentiality_boundary") == "confidential_local_only":
+        raise IngestError(3, "ADM-RAW-DISABLED", "confidential local stores cannot ingest raw content")
     problems = raw.attribute_problems(root, [], require_lines=True)
     if problems:
         raise IngestError(3, "RAW-ATTRIBUTES", "; ".join(f"{p}: {m}" for p, m in problems))
     return schema
+
+
+def _graph_gate(root: Path, schema: dict[str, Any], no_commit: bool) -> None:
+    from . import validate
+
+    store = schema["atlas_id"]
+    report = raw.validate_store(root, schema, verify_payloads=True, store_key=store)
+    problems = list(report.critical)
+    if not problems:
+        pages = list(iter_concept_md(root, staging_dir_name(schema)))
+        problems, _, _ = provenance.check_store(root, pages, report.envelopes, store, verify_payloads=True)
+    if problems:
+        raise IngestError(4, problems[0]["id"], "store-side verification failed: " + "; ".join(f"{f['id']} {f['path']}: {f['msg']}" for f in problems))
+    if not no_commit:
+        # Apply the store's memory, gist, schema and link rules without publishing indexes.
+        with redirect_stdout(io.StringIO()):
+            result = validate.run(str(root), as_json=True, dry_run=True)
+        if result != 0:
+            raise IngestError(4, "validation", f"graph validation failed (compile exit {result})")
+
+
+def _stage_manifest(workspace: Path, store: str, envelope: str) -> None:
+    staged = finding("RAW-STAGED", "info", envelope, "verified capture pending local commit", store, blocking=False)
+    path = workspace / "manifest.json"
+    with path.open("x", encoding="utf-8") as output:
+        json.dump({"findings": [staged]}, output, indent=2)
 
 
 def _find_duplicate(root: Path, content_hash: str, domain: str | None, staging: str) -> str | None:
@@ -338,6 +404,9 @@ def run(
     except IngestError as e:
         _emit(as_json, {"ok": False, "code": e.finding, "error": str(e), "root": str(r)})
         return e.exit_code
+    except (gitcmd.GitError, OSError, ValueError) as e:
+        _emit(as_json, {"ok": False, "code": "ADM-INTERNAL", "error": str(e), "root": str(r)})
+        return 4
     finally:
         if lock is not None:
             release_store_lock(lock)
@@ -363,13 +432,18 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         lexical = os.path.normpath(os.path.join(r, o["link"]))
         if has_symlink_component(r, canonical) or lexical not in (os.path.normpath(r / canonical), str(r.resolve() / canonical)):
             raise IngestError(2, "usage", f"--link page {o['link']} must not be or cross a symlink")
+        from .validate import GIST_PARENT_TYPES
+
+        if link_path.suffix != ".md" or Path(canonical).is_relative_to(staging) or provenance.page_meta(link_path).get("type") not in GIST_PARENT_TYPES:
+            raise IngestError(2, "usage", "--link must be a memory page outside staging")
         o["link"] = canonical
     if gitcmd.is_repo(r) and gitcmd.head_commit(r) is not None:
         dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(".atlas/indexes") and not p.startswith(".atlas/policy") and p != ".atlas-upgrade.lock"]
         if dirty and not o["no_commit"]:
             raise IngestError(3, "dirty", f"working tree is not clean ({len(dirty)} paths); commit or use --no-commit")
 
-    workspace = Path(tempfile.mkdtemp(prefix="atlas-ingest-"))
+    workspace = Path(tempfile.mkdtemp(prefix=".atlas-ingest-", dir=r.resolve().parent))
+    keep_workspace = False
     try:
         if o["bundle"]:
             bundle = Path(o["bundle"]).expanduser().resolve()
@@ -394,17 +468,13 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                 raise IngestError(2, "usage", "--folder must be a store-relative content folder")
             if Path(folder).is_relative_to(staging):
                 raise IngestError(2, "usage", "--folder must not be inside the configured staging directory")
-            cmd = admission_command(o["admission_cmd"])
-            if cmd is None:
-                raise IngestError(5, "ADM-INTERNAL", f"no admission available: pass --admission-cmd, set {ADMISSION_ENV}, or install atlas-raw-admission (or use --bundle)")
+            cmd = admission_command(r, o["admission_cmd"])
+            _trusted_signers(r, o["allowed_signers"])
             for key in ("policy", "signing_key", "public_key", "audit_log"):
                 if not o[key]:
                     raise IngestError(2, "usage", f"--{key.replace('_', '-')} is required for admission")
             source_digest, _ = raw._stream_sha256(src)
             source_hash = "sha256:" + source_digest
-            dup = _find_duplicate(r, source_hash, domain, str(staging))
-            if dup:
-                return _dedup(r, schema, dup, source_hash, o, as_json)
             day = o["date"] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
                 raise IngestError(2, "usage", "--date must be YYYY-MM-DD")
@@ -429,7 +499,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             if admitted.content_hash[7:15] != hash8:
                 # Transformed admission changed the bytes: re-admit at the bound name.
                 shutil.rmtree(workspace)
-                workspace.mkdir()
+                workspace.mkdir(mode=0o700)
                 gitcmd.git(workspace, "init", "-q")
                 artifact = f"{folder}/{day}-{o['slug']}-{admitted.content_hash[7:15]}.raw.md"
                 _run_admission(cmd, src, artifact, workspace, opts)
@@ -447,11 +517,15 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         if env.error:
             raise IngestError(4, "frontmatter", f"admitted envelope invalid: {env.error}")
         overrides = {"title": o["title"], "origin": o["origin"], "description": o["description"]}
-        rewritten = _safe_bundle_file(src_root, env_rel).read_bytes()
+        rewritten = env.data
         if any(v is not None for v in overrides.values()):
             rewritten = _rewrite_frontmatter(rewritten, overrides)
         env = raw.parse_envelope(env_rel, rewritten)
-        receipt_data = json.loads(_safe_bundle_file(src_root, rec_rel).read_text(encoding="utf-8"))
+        recs, receipt_problems = raw.load_receipts(src_root)
+        if receipt_problems or len(recs) != 1:
+            raise IngestError(4, "ADM-RECEIPT-INVALID", receipt_problems[0]["msg"] if receipt_problems else "missing admitted receipt")
+        rec = next(iter(recs.values()))
+        receipt_data = rec.data
 
         # Verification in the private workspace (fail closed). The incoming
         # bundle (bytes, receipt, payloads, signature) is verified before any
@@ -460,7 +534,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         for code, sev, msg in raw.check_envelope_fields(env, caps):
             if sev == "critical":
                 problems.append(f"{code}: {msg}")
-        schema_errs = receipts.schema_errors(receipt_data)
+        schema_errs = receipts.schema_errors(receipt_data, r)
         if schema_errs:
             problems.append("ADM-RECEIPT-INVALID: " + "; ".join(schema_errs[:3]))
         if rec_rel != raw.receipt_path_for(receipt_data):
@@ -473,16 +547,13 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         for code, sev, msg in raw.check_payloads(src_root, env, False, raw.RawReport(), rmap[str(receipt_data.get("receipt_id"))], caps):
             if sev == "critical":
                 problems.append(f"{code}: {msg}")
-        signers = o["allowed_signers"] or os.environ.get(SIGNERS_ENV)
-        signature_verified = False
-        if signers:
-            ok, code, msg = receipts.verify_signature(receipt_data, Path(signers).expanduser())
-            if not ok:
-                problems.append(f"{code}: {msg}")
-            signature_verified = ok
+        if problems:
+            raise IngestError(4, problems[0].split(":", 1)[0], "admitted bundle failed verification: " + " | ".join(problems))
+        _require_signature(r, receipt_data, o["allowed_signers"])
         objects: list[tuple[str, Path, str, int]] = []
         for prel in ptr_rels:
-            ptr = raw.parse_lfs_pointer(_safe_bundle_file(src_root, prel).read_bytes())
+            with _safe_bundle_file(src_root, prel).open("rb") as source_file:
+                ptr = raw.parse_lfs_pointer(source_file.read(raw.MAX_POINTER_BYTES))
             if ptr is None:
                 problems.append(f"RAW-PAYLOAD-MISSING: {prel} is not an LFS pointer")
                 continue
@@ -508,6 +579,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
 
         dup = _find_duplicate(r, env.content_hash, domain, str(staging))
         if dup:
+            if raw.read_envelope(r, dup).meta.get("sensitivity") != env.meta.get("sensitivity"):
+                raise IngestError(4, "ADM-RECEIPT-MISMATCH", "duplicate sensitivity differs from the canonical capture")
             return _dedup(r, schema, dup, env.content_hash, o, as_json)
 
         for dest_rel in destinations:
@@ -519,6 +592,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         if problems:
             raise IngestError(4, "destination", "admitted bundle cannot be published: " + " | ".join(problems))
 
+        _stage_manifest(workspace, store_key, env_rel)
+        keep_workspace = src_root == workspace
         # Publish into the store (envelope, pointers, receipt, local LFS objects).
         written: list[Path] = []
         created_objects: dict[str, tuple[Path, int]] = {}
@@ -555,18 +630,17 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             linked = False
             if o["link"]:
                 linked = append_derived_from(r / o["link"], env_rel, env.content_hash)
-            # Post-write gate: the store-side raw checks must pass for the new capture.
-            report = raw.validate_store(r, schema, verify_payloads=True, store_key=store_key)
-            mine = [f for f in report.critical if f.get("path") in {env_rel, rec_rel, *ptr_rels, "sample.raw.md", "sample.raw.blob", ".gitattributes"}]
-            if mine:
-                raise IngestError(4, mine[0]["id"], "store-side verification failed: " + "; ".join(f"{f['id']} {f['path']}: {f['msg']}" for f in mine))
+            _graph_gate(r, schema, o["no_commit"])
+            installed, errors = raw.load_receipts(r)
+            if errors or installed.get(str(receipt_data["receipt_id"])) != rec:
+                raise IngestError(4, "ADM-RECEIPT-MISMATCH", "admitted receipt changed during ingest")
             commit = None
             paths = [env_rel, rec_rel, *ptr_rels] + ([o["link"]] if o["link"] else [])
             gitcmd.git(r, "add", "--", *paths)
             if not o["no_commit"]:
                 gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: {Path(env_rel).name}", "--", *paths)
                 commit = gitcmd.head_commit(r)
-        except BaseException:
+        except BaseException as e:
             for p in written:
                 p.unlink(missing_ok=True)
             if o["link"] and link_snapshot is not None:
@@ -576,7 +650,11 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             for oid, (obj, inode) in created_objects.items():
                 if obj.exists() and obj.stat().st_ino == inode and not _lfs_object_shared(r, oid):
                     obj.unlink()
+            if keep_workspace and isinstance(e, Exception):
+                code = e.finding if isinstance(e, IngestError) else "ADM-INTERNAL"
+                raise IngestError(4, code, f"{e}; resume verified capture with --bundle {workspace}") from e
             raise
+        keep_workspace = False
         payload = {
             "ok": True,
             "root": str(r),
@@ -588,32 +666,30 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             "content_hash": env.content_hash,
             "representation": env.representation,
             "payloads": [p for p, *_ in objects],
-            "signature_verified": signature_verified,
+            "signature_verified": True,
             "linked": o["link"] if linked else None,
             "commit": commit,
         }
         _emit(as_json, payload)
         return 0
     finally:
-        shutil.rmtree(workspace, ignore_errors=True)
+        if not keep_workspace:
+            shutil.rmtree(workspace, ignore_errors=True)
 
 
 def _dedup(r: Path, schema: dict[str, Any], existing: str, content_hash: str, o: dict[str, Any], as_json: bool) -> int:
     """Repeat acquisition: append provenance to the canonical capture; never mutate it."""
     env = raw.read_envelope(r, existing)
-    recs, _ = raw.load_receipts(r)
+    recs, receipt_problems = raw.load_receipts(r)
     adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
     rec = recs.get(str(adm.get("receipt_id") or ""))
     problems = raw.check_envelope_fields(env, effective(schema)["raw"])
     problems += raw.check_receipt(env, recs, schema)
-    problems += raw.check_payloads(r, env, True, raw.RawReport(), rec, effective(schema)["raw"])
-    if env.error or rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or any(sev == "critical" for _, sev, _ in problems):
+    if env.error or receipt_problems or rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data, r) or any(sev == "critical" for _, sev, _ in problems):
         raise IngestError(4, "ADM-RECEIPT-INVALID", "existing duplicate failed integrity or receipt validation")
-    signers = o["allowed_signers"] or os.environ.get(SIGNERS_ENV)
-    if signers:
-        ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
-        if not ok:
-            raise IngestError(4, code, msg)
+    _require_signature(r, rec.data, o["allowed_signers"])
+    if raw.check_payloads(r, env, True, raw.RawReport(), rec, effective(schema)["raw"]):
+        raise IngestError(4, "ADM-RECEIPT-INVALID", "existing duplicate failed payload verification")
     linked = False
     commit = None
     if o["link"]:
@@ -621,6 +697,7 @@ def _dedup(r: Path, schema: dict[str, Any], existing: str, content_hash: str, o:
         try:
             linked = append_derived_from(r / o["link"], existing, content_hash)
             if linked:
+                _graph_gate(r, schema, o["no_commit"])
                 gitcmd.git(r, "add", "--", o["link"])
                 if not o["no_commit"]:
                     gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: link {Path(existing).name}", "--", o["link"])
@@ -628,5 +705,5 @@ def _dedup(r: Path, schema: dict[str, Any], existing: str, content_hash: str, o:
         except BaseException:
             _restore_link(r, o["link"], snapshot)
             raise
-    _emit(as_json, {"ok": True, "root": str(r), "deduplicated": True, "envelope": existing, "content_hash": content_hash, "linked": o["link"] if linked else None, "commit": commit})
+    _emit(as_json, {"ok": True, "signature_verified": True, "root": str(r), "deduplicated": True, "envelope": existing, "content_hash": content_hash, "linked": o["link"] if linked else None, "commit": commit})
     return 0

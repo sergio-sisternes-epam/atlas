@@ -39,9 +39,9 @@ from v015_testlib import (
     make_store,
     page,
     set_contract,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import configure_admission, synthetic_capture
 
 
 def test_system_qualified_placement_and_checker(tmp_path):
@@ -94,10 +94,10 @@ def test_staging_target_and_alias_are_ineligible(tmp_path):
 
 def test_eligibility_rejects_symlinked_base(tmp_path):
     for base in (".atlas", ".atlas/indexes"):
-        root = make_store(tmp_path, "store-" + base.replace("/", "-"))
+        root = make_store(tmp_path / base.replace("/", "-"))
         outside = tmp_path / ("outside-" + base.replace("/", "-"))
         outside.mkdir()
-        target = root / base
+        target = root.parent / base
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(outside, target_is_directory=True)
         with unittest.TestCase().assertRaises(index_location.IndexLocationError):
@@ -209,6 +209,7 @@ def test_move_rewrites_reference_definitions_and_validate_checks_them(tmp_path):
 
 
 def test_ingest_respects_and_releases_writer_lock(tmp_path):
+    configure_admission()
     root = make_store(tmp_path, raw=True)
     lock = acquire_store_lock(root, "test")
     try:

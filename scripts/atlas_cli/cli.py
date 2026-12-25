@@ -472,10 +472,10 @@ def recall_run_cmd(
     rrf_k: str | None,
 ) -> None:
     """Discover concepts (tool). Agent protocol is path recall + B17 card."""
-    _ = fleet_policy  # accepted for contract parity; policy never blocks recall (cli-contracts 2.6)
     raise SystemExit(
         cmd_search.run_scoped(
-            root, query, limit, as_json, engine, include_exits, profile, allow_partial, scope, rrf_k, include_archived
+            root, query, limit, as_json, engine, include_exits, profile, allow_partial, scope, rrf_k, include_archived,
+            fleet_policy=fleet_policy,
         )
     )
 
@@ -743,7 +743,7 @@ def graph_export_cmd(
 @click.option("--source-uri", default=None)
 @click.option("--bundle", default=None, help="pre-admitted bundle directory (envelope, pointers, receipt)")
 @click.option("--lfs-objects", default=None, help="LFS object directory for --bundle payloads")
-@click.option("--admission-cmd", default=None, help="admission command (default: $ATLAS_RAW_ADMISSION_CMD or atlas-raw-admission)")
+@click.option("--admission-cmd", default=None, help="must match the deployment-pinned raw admission command")
 @click.option("--policy", default=None, help="admission policy JSON")
 @click.option("--signing-key", default=None, help="admission signing key (held by the admission service)")
 @click.option("--public-key", default=None)
@@ -751,7 +751,7 @@ def graph_export_cmd(
 @click.option("--quota-approvals", default=None)
 @click.option("--policy-version", default=None)
 @click.option("--large-object-approval-ref-id", "approval_ref", default=None)
-@click.option("--allowed-signers", default=None, help="verify the receipt signature with ssh-keygen -Y verify")
+@click.option("--allowed-signers", default=None, help="must match the deployment's trusted SSH allowed-signers file")
 @click.option("--link", default=None, help="memory page to receive a derived_from edge")
 @click.option("--no-commit", is_flag=True, help="stage instead of committing")
 @click.option("--json", "as_json", is_flag=True)
@@ -860,9 +860,9 @@ def jdex_migrate_cmd(root, dry_run, apply_plan, publish, rollback, draft, mappin
         click.echo("atlas jdex migrate: choose exactly one of --dry-run, --apply, --publish, --rollback", err=True)
         raise SystemExit(2)
     if rollback:
-        raise SystemExit(cmd_jdex.migrate_rollback(rollback, root, dry_run, local_only, now, as_json))
+        raise SystemExit(cmd_jdex.migrate_rollback(rollback, root, dry_run, local_only, now, as_json, fleet_policy))
     if apply_plan:
-        raise SystemExit(cmd_jdex.migrate_apply(apply_plan, root, approved_by, staging, local_only, now, as_json))
+        raise SystemExit(cmd_jdex.migrate_apply(apply_plan, root, approved_by, staging, local_only, now, as_json, fleet_policy))
     if publish:
         raise SystemExit(cmd_jdex.migrate_publish(publish, root, local_only, as_json, fleet_policy, now))
     raise SystemExit(cmd_jdex.migrate_dry_run(root, draft, mapping, out, now, local_only, fleet_policy, as_json))
