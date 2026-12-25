@@ -218,12 +218,15 @@ def _md_destination(raw: str) -> str:
 
 
 def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
-    from ..core.markdown_links import reference_destinations
+    from ..core import markdown_links
 
     issues: list[dict] = []
     parent = path.parent
     targets = [_md_destination(m.group(2)) for m in MD_LINK.finditer(body)]
-    targets.extend(_md_destination(destination) for _, _, destination in reference_destinations(body))
+    targets.extend(
+        markdown_links.decode_reference_destination(destination)
+        for _, _, destination in markdown_links.reference_destinations(body)
+    )
     for target in targets:
         target = target.split("#", 1)[0]
         if not target or target.startswith(("http://", "https://", "mailto:", "atlas://")):

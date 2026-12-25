@@ -284,10 +284,10 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
             count += 1
             edits.append((match.start(2), match.end(2), f"<{new}>" if angled or " " in new else new))
     for start, end, dest in markdown_links.reference_destinations(visible):
-        angled = dest.startswith("<")
-        new = relink(dest[1:-1] if angled else dest)
+        new = relink(markdown_links.decode_reference_destination(dest))
         if new is not None:
-            edits.append((start, end, f"<{new}>" if angled or " " in new else new))
+            replacement = markdown_links.encode_reference_destination(new, angled=dest.startswith("<"))
+            edits.append((start, end, replacement))
             count += 1
     for match in WIKILINK.finditer(visible):
         start, end = match.span(1)

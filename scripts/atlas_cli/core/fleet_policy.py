@@ -140,14 +140,12 @@ def resolve_binding(flag: str | None, project: Path) -> Binding | None:
     host = Path(xdg) / "atlas" / BINDING_NAME
     unreadable = Binding("host", str(host), digest="unreadable-binding")
     try:
-        info = host.lstat()
+        host.lstat()
     except FileNotFoundError:
         return None
     except OSError:
         return unreadable
     try:
-        if info.st_nlink != 1:
-            return unreadable
         data = json.loads(trusted_file(host, project).read_text(encoding="utf-8"))
     except (OSError, RuntimeError, ValueError):
         return unreadable

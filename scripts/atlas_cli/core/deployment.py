@@ -21,10 +21,13 @@ def trusted_file(path: Path, root: Path) -> Path:
                 info.st_mode & 0o022 and not (part != path and info.st_mode & stat.S_ISVTX and info.st_uid == 0)
             ):
                 raise ValueError("unsafe owner or permissions on deployment input")
-            if part != path and ((part / "CONTRACT.json").exists() or (part / "SCHEMA.json").exists()):
+            if part == path:
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("deployment input is not a regular file")
+                if info.st_nlink != 1:
+                    raise ValueError("deployment input must not have hard links")
+            elif (part / "CONTRACT.json").exists() or (part / "SCHEMA.json").exists():
                 raise ValueError("deployment input inside a store")
-        if not path.is_file():
-            raise ValueError("deployment input is not a regular file")
     except OSError as e:
         raise ValueError("deployment input is unavailable") from e
     return path

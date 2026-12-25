@@ -3,6 +3,8 @@
 import contextlib
 import io
 import subprocess
+import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -106,3 +108,15 @@ def test_close_runs_staged_gate_and_restores_on_failure(tmp_path):
         code, data = atlas_json("jdex", "archive", "--close", "10.12", *extra, "--root", str(root), "--now", NOW)
         assert code == 4 and "compile --migration-check failed" in data["error"], data
         _assert_untouched(root, head, registry)
+
+
+if __name__ == "__main__":
+    def run_case(fn):
+        with tempfile.TemporaryDirectory(prefix="atlas-pr84-r7-") as directory:
+            fn(Path(directory))
+
+    suite = unittest.TestSuite(
+        unittest.FunctionTestCase(lambda fn=fn: run_case(fn), description=name)
+        for name, fn in sorted(globals().copy().items()) if name.startswith("test_") and callable(fn)
+    )
+    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

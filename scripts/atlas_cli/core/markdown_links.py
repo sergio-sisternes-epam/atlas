@@ -4,11 +4,25 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-
+from string import punctuation
 
 _DEFINITION = re.compile(r"^ {0,3}\[(?:\\.|[^\]\\\n])+\]:[ \t]*")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _TITLE = re.compile(r'''^[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*$''')
+_PUNCTUATION_ESCAPE = re.compile(rf"\\([{re.escape(punctuation)}])")
+
+
+def decode_reference_destination(destination: str) -> str:
+    if destination.startswith("<"):
+        destination = destination[1:-1]
+    return _PUNCTUATION_ESCAPE.sub(r"\1", destination)
+
+
+def encode_reference_destination(destination: str, *, angled: bool) -> str:
+    angled = angled or any(char.isspace() for char in destination)
+    escape = "\\<>`" if angled else "\\<>`()"
+    encoded = "".join("\\" + char if char in escape else char for char in destination)
+    return f"<{encoded}>" if angled else encoded
 
 
 def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
@@ -39,7 +53,7 @@ def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
             if start < len(destination_line) and destination_line[start] == "<":
                 end += 1
                 while end < len(destination_line) and destination_line[end] not in ">\n":
-                    if destination_line[end] == "\\":
+                    if _PUNCTUATION_ESCAPE.match(destination_line, end):
                         end += 1
                     end += 1
                 if end >= len(destination_line) or destination_line[end] != ">":
@@ -50,7 +64,7 @@ def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
                 depth = 0
                 while end < len(destination_line) and not destination_line[end].isspace():
                     char = destination_line[end]
-                    if char == "\\" and end + 1 < len(destination_line):
+                    if _PUNCTUATION_ESCAPE.match(destination_line, end):
                         end += 2
                         continue
                     if char in "<>":
