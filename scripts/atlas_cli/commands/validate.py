@@ -17,7 +17,7 @@ from ..core.ignore_guard import ensure_index_ignored, ensure_indexes_ignored
 from ..core.recall_index import IndexError_, publish_generation
 from ..core.engine_preference import refresh_preferred
 from ..core.capabilities import NON_BLOCKING_CODES
-from ..core import compile_v015, eligibility
+from ..core import compile_v015, eligibility, markdown_links
 from ..core.fleet_policy import PolicyError, parse_now
 from ..core.schema import (
     by_type_map,
@@ -209,20 +209,17 @@ def _ignores_in(text: str) -> set[str]:
     return {m.group(1).lower() for m in IGNORE_RE.finditer(text)}
 
 
-def _md_destination(raw: str) -> str:
-    """Strip optional titles without splitting a CommonMark <path with spaces>."""
-    raw = raw.strip()
-    if raw.startswith("<") and ">" in raw:
-        return raw[1:raw.index(">")]
-    return raw.split()[0].strip("\"'") if raw else ""
+def _inline_destinations(text: str) -> list[str]:
+    return [
+        markdown_links.decode_reference_destination(destination)
+        for _, _, destination in markdown_links.inline_destinations(text)
+    ]
 
 
 def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
-    from ..core import markdown_links
-
     issues: list[dict] = []
     parent = path.parent
-    targets = [_md_destination(m.group(2)) for m in MD_LINK.finditer(body)]
+    targets = _inline_destinations(body)
     targets.extend(
         markdown_links.decode_reference_destination(destination)
         for _, _, destination in markdown_links.reference_destinations(body)
@@ -971,10 +968,7 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
             index_body = index_path.read_text(encoding="utf-8")
         except OSError:
             index_body = ""
-        index_targets = [
-            _md_destination(match.group(2))
-            for match in MD_LINK.finditer(index_body)
-        ]
+        index_targets = _inline_destinations(index_body)
         index_targets.extend(match.group(1).strip() for match in WIKILINK.finditer(index_body))
         for target in index_targets:
             if target.startswith(("http://", "https://", "atlas://", "#")):
@@ -1104,8 +1098,7 @@ def _schema_cue_findings(root: Path, schema: dict | None, staging_name: str) -> 
     for index in indexes:
         for number, line in _visible_cue_items(index.read_text(encoding="utf-8", errors="replace")):
             targets = [
-                _md_destination(m.group(2))
-                for m in MD_LINK.finditer(line) if m.group(2).strip()
+                target for target in _inline_destinations(line) if target.strip()
             ]
             targets.extend(m.group(1).strip() for m in WIKILINK.finditer(line))
             for target in targets:

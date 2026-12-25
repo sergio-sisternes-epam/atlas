@@ -40,6 +40,34 @@ from ..core.schema import compute_stamp_shape, contract_filename, load_schema, s
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 ADMISSION_ENV = "ATLAS_RAW_ADMISSION_CMD"
+ADMISSION_DIAGNOSTIC_CODES = frozenset(
+    {
+        "ADM-ATTRIBUTES",
+        "ADM-RAW-DISABLED",
+        "ADM-RAW-MUTATION",
+        "ADM-FRONTMATTER-OVERSIZE",
+        "ADM-INLINE-OVERSIZE",
+        "ADM-RECEIPT-MISMATCH",
+        "ADM-NOT-LFS-POINTER",
+        "ADM-LFS-OBJECT-MISSING",
+        "ADM-LFS-SIZE",
+        "ADM-RECEIPT-MISSING",
+        "ADM-RECEIPT-INVALID",
+        "ADM-UNSIGNED",
+        "ADM-SIGNATURE-INVALID",
+        "ADM-SIGNER-UNTRUSTED",
+        "ADM-POLICY-UNKNOWN",
+        "ADM-POLICY-EXPIRED",
+        "ADM-RECEIPT-STALE",
+        "ADM-RECEIPT-FUTURE",
+        "ADM-VERDICT",
+        "ADM-REDACTION-UNDISCLOSED",
+        "ADM-OVER-THRESHOLD-UNAPPROVED",
+        "ADM-LOCKED",
+        "ADM-BUDGET-EXCEEDED",
+        "ADM-INTERNAL",
+    }
+)
 
 
 class IngestError(Exception):
@@ -332,9 +360,10 @@ def _run_admission(
     except json.JSONDecodeError:
         payload = {}
     if proc.returncode != 0 or payload.get("verdict") in (None, "DENY"):
-        code = payload.get("code") or "ADM-INTERNAL"
-        msg = payload.get("message") or (proc.stderr.strip()[:300] if proc.stderr else f"admission exited {proc.returncode}")
-        raise IngestError(4, str(code), f"admission denied: {msg}")
+        code = payload.get("code")
+        if not isinstance(code, str) or code not in ADMISSION_DIAGNOSTIC_CODES:
+            code = "ADM-INTERNAL"
+        raise IngestError(4, code, "admission denied")
     return payload
 
 

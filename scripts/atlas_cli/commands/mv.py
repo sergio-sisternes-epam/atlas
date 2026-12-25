@@ -32,7 +32,6 @@ from ..core.schema import load_schema, staging_dir_name
 RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json", ".gitattributes", ".gitignore"})
 RESERVED_DIRS = frozenset({".git", ".atlas", "staging", "schema.d", "tasks", "templates", ".atlas-index", "mesh"})
 IGNORED_DIRTY = (".atlas/indexes/", ".atlas/policy/", ".atlas-upgrade.lock", ".atlas-index/")
-LINK_RE = re.compile(r"""(\]\()(<[^>\n]+>|[^)\s<]+)((?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')?)?\))""")
 PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./+@~-]*(?: [A-Za-z0-9_./+@~-]+)*$")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
@@ -276,13 +275,11 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
 
     visible = _mask_code_spans(text)
     edits: list[tuple[int, int, str]] = []
-    for match in LINK_RE.finditer(visible):
-        dest = match.group(2)
-        angled = dest.startswith("<")
-        new = relink(dest[1:-1] if angled else dest)
+    for start, end, dest in markdown_links.inline_destinations(visible):
+        new = relink(markdown_links.decode_reference_destination(dest))
         if new is not None:
             count += 1
-            edits.append((match.start(2), match.end(2), f"<{new}>" if angled or " " in new else new))
+            edits.append((start, end, markdown_links.encode_reference_destination(new, angled=dest.startswith("<"))))
     for start, end, dest in markdown_links.reference_destinations(visible):
         new = relink(markdown_links.decode_reference_destination(dest))
         if new is not None:

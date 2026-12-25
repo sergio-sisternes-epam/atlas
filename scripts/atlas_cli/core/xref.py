@@ -52,18 +52,30 @@ def _restricted(text: str) -> bool:
     return is_restricted(meta if isinstance(meta, dict) else None)
 
 
-def members(root: Path) -> list[tuple[str, Path]]:
-    """(atlas_id, root) of mounted mesh members other than ``root``."""
+def _mesh_roots(root: Path) -> tuple[list[tuple[str, Path]], list[Path]]:
+    """Mounted member roots and roots that must not be inspected."""
     from .mesh_scope import MeshScopeError, NoMesh, STATUS_OK, discover, members as mesh_members
 
     try:
         root_r = Path(root).resolve()
         mesh = discover(root_r, strict=True)
-        return [(m.atlas_id, m.root) for m in mesh_members(mesh) if m.status == STATUS_OK and m.root.resolve() != root_r]
+        all_members = mesh_members(mesh)
+        mounted = [
+            (member.atlas_id, member.root)
+            for member in all_members
+            if member.status == STATUS_OK and member.root.resolve() != root_r
+        ]
+        forbidden = [member.root for member in all_members if member.status != STATUS_OK]
+        return mounted, forbidden
     except NoMesh:
-        return []
+        return [], []
     except (MeshScopeError, OSError, RuntimeError, UnicodeError) as e:
         raise IncompleteScan("consumer discovery failed") from e
+
+
+def members(root: Path) -> list[tuple[str, Path]]:
+    """(atlas_id, root) of mounted mesh members other than ``root``."""
+    return _mesh_roots(root)[0]
 
 
 def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
@@ -82,16 +94,20 @@ def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
     return out
 
 
-def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int, int]] | None:
+def _raw_inodes(
+    roots: Iterable[Path], *, include_typed: bool, forbidden_roots: Iterable[Path] = ()
+) -> set[tuple[int, int]] | None:
     """(device, inode) of raw envelopes, payloads and admission receipts under ``roots``.
 
     Every directory a page walk could reach is inventoried, staging included;
-    ``.git``, ``.atlas`` (except receipts) and symlinked directories are pruned.
+    ``.git``, ``.atlas`` (except receipts), forbidden member roots and
+    symlinked directories are pruned.
     Evidence names are inventoried by ``lstat`` first. With ``include_typed``,
     a hard-linked page that matches no evidence name gets one bounded header read.
     Returns ``None`` when the inventory is incomplete (an unreadable directory
-    or a failed metadata read), so no hard link can be proven safe; a linked
-    page whose header cannot be read is counted as evidence.
+    or a failed metadata read), so no hard link can be proven safe; a linked page whose header cannot be read is counted as evidence. When a
+    forbidden root exists, hard-linked pages are unverifiable without reading
+    it and are counted as evidence without a header read.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
     from .paths import has_symlink_component
@@ -102,19 +118,31 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
     ids: set[tuple[int, int]] = set()
     linked: dict[tuple[int, int], tuple[Path, str]] = {}
     incomplete = False
+    forbidden = tuple(Path(os.path.abspath(path)) for path in forbidden_roots)
+
+    def forbidden_path(path: Path) -> bool:
+        candidate = Path(os.path.abspath(path))
+        return any(candidate == root or candidate.is_relative_to(root) for root in forbidden)
 
     def failed(_error: OSError) -> None:
         nonlocal incomplete
         incomplete = True
 
     for root in roots:
+        if forbidden_path(root):
+            continue
         version = None
         if include_typed:
             schema, _ = load_schema(root)
             version = schema_version(schema)
         receipts = root / RECEIPTS_DIR
         if not has_symlink_component(root, RECEIPTS_DIR) and os.path.lexists(receipts):
-            for folder, _, files in os.walk(receipts, followlinks=False, onerror=failed):
+            for folder, dirs, files in os.walk(receipts, followlinks=False, onerror=failed):
+                dirs[:] = [
+                    name for name in dirs
+                    if not forbidden_path(Path(folder) / name)
+                    and not os.path.islink(os.path.join(folder, name))
+                ]
                 for name in files:
                     if not name.endswith(".receipt.json"):
                         continue
@@ -126,7 +154,12 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
                     if stat.S_ISREG(st.st_mode):
                         ids.add((st.st_dev, st.st_ino))
         for folder, dirs, files in os.walk(root, followlinks=False, onerror=failed):
-            dirs[:] = [d for d in dirs if d not in (".git", ".atlas") and not os.path.islink(os.path.join(folder, d))]
+            dirs[:] = [
+                d for d in dirs
+                if not forbidden_path(Path(folder) / d)
+                and d not in (".git", ".atlas")
+                and not os.path.islink(os.path.join(folder, d))
+            ]
             for name in files:
                 if not name.endswith((".raw.md", ".raw.blob", ".md")):
                     continue
@@ -140,7 +173,12 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
                 if name.endswith((".raw.md", ".raw.blob")):
                     ids.add((st.st_dev, st.st_ino))
                 elif version is not None and st.st_nlink > 1:
-                    linked.setdefault((st.st_dev, st.st_ino), (Path(folder) / name, version))
+                    key = (st.st_dev, st.st_ino)
+                    if forbidden:
+                        # Ownership cannot be checked without entering a forbidden member.
+                        ids.add(key)
+                    else:
+                        linked.setdefault(key, (Path(folder) / name, version))
     if incomplete:
         return None
     for key, (path, version) in linked.items():
@@ -164,7 +202,16 @@ class RawCaptures:
     @cached_property
     def _ids(self) -> set[tuple[int, int]] | None:
         roots = self._roots()
-        return None if roots is None else _raw_inodes(roots, include_typed=self._include_typed)
+        if roots is None:
+            return None
+        root_list = list(roots)
+        forbidden: list[Path] = []
+        try:
+            for root in root_list:
+                forbidden.extend(_mesh_roots(root)[1])
+        except IncompleteScan:
+            return None
+        return _raw_inodes(root_list, include_typed=self._include_typed, forbidden_roots=forbidden)
 
     def aliased_by(self, st: os.stat_result) -> bool:
         """True for hard links to evidence or hard links we cannot verify."""

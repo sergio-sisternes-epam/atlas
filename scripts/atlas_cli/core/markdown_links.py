@@ -4,25 +4,103 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from html import unescape
 from string import punctuation
 
 _DEFINITION = re.compile(r"^ {0,3}\[(?:\\.|[^\]\\\n])+\]:[ \t]*")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _TITLE = re.compile(r'''^[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*$''')
 _PUNCTUATION_ESCAPE = re.compile(rf"\\([{re.escape(punctuation)}])")
+_DESTINATION_ESCAPE_OR_REFERENCE = re.compile(
+    rf"\\([{re.escape(punctuation)}])|(&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);)"
+)
 
 
 def decode_reference_destination(destination: str) -> str:
     if destination.startswith("<"):
         destination = destination[1:-1]
-    return _PUNCTUATION_ESCAPE.sub(r"\1", destination)
+
+    def decode(match: re.Match[str]) -> str:
+        escaped, reference = match.groups()
+        return escaped if escaped is not None else unescape(reference)
+
+    return _DESTINATION_ESCAPE_OR_REFERENCE.sub(decode, destination)
 
 
 def encode_reference_destination(destination: str, *, angled: bool) -> str:
     angled = angled or any(char.isspace() for char in destination)
-    escape = "\\<>`" if angled else "\\<>`()"
+    escape = "\\<>`&" if angled else "\\<>`&()"
     encoded = "".join("\\" + char if char in escape else char for char in destination)
     return f"<{encoded}>" if angled else encoded
+
+
+def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
+    """Yield inline-link destination spans, including balanced parentheses."""
+    search_from = 0
+    while (link_start := text.find("](", search_from)) >= 0:
+        search_from = link_start + 2
+        start = search_from
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        end = start
+        if end < len(text) and text[end] == "<":
+            end += 1
+            while end < len(text) and text[end] not in ">\r\n":
+                if _PUNCTUATION_ESCAPE.match(text, end):
+                    end += 2
+                else:
+                    end += 1
+            if end >= len(text) or text[end] != ">":
+                continue
+            end += 1
+        else:
+            depth = 0
+            while end < len(text) and text[end] not in " \t\r\n":
+                char = text[end]
+                if _PUNCTUATION_ESCAPE.match(text, end):
+                    end += 2
+                    continue
+                if char == "<":
+                    break
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                end += 1
+            if depth:
+                continue
+
+        close = end
+        while close < len(text) and text[close] in " \t\r\n":
+            close += 1
+        if close < len(text) and text[close] != ")":
+            title_delimiter = text[close]
+            if title_delimiter not in "\"'(":
+                continue
+            title_close = ")" if title_delimiter == "(" else title_delimiter
+            close += 1
+            depth = 1 if title_delimiter == "(" else 0
+            while close < len(text):
+                if text[close] == "\\" and close + 1 < len(text):
+                    close += 2
+                    continue
+                if title_delimiter == "(" and text[close] == "(":
+                    depth += 1
+                elif text[close] == title_close:
+                    if title_delimiter != "(" or depth == 1:
+                        break
+                    depth -= 1
+                close += 1
+            if close >= len(text):
+                continue
+            close += 1
+            while close < len(text) and text[close] in " \t\r\n":
+                close += 1
+        if close >= len(text) or text[close] != ")":
+            continue
+        yield start, end, text[start:end]
 
 
 def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
