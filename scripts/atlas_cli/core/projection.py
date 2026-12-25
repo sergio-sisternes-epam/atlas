@@ -255,6 +255,7 @@ def content_digest(root: Path, schema: dict[str, Any] | None, paths: list[Path] 
     """
     entries: list[tuple[str, str]] = _input_entries(root)
     version = schema_version(schema)
+    seen_page_ids: set[str] = set()
     for path in eligible_paths(root, schema) if paths is None else paths:
         if skipping_symlinks() and is_symlink_entry(path):
             note_skipped_symlink(path, "page")
@@ -267,7 +268,11 @@ def content_digest(root: Path, schema: dict[str, Any] | None, paths: list[Path] 
             raw = path.read_bytes()
         except (OSError, FrontmatterError):
             return None
-        entries.append((rel(root, path), _sha256_bytes(raw)))
+        page_id = rel(root, path)
+        if page_id in seen_page_ids:
+            continue
+        seen_page_ids.add(page_id)
+        entries.append((page_id, _sha256_bytes(raw)))
     return _corpus_digest(entries)
 
 
