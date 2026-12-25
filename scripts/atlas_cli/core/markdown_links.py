@@ -9,7 +9,7 @@ from html import unescape
 from string import punctuation
 from urllib.parse import unquote
 
-_DEFINITION = re.compile(r"^ {0,3}\[(?:\\.|[^\]\\\n])+\]:[ \t]*")
+_DEFINITION = re.compile(r"^ {0,3}\[((?:\\.|[^\]\\\n])+)\]:[ \t]*")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _TITLE = re.compile(
     r'''(?:[ \t]*\r?\n[ \t]*|[ \t]+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*(?=\r?$)''',
@@ -18,7 +18,9 @@ _TITLE = re.compile(
 _BLANK_LINE = re.compile(r"\r?\n[ \t]*(?=\r?\n)")
 _PUNCTUATION_ESCAPE = re.compile(rf"\\([{re.escape(punctuation)}])")
 _LABEL_TOKEN = re.compile(rf"{_PUNCTUATION_ESCAPE.pattern}|!?\[|\]|{_BLANK_LINE.pattern}")
-_DESTINATION_ESCAPE_OR_REFERENCE = re.compile(
+_REFERENCE_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\])*)\]")
+_MAX_LABEL_LENGTH = 999
+_ESCAPE_OR_REFERENCE = re.compile(
     rf"\\([{re.escape(punctuation)}])|(&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);)"
 )
 _URI_PATH_ESCAPES = str.maketrans({"%": "%25", "#": "%23", "?": "%3F"})
@@ -38,12 +40,15 @@ def encode_local_path(path: str) -> str:
 def decode_reference_destination(destination: str) -> str:
     if destination.startswith("<"):
         destination = destination[1:-1]
+    return _decode_markdown(destination)
 
+
+def _decode_markdown(text: str) -> str:
     def decode(match: re.Match[str]) -> str:
         escaped, reference = match.groups()
         return escaped if escaped is not None else unescape(reference)
 
-    return _DESTINATION_ESCAPE_OR_REFERENCE.sub(decode, destination)
+    return _ESCAPE_OR_REFERENCE.sub(decode, text)
 
 
 def encode_reference_destination(destination: str, *, angled: bool) -> str:
@@ -55,13 +60,40 @@ def encode_reference_destination(destination: str, *, angled: bool) -> str:
 
 @dataclass
 class _Opener:
+    start: int
     image: bool
     active: bool = True
 
 
+def _normalize_label(label: str) -> str:
+    return " ".join(_decode_markdown(label).casefold().split())
+
+
+def _resolved_reference_end(text: str, start: int, after: int, labels: set[str]) -> int | None:
+    explicit = _REFERENCE_LABEL.match(text, after)
+    if explicit and (
+        len(explicit.group(1)) > _MAX_LABEL_LENGTH or _BLANK_LINE.search(text, after, explicit.end())
+    ):
+        explicit = None
+    if explicit and explicit.group(1):
+        label = explicit.group(1)
+    else:
+        # Shortcuts and collapsed references use the link text as a label.
+        implicit = _REFERENCE_LABEL.fullmatch(text, start, after)
+        if not implicit or len(implicit.group(1)) > _MAX_LABEL_LENGTH:
+            return None
+        label = implicit.group(1)
+    if _normalize_label(label) not in labels:
+        return None
+    return explicit.end() if explicit else after
+
+
 def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield inline-link destination spans, including balanced parentheses."""
-    definitions = _reference_definitions(text)
+    blocks = list(_reference_definitions(text))
+    labels = {_normalize_label(label) for _, _, _, _, label in blocks if len(label) <= _MAX_LABEL_LENGTH}
+    labels.discard("")
+    definitions = iter(blocks)
     definition = next(definitions, None)
     openers: list[_Opener] = []
     search_from = 0
@@ -77,7 +109,7 @@ def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
         if bracket.startswith("\\"):
             continue
         if bracket in ("[", "!["):
-            openers.append(_Opener(image=bracket == "!["))
+            openers.append(_Opener(start=token.end() - 1, image=bracket == "!["))
             continue
         if bracket != "]":
             openers.clear()
@@ -85,88 +117,101 @@ def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
         if not openers:
             continue
         opener = openers.pop()
-        if not opener.active or not text.startswith("(", search_from):
+        if not opener.active:
             continue
-        search_from += 1
-        start = search_from
-        while start < len(text) and text[start] in " \t":
-            start += 1
-        end = start
-        if end < len(text) and text[end] == "<":
-            end += 1
-            while end < len(text) and text[end] not in ">\r\n":
-                if _PUNCTUATION_ESCAPE.match(text, end):
-                    end += 2
-                else:
-                    end += 1
-            if end >= len(text) or text[end] != ">":
-                continue
-            end += 1
-        else:
-            depth = 0
-            while end < len(text) and text[end] not in " \t\r\n":
-                char = text[end]
-                if _PUNCTUATION_ESCAPE.match(text, end):
-                    end += 2
-                    continue
-                if char == "<":
-                    break
-                if char == "(":
-                    depth += 1
-                elif char == ")":
-                    if depth == 0:
-                        break
-                    depth -= 1
-                end += 1
-            if depth:
-                continue
-
-        close = end
-        while close < len(text) and text[close] in " \t\r\n":
-            close += 1
-        if close < len(text) and text[close] != ")":
-            title_delimiter = text[close]
-            if title_delimiter not in "\"'(":
-                continue
-            title_close = ")" if title_delimiter == "(" else title_delimiter
-            close += 1
-            depth = 1 if title_delimiter == "(" else 0
-            while close < len(text):
-                if text[close] == "\\" and close + 1 < len(text):
-                    close += 2
-                    continue
-                if title_delimiter == "(" and text[close] == "(":
-                    depth += 1
-                elif text[close] == title_close:
-                    if title_delimiter != "(" or depth == 1:
-                        break
-                    depth -= 1
-                close += 1
-            if close >= len(text):
-                continue
-            close += 1
-            while close < len(text) and text[close] in " \t\r\n":
-                close += 1
-        if close >= len(text) or text[close] != ")":
+        inline = _inline_destination(text, search_from)
+        after = inline[2] if inline else (
+            _resolved_reference_end(text, opener.start, search_from, labels) if labels else None
+        )
+        if after is None:
             continue
+        search_from = after
         if not opener.image:
             for enclosing in reversed(openers):
                 if not enclosing.image:
                     if not enclosing.active:
                         break
                     enclosing.active = False
-        search_from = close + 1
-        yield start, end, text[start:end]
+        if inline:
+            start, end, _ = inline
+            yield start, end, text[start:end]
+
+
+def _inline_destination(text: str, after: int) -> tuple[int, int, int] | None:
+    if not text.startswith("(", after):
+        return None
+    start = after + 1
+    while start < len(text) and text[start] in " \t":
+        start += 1
+    end = start
+    if end < len(text) and text[end] == "<":
+        end += 1
+        while end < len(text) and text[end] not in ">\r\n":
+            if _PUNCTUATION_ESCAPE.match(text, end):
+                end += 2
+            else:
+                end += 1
+        if end >= len(text) or text[end] != ">":
+            return None
+        end += 1
+    else:
+        depth = 0
+        while end < len(text) and text[end] not in " \t\r\n":
+            char = text[end]
+            if _PUNCTUATION_ESCAPE.match(text, end):
+                end += 2
+                continue
+            if char == "<":
+                break
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            end += 1
+        if depth:
+            return None
+
+    close = end
+    while close < len(text) and text[close] in " \t\r\n":
+        close += 1
+    if close < len(text) and text[close] != ")":
+        title_delimiter = text[close]
+        if title_delimiter not in "\"'(":
+            return None
+        title_close = ")" if title_delimiter == "(" else title_delimiter
+        close += 1
+        depth = 1 if title_delimiter == "(" else 0
+        while close < len(text):
+            if text[close] == "\\" and close + 1 < len(text):
+                close += 2
+                continue
+            if title_delimiter == "(" and text[close] == "(":
+                depth += 1
+            elif text[close] == title_close:
+                if title_delimiter != "(" or depth == 1:
+                    break
+                depth -= 1
+            close += 1
+        if close >= len(text):
+            return None
+        close += 1
+        while close < len(text) and text[close] in " \t\r\n":
+            close += 1
+    if close >= len(text) or text[close] != ")":
+        return None
+    return start, end, close + 1
 
 
 def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield destination spans for reference definitions outside fenced code."""
-    for _, _, start, end in _reference_definitions(text):
+    for _, _, start, end, _ in _reference_definitions(text):
         yield start, end, text[start:end]
 
 
-def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int]]:
-    """Yield definition block and destination bounds."""
+def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int, str]]:
+    """Yield definition block and destination bounds, and the raw label."""
     lines = text.splitlines(keepends=True)
     offset = 0
     fence: str | None = None
@@ -225,7 +270,7 @@ def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int]]:
                     title = None
                 if title or not destination_line[end:].strip():
                     block_end = max(destination_offset + len(destination_line), title.end() if title else 0)
-                    yield offset, block_end, destination_offset + start, destination_offset + end
+                    yield offset, block_end, destination_offset + start, destination_offset + end, match.group(1)
         while offset < block_end:
             offset += len(lines[index])
             index += 1
