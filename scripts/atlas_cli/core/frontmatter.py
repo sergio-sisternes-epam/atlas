@@ -39,7 +39,7 @@ def split_fm(text: str) -> tuple[dict, str]:
         - path: foo
           role: bar
     """
-    if not text.startswith("---"):
+    if not text.startswith(("---\n", "---\r")):
         return {}, text
     end = text.find("\n---", 3)
     if end == -1:
@@ -129,7 +129,7 @@ def _jsonish(value: Any, depth: int = 0) -> Any:
 
 def split_fm_v2(text: str) -> tuple[dict, str]:
     """Safe YAML frontmatter for SCHEMA 2.0 stores."""
-    if not text.startswith("---"):
+    if not text.startswith(("---\n", "---\r")):
         return {}, text
     end = text.find("\n---", 3)
     if end == -1:
@@ -239,7 +239,7 @@ def read_header(path: Path, schema_version: str = "1.0") -> dict:
             return {}
         ending = stream.read(1)
         if ending not in (b"\n", b"\r"):
-            raise FrontmatterError("invalid frontmatter delimiter")
+            return {}
         data = bytearray(marker + ending)
         start = len(data)
         while len(data) <= MAX_FRONTMATTER_BYTES + start:

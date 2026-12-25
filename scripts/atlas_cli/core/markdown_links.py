@@ -9,7 +9,8 @@ from html import unescape
 from string import punctuation
 from urllib.parse import unquote
 
-_DEFINITION = re.compile(r"^ {0,3}\[((?:\\.|[^\]\\\n])+)\]:[ \t]*")
+_DEFINITION_START = re.compile(r"^ {0,3}(?=\[)")
+_DEFINITION = re.compile(r"^ {0,3}\[((?:\\.|[^\]\\\n])+)\]:")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _TITLE = re.compile(
     r'''(?:[ \t]*\r?\n[ \t]*|[ \t]+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*(?=\r?$)''',
@@ -71,10 +72,14 @@ def _normalize_label(label: str) -> str:
     return " ".join(_decode_markdown(label).casefold().split())
 
 
+def _label_length(label: str) -> int:
+    return len(label) - label.count("\r\n")
+
+
 def _resolved_reference_end(text: str, start: int, after: int, labels: set[str]) -> int | None:
     explicit = _REFERENCE_LABEL.match(text, after)
     if explicit and (
-        len(explicit.group(1)) > _MAX_LABEL_LENGTH or _BLANK_LINE.search(text, after, explicit.end())
+        _label_length(explicit[1]) > _MAX_LABEL_LENGTH or _BLANK_LINE.search(text, after, explicit.end())
     ):
         explicit = None
     if explicit and explicit.group(1):
@@ -82,7 +87,7 @@ def _resolved_reference_end(text: str, start: int, after: int, labels: set[str])
     else:
         # Shortcuts and collapsed references use the link text as a label.
         implicit = _REFERENCE_LABEL.fullmatch(text, start, after)
-        if not implicit or len(implicit.group(1)) > _MAX_LABEL_LENGTH:
+        if not implicit or _label_length(implicit[1]) > _MAX_LABEL_LENGTH:
             return None
         label = implicit.group(1)
     if _normalize_label(label) not in labels:
@@ -93,7 +98,7 @@ def _resolved_reference_end(text: str, start: int, after: int, labels: set[str])
 def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield inline-link destination spans, including balanced parentheses."""
     blocks = list(_reference_definitions(text))
-    labels = {_normalize_label(label) for _, _, _, _, label in blocks if len(label) <= _MAX_LABEL_LENGTH}
+    labels = {_normalize_label(label) for _, _, _, _, label in blocks if _label_length(label) <= _MAX_LABEL_LENGTH}
     labels.discard("")
     definitions = iter(blocks)
     definition = next(definitions, None)
@@ -220,6 +225,28 @@ def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
         yield start, end, text[start:end]
 
 
+def _definition_label(text: str, line: str, offset: int) -> tuple[str, int] | None:
+    # Preserve legacy single-line destinations even for labels too long to resolve.
+    match = _DEFINITION.match(line)
+    if match:
+        return match[1], offset + match.end()
+    opening = _DEFINITION_START.match(line)
+    if opening is None:
+        return None
+    start = offset + opening.end()
+    match = _REFERENCE_LABEL.match(text, start, start + 2 * _MAX_LABEL_LENGTH + 2)
+    if (
+        match
+        and match.end() > offset + len(line)
+        and match[1].strip()
+        and _label_length(match[1]) <= _MAX_LABEL_LENGTH
+        and text.startswith(":", match.end())
+        and not _BLANK_LINE.search(text, start, match.end())
+    ):
+        return match[1], match.end() + 1
+    return None
+
+
 def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int, str]]:
     """Yield definition block and destination bounds, and the raw label."""
     lines = text.splitlines(keepends=True)
@@ -236,15 +263,26 @@ def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int, str]
                 fence = run
             elif run[0] == fence[0] and len(run) >= len(fence) and not line[marker.end():].strip():
                 fence = None
-        match = _DEFINITION.match(line) if fence is None and not marker else None
-        if match:
-            start = match.end()
-            destination_line = line
-            destination_offset = offset
-            if not line[start:].strip() and index + 1 < len(lines):
-                destination_line = lines[index + 1]
-                destination_offset += len(line)
-                start = len(destination_line) - len(destination_line.lstrip(" \t"))
+        definition = _definition_label(text, line, offset) if fence is None and not marker else None
+        destination_index = index
+        destination_offset = offset
+        while definition and definition[1] > destination_offset + len(lines[destination_index]):
+            destination_offset += len(lines[destination_index])
+            destination_index += 1
+            if _FENCE.match(lines[destination_index]):
+                definition = None
+        if definition:
+            label, after_colon = definition
+            destination_line = lines[destination_index]
+            start = after_colon - destination_offset
+            if not destination_line[start:].strip() and destination_index + 1 < len(lines):
+                following = lines[destination_index + 1]
+                if not _FENCE.match(following):
+                    destination_offset += len(destination_line)
+                    destination_line = following
+                    start = 0
+            while start < len(destination_line) and destination_line[start] in " \t":
+                start += 1
             end = start
             if start < len(destination_line) and destination_line[start] == "<":
                 end += 1
@@ -280,7 +318,7 @@ def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int, str]
                     title = None
                 if title or not destination_line[end:].strip():
                     block_end = max(destination_offset + len(destination_line), title.end() if title else 0)
-                    yield offset, block_end, destination_offset + start, destination_offset + end, match.group(1)
+                    yield offset, block_end, destination_offset + start, destination_offset + end, label
         while offset < block_end:
             offset += len(lines[index])
             index += 1
