@@ -9,8 +9,13 @@ from string import punctuation
 
 _DEFINITION = re.compile(r"^ {0,3}\[(?:\\.|[^\]\\\n])+\]:[ \t]*")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_TITLE = re.compile(r'''^[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*$''')
+_TITLE = re.compile(
+    r'''(?:[ \t]*\r?\n[ \t]*|[ \t]+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*(?=\r?$)''',
+    re.MULTILINE,
+)
+_BLANK_LINE = re.compile(r"\r?\n[ \t]*(?=\r?\n)")
 _PUNCTUATION_ESCAPE = re.compile(rf"\\([{re.escape(punctuation)}])")
+_LABEL_TOKEN = re.compile(rf"{_PUNCTUATION_ESCAPE.pattern}|\[|\]|{_BLANK_LINE.pattern}")
 _DESTINATION_ESCAPE_OR_REFERENCE = re.compile(
     rf"\\([{re.escape(punctuation)}])|(&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);)"
 )
@@ -36,9 +41,33 @@ def encode_reference_destination(destination: str, *, angled: bool) -> str:
 
 def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield inline-link destination spans, including balanced parentheses."""
+    definitions = _reference_definitions(text)
+    definition = next(definitions, None)
+    label_depth = 0
     search_from = 0
-    while (link_start := text.find("](", search_from)) >= 0:
-        search_from = link_start + 2
+    while token := _LABEL_TOKEN.search(text, search_from):
+        search_from = token.end()
+        while definition is not None and definition[1] <= token.start():
+            definition = next(definitions, None)
+        if definition is not None and definition[0] <= token.start():
+            label_depth = 0
+            search_from = definition[1]
+            continue
+        bracket = token.group()
+        if bracket.startswith("\\"):
+            continue
+        if bracket == "[":
+            label_depth += 1
+            continue
+        if bracket != "]":
+            label_depth = 0
+            continue
+        if not label_depth:
+            continue
+        label_depth -= 1
+        if not text.startswith("(", search_from):
+            continue
+        search_from += 1
         start = search_from
         while start < len(text) and text[start] in " \t":
             start += 1
@@ -106,12 +135,19 @@ def inline_destinations(text: str) -> Iterator[tuple[int, int, str]]:
 
 def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield destination spans for reference definitions outside fenced code."""
+    for _, _, start, end in _reference_definitions(text):
+        yield start, end, text[start:end]
+
+
+def _reference_definitions(text: str) -> Iterator[tuple[int, int, int, int]]:
+    """Yield definition block and destination bounds."""
     lines = text.splitlines(keepends=True)
     offset = 0
     fence: str | None = None
     index = 0
     while index < len(lines):
         line = lines[index]
+        block_end = offset + len(line)
         marker = _FENCE.match(line)
         if marker:
             run = marker.group(1)
@@ -157,8 +193,13 @@ def reference_destinations(text: str) -> Iterator[tuple[int, int, str]]:
                     end += 1
                 if depth:
                     end = start
-            rest = destination_line[end:].rstrip("\r\n")
-            if end > start and (not rest.strip() or _TITLE.fullmatch(rest)):
-                yield destination_offset + start, destination_offset + end, destination_line[start:end]
-        offset += len(line)
-        index += 1
+            if end > start:
+                title = _TITLE.match(text, destination_offset + end)
+                if title and _BLANK_LINE.search(text, title.start(), title.end()):
+                    title = None
+                if title or not destination_line[end:].strip():
+                    block_end = max(destination_offset + len(destination_line), title.end() if title else 0)
+                    yield offset, block_end, destination_offset + start, destination_offset + end
+        while offset < block_end:
+            offset += len(lines[index])
+            index += 1

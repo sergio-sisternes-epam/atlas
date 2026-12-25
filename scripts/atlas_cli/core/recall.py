@@ -110,7 +110,7 @@ class RecallGate:
     @cached_property
     def members(self) -> list[mesh_scope.Member]:
         try:
-            return mesh_scope.members(mesh_scope.discover(self.root, strict=True))
+            return mesh_scope.members(mesh_scope.discover(self.root, strict=True, lexical_only=True))
         except (mesh_scope.MeshScopeError, OSError, RuntimeError):
             return []
 
@@ -567,8 +567,7 @@ class RecallGate:
 
     @cached_property
     def _closed_roots(self) -> frozenset[str]:
-        roots = [member.root for member in self.members if member.status != mesh_scope.STATUS_OK]
-        return frozenset(os.path.abspath(root) for root in roots) | frozenset(os.path.realpath(root) for root in roots)
+        return frozenset(os.path.abspath(member.root) for member in self.members if member.status != mesh_scope.STATUS_OK)
 
     @cached_property
     def _listings(self) -> dict[str, dict[str, tuple[str, str]] | None]:
@@ -580,7 +579,8 @@ class RecallGate:
         if directory in self._listings:
             return self._listings[directory]
         listing: dict[str, tuple[str, str]] | None = {}
-        if directory in self._closed_roots or os.path.realpath(directory) in self._closed_roots:
+        # _probe walks listed entries and stops at links before reaching here.
+        if os.path.abspath(directory) in self._closed_roots:
             listing = None
         else:
             try:

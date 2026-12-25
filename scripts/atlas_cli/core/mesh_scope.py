@@ -352,12 +352,12 @@ def _refuse_listing_symlink(path: Path) -> None:
     raise MeshScopeError(f"{path} is a symlink; mesh scope does not follow it")
 
 
-def discover(root: Path | str, *, strict: bool = False) -> Mesh:
+def discover(root: Path | str, *, strict: bool = False, lexical_only: bool = False) -> Mesh:
     """The mesh for ``root``: a project directory with atlas-mesh.json, or a store one of its rows lists.
 
     A symlinked ``atlas-mesh.json`` is not followed (discovery fails closed).
     The file is project-level: it is read once here, and a pinned member does
-    not read it again.
+    not read it again. ``lexical_only`` never resolves candidate member rows.
     """
     start = Path(root).expanduser().resolve()
     listing = _listing(start)
@@ -368,9 +368,11 @@ def discover(root: Path | str, *, strict: bool = False) -> Mesh:
     # its root. mesh_match remains for a path row reached through a symlink,
     # and for the duplicate-id error. A symlink listing on that walk is not
     # followed.
-    project = _member_root_match(start, strict=strict)
+    project = _member_root_match(start, strict=strict, lexical_only=lexical_only)
     if project is not None:
         return _load_mesh(project)
+    if lexical_only:
+        raise NoMesh(f"no atlas-mesh.json lists this store: {start}")
     blocked = _symlink_listing_before_file(start)
     if blocked is not None:
         _refuse_listing_symlink(blocked)
@@ -414,7 +416,7 @@ def _lexically_at(candidate: Path, start: Path) -> bool:
     return os.path.normpath(candidate) == os.path.normpath(start)
 
 
-def _member_root_match(start: Path, *, strict: bool = False) -> Path | None:
+def _member_root_match(start: Path, *, strict: bool = False, lexical_only: bool = False) -> Path | None:
     """Every listed row location, including ones ``mesh_match`` does not cover.
 
     A ``path`` row, a ``subpath`` root and a pathless row all count. Id
@@ -450,7 +452,7 @@ def _member_root_match(start: Path, *, strict: bool = False) -> Path | None:
             if _lexically_at(_row_root(directory, row, i), start):
                 return directory
             # Invalid ids stay lexical: resolving them would touch the root.
-            if not is_member_id(row.get("id")):
+            if lexical_only or not is_member_id(row.get("id")):
                 continue
             candidate = _contained_row_root(directory, row, i)
             if candidate is None:
