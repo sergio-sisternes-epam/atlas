@@ -262,13 +262,10 @@ def raw_alias(root: Path, path: Path, captures=None) -> bool:
 
 def _under_skip(root: Path, path: Path, staging_dir: str) -> bool:
     try:
-        rel_parts = path.resolve().relative_to(root.resolve()).parts
+        rel_path = path.resolve().relative_to(root.resolve())
     except ValueError:
         return False
-    if not rel_parts:
-        return False
-    skip = set(SKIP_DIRS) | {staging_dir}
-    return rel_parts[0] in skip
+    return bool(rel_path.parts) and (rel_path.parts[0] in SKIP_DIRS or rel_path.is_relative_to(staging_dir))
 
 
 def _contained(root: Path, path: Path) -> bool:
@@ -302,15 +299,15 @@ def walk_tops(root: Path, staging_dir: str = DEFAULT_STAGING) -> list[Path]:
 def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
     """Yield concept markdown files (skip staging, templates, mesh, index artifacts).
 
-    Skipped top-level directories are pruned by name, so nothing inside them
+    Skipped directories are pruned before descent, so nothing inside them
     is listed or stat'ed. Symlinked directories are not followed. Mesh scope
     also skips symlinked files (``lstat`` before ``is_file``) and does not
-    open a symlinked walk root. Store scope is unchanged.
+    open a symlinked walk root.
     """
     if skipping_symlinks() and is_symlink_entry(root):
         return
     root_res = root.resolve()
-    skip = set(SKIP_DIRS) | {staging_dir}
+    staging = root / staging_dir
     found: list[Path] = []
     top = True
     mesh = skipping_symlinks()
@@ -318,8 +315,9 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if top:
-            dirnames[:] = [d for d in dirnames if d not in skip]
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
             top = False
+        dirnames[:] = [d for d in dirnames if here / d != staging]
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         # Raw envelopes (*.raw.md) are evidence, never concept pages.

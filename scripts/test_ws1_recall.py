@@ -7,6 +7,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import quote
 
 from atlas_cli.commands import search, validate
 from atlas_cli.core import eligibility, mesh_recall, mesh_scope, projection, recall_index, xref
@@ -553,6 +554,11 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
             f"uri atlas://{reader_id}/{jdex}/memberraw.md ok": "uri [redacted] ok",
             f"../excluded/{jdex}/secret.md and notes.md": "[redacted] and notes.md",
         }
+        write(self.root, "notes/working.md", page("Working notes"))
+        write(self.root, "notes/working.md draft.md", page("Raw draft", type_="raw"))
+        write(self.root, "notes/source.md", page("Raw source", type_="raw"))
+        write(self.root, "notes/source.md notes.md", page("Public notes"))
+        redacted["see notes/working.md draft.md now"] = "see [redacted] now"
         for text, want in redacted.items():
             with self.subTest(text=text):
                 self.assertEqual(gate._redact_value("notes/hit.md", text), want)
@@ -562,12 +568,94 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
             f"ordinary {jdex}/notes.md and ../reader/{jdex}/memberok.md",
             f"[n]({jdex}/notes.md) and `reader/{jdex}/memberok.md`",
             f"uri atlas://reader/{jdex}/memberok.md ok",
+            "see notes/source.md notes.md now",
             "the 10.11 board met in 10 Projects to review notes and evidence for evidence.md fans",
         )
         for text in kept:
             with self.subTest(text=text):
                 self.assertEqual(gate._redact_value("notes/hit.md", text), text)
-                self.assertFalse(gate._spaced_text_spans("notes/hit.md", text))
+
+    def test_punctuated_raw_spellings_are_hidden_in_titles_and_snippets(self):
+        reader_id = "example.org/test-owner/reader"
+        reader = make_store(self.tmp, "reader", atlas_id=reader_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": reader_id, "path": reader.name},
+        ]}))
+        local_raw = "Client & Research/field(a),+.md"
+        local_alias = "O'Brien Notes/record (b),+.md"
+        member_raw = "O'Brien Notes/capture(3),+.md"
+        member_alias = "Client & Research/alias(4),+.md"
+        ordinary = "Client & Research/public.md"
+        write(self.root, local_raw, page("Local raw", type_="raw"))
+        write(reader, member_raw, page("Member raw", type_="raw"))
+        (self.root / local_alias).parent.mkdir()
+        os.link(write(self.root, "notes/local.raw.blob", "raw"), self.root / local_alias)
+        (reader / member_alias).parent.mkdir()
+        os.link(write(reader, "notes/member.raw.blob", "raw"), reader / member_alias)
+        for root in (self.root, reader):
+            write(root, ordinary, page("Ordinary sibling"))
+            write(root, "Research/public.md", page("Raw suffix of the sibling path", type_="raw"))
+
+        cases = (
+            ("plain", local_raw, True, "see {} now"),
+            ("parenthetical", local_raw, True, "see ({}) now"),
+            ("backtick", local_alias, True, "see `{}` now"),
+            ("inline", local_alias, True, "see [a]({}) now"),
+            ("angle", f"../reader/{member_raw}", True, "see [a](<{}>) now"),
+            ("mesh-plain", f"reader/{member_alias}", True, "see {} now"),
+            ("mesh-backtick", f"../reader/{member_raw}", True, "see `{}` now"),
+            ("mesh-uri", f"atlas://reader/{member_raw}", True, "see {} now"),
+            ("encoded-uri", f"atlas://{reader_id}/{quote(member_alias)}", True, "see [a]({}) now"),
+            ("ordinary", ordinary, False, "see {} now"),
+            ("ordinary-link", ordinary, False, "see [a]({}) now"),
+            ("ordinary-member", f"../reader/{ordinary}", False, "see `{}` now"),
+            ("prose", "O'Brien & Research (drafts), + notes", False, "see {} now"),
+        )
+        expected = {}
+        for name, target, hidden, form in cases:
+            path = f"notes/punctuation-{name}.md"
+            title = form.format(target)
+            write(self.root, path, page(json.dumps(title), body=f"punctneedle {title}\n"))
+            expected[path] = form.format("[redacted]" if hidden else target)
+
+        def check(hits, *, snippets):
+            self.assertEqual({hit["path"] for hit in hits}, set(expected))
+            for hit in hits:
+                want = expected[hit["path"]]
+                if "title" in hit:
+                    self.assertEqual(hit["title"], want)
+                if snippets:
+                    self.assertIn(want, hit["snippet"])
+
+        def check_member(*args, **kwargs):
+            answer = mesh_recall.store_search(*args, **kwargs)
+            if answer.hits:
+                check(answer.hits, snippets=True)
+            return answer
+
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.side_effect = lambda *a, **kw: [{"path": path, "score": 1} for path in expected]
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep_dir(self.tmp) / "tgrep"):
+            for options in ({"engine_override": "grep"}, {"engine_override": "bm25"},
+                            {"engine_override": "nanograph"}, {"profile": "atlas:scan"},
+                            {"profile": "atlas:ranked"}, {"profile": "atlas:ranked-graph"},
+                            {"profile": "atlas:tgrep"}):
+                with self.subTest(scope="store", options=options):
+                    result = search.search(self.root, "punctneedle", limit=len(expected), **options)
+                    self.assertEqual(result.code, 0, result.payload)
+                    check(result.payload["hits"], snippets=True)
+            settings = mesh_recall.resolve_settings(self.root, "mesh")
+            for engine in (None, "grep", "bm25"):
+                with self.subTest(scope="mesh", engine=engine):
+                    data, code = mesh_recall.federate(
+                        settings, "punctneedle", engine_override=engine, limit=len(expected), search=check_member,
+                    )
+                    self.assertEqual(code, 0, data)
+                    check(data["hits"], snippets=False)
 
     def test_snippet_windows_never_cut_a_raw_spelling(self):
         raw = "10 Projects/10.11 Alpha Board Papers/evidence pack.md"

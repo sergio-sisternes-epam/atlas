@@ -7,6 +7,7 @@ import posixpath
 import re
 import stat
 import unicodedata
+from bisect import bisect_left
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -42,22 +43,23 @@ EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
 _LINK = re.compile(r"\](?:\(\s*|:\s+)(?:<([^>]+)>|([^\s)]+))")
 _ATLAS_URI = re.compile(r"""atlas://[^\s<>'"`)\]]+""")
 _TEXT_PATH = re.compile(r"(?<![A-Za-z0-9])(?:\.{1,2}/|/)?(?:[A-Za-z0-9_~.@%+-]+/)*[A-Za-z0-9_~.@%+-]+(?:\.[A-Za-z0-9_-]+|%2[eE][A-Za-z0-9_-]+)")
-# Folder and file names may contain spaces (JDex: ``10 Projects/10.11 Alpha``).
-# A run of path-shaped words joined by single spaces is tried as one spelling.
-_RUN_WORD = r"[\w~.@%+/-]+"
-_SPACED_RUN = re.compile(rf"(?<![\w~.@%+/-]){_RUN_WORD}(?: {_RUN_WORD})+")
-_SPACED_URI = re.compile(rf"""atlas://[^\s<>'"`)\]]+(?: {_RUN_WORD})+""")
+# Spaces and punctuation can belong to a filename, not just the surrounding prose.
+_RUN_WORD = r"[\w~.@%+/&'(),;!=$-]+"
+_TEXT_RUN = re.compile(rf"{_RUN_WORD}(?: {_RUN_WORD})*")
+_URI_RUN = re.compile(rf"""atlas://[^\s<>"`\]]+(?: {_RUN_WORD})*""")
 # ``[x](10 Projects/a.md)`` is not CommonMark, but readers still follow it.
 _SPACED_LINK = re.compile(r"""\]\(\s*([^\s()<>"'][^()<>"'\n]*?)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)""")
+_LINK_START = re.compile(r"\](?:\([ \t]*|:[ \t]+)<?")
 _PATH_END = re.compile(r"(?:\.|%2[eE])[A-Za-z0-9_-]+$")
 _TRAILING = ".,;:!?"
+_TEXT_TRAILING = _TRAILING + "')"
 _RAW_SUFFIXES = (".raw.md", ".raw.blob")
 _NAME_MAX = 255
 # Context redacted around a snippet window, so a cut never splits a raw spelling.
 _EXCERPT_MARGIN = 1024
 SNIPPET_WIDTH = 160
 # Lexical pre-check of a spelling (see RecallGate._probe).
-_DEAD, _MISSING, _MAYBE = 0, 1, 2
+_DEAD, _MISSING, _MAYBE, _EXISTS = range(4)
 
 
 def _fold(name: str) -> str:
@@ -159,7 +161,7 @@ class RecallGate:
             target = match[1] or match[2]
             if not target.startswith("#") and not self.target(page, target, markdown=True):
                 return True
-        if self._spaced_text_spans(page, value):
+        if any(raw for _, _, raw in self._text_spellings(page, value)):
             return True
         return any(self._raw_path_reference(page, match.group()) for match in _TEXT_PATH.finditer(value))
 
@@ -332,7 +334,7 @@ class RecallGate:
         return self._remember(("uri", uri, spelled), lambda: self._classify_uri(uri, spelled=spelled))
 
     def _classify_uri(self, uri: str, *, spelled: bool) -> bool:
-        uri = uri.split("#", 1)[0].split("?", 1)[0].rstrip(_TRAILING)
+        uri = uri.split("#", 1)[0].split("?", 1)[0].rstrip(_TEXT_TRAILING)
         name, _, raw_path = uri.removeprefix("atlas://").partition("/")
         decoded = mesh_scope.decode_path(raw_path)
         if decoded.casefold().endswith(_RAW_SUFFIXES) and (not spelled or not any(c.isspace() for c in uri)):
@@ -396,66 +398,73 @@ class RecallGate:
     def _spelled_spans(
         self, value: str, pattern: re.Pattern[str], classify: Callable[[str, int], bool], *,
         probe: Callable[[str], int] | None = None, anchored: bool = False,
-    ) -> list[tuple[int, int]]:
-        """Spans of ``value`` that ``classify`` finds raw, trying whole space-joined spellings.
+    ) -> list[tuple[int, int, bool]]:
+        """Find whole spellings before interpreting punctuation as delimiters.
 
-        Each run of path-shaped words is tried from its leftmost word, so a
-        name's leading words are never left visible; a candidate ends at a word
-        with an extension. ``classify`` must check existence (``spelled``) so
-        prose before a name is not swallowed. A shorter raw spelling wins unless
-        the next word continues the path (it holds a ``/``), which keeps the
-        whole of a name that cannot be inspected (an excluded member, a
-        directory symlink) hidden. ``probe`` (:meth:`_spelling_state`) skips
-        spellings that cannot exist before ``classify`` reads anything.
-        ``anchored`` runs start only at their first word.
+        Try starts from left to right and prefer a longer existing spelling
+        at the same start. Keep ordinary matches, too, so a later pass cannot
+        mistake a piece of an ordinary name for a raw path. Unverifiable
+        paths keep their shortest raw span unless the next word adds a '/'.
         """
-        spans: list[tuple[int, int]] = []
+        spans: list[tuple[int, int, bool]] = []
         for run in pattern.finditer(value):
             words = [(run.start() + m.start(), run.start() + m.end()) for m in re.finditer(r"\S+", run.group())]
-            ends: dict[int, int] = {}
+            ends = []
             for index, (start, end) in enumerate(words):
-                stripped = value[start:end].rstrip(_TRAILING)
+                stripped = value[start:end].rstrip(_TEXT_TRAILING)
                 if _PATH_END.search(stripped):
-                    ends[index] = start + len(stripped)
+                    ends.append((index, start + len(stripped)))
             first = 0
             while first < len(words):
-                chosen = None
-                for last in sorted(e for e in ends if e >= first):
-                    candidate = value[words[first][0]:ends[last]]
-                    spelling = unquote(candidate).replace("\\", "/")
-                    parts = spelling.split("/")
-                    if any(" " in part and len(part.encode()) > _NAME_MAX for part in parts):
-                        break  # no longer a nameable entry; longer candidates keep the part
-                    head = parts[0]
-                    if " " in head and not (posixpath.normpath(spelling) + "/").startswith(head + "/"):
-                        continue  # ``..`` would cancel the prose words in front
-                    state = probe(candidate) if probe is not None else _MAYBE
-                    if state == _DEAD:
-                        break  # a directory part is missing; longer candidates keep it
-                    if state == _MISSING or not classify(candidate, words[first][0]):
-                        continue
-                    chosen = last
-                    if last + 1 >= len(words) or "/" not in value[slice(*words[last + 1])]:
+                start, stop = words[first]
+                chosen: tuple[int, int, bool] | None = None
+                while start < stop:
+                    for index in range(bisect_left(ends, (first, start + 1)), len(ends)):
+                        last, end = ends[index]
+                        candidate = value[start:end]
+                        spelling = unquote(candidate).replace("\\", "/")
+                        parts = spelling.split("/")
+                        if any(" " in part and len(part.encode()) > _NAME_MAX for part in parts):
+                            break  # longer candidates keep the unnameable part
+                        head = parts[0]
+                        if " " in head and not (posixpath.normpath(spelling) + "/").startswith(head + "/"):
+                            continue  # ``..`` would cancel the prose words in front
+                        state = probe(candidate) if probe is not None else _MAYBE
+                        if state == _DEAD:
+                            break  # longer candidates keep the missing directory
+                        if state == _MISSING:
+                            continue
+                        if chosen is not None and state != _EXISTS and "/" not in value[slice(*words[chosen[0] + 1])]:
+                            continue
+                        raw = (
+                            state == _EXISTS and spelling.casefold().endswith(_RAW_SUFFIXES)
+                            or classify(candidate, start)
+                        )
+                        if raw or state == _EXISTS:
+                            chosen = (last, end, raw)
+                    if chosen is not None or anchored or value[start] not in "('":
                         break
+                    start += 1  # opening punctuation may just wrap the spelling
                 if chosen is not None:
-                    spans.append((words[first][0], ends[chosen]))
-                    first = chosen + 1
+                    last, end, raw = chosen
+                    spans.append((start, end, raw))
+                    first = last + 1
                 elif anchored:
                     break
                 else:
                     first += 1
         return spans
 
-    def _spaced_text_spans(self, page: str, value: str) -> list[tuple[int, int]]:
+    def _text_spellings(self, page: str, value: str) -> list[tuple[int, int, bool]]:
+        markdown_starts = {m.end() for m in _LINK_START.finditer(value)}
+
         def classify(candidate: str, start: int) -> bool:
-            if self._raw_path_reference(page, candidate, spelled=True):
-                return True
-            # A reference definition ``[id]: dest`` resolves page-first.
-            return value[:start].rstrip(" \t").endswith("]:") and self._raw_markdown_reference(
-                page, candidate, spelled=True,
+            return (
+                start in markdown_starts and self._raw_markdown_reference(page, candidate, spelled=True)
+                or self._raw_path_reference(page, candidate, spelled=True)
             )
 
-        return self._spelled_spans(value, _SPACED_RUN, classify, probe=lambda candidate: self._spelling_state(page, candidate))
+        return self._spelled_spans(value, _TEXT_RUN, classify, probe=lambda candidate: self._spelling_state(page, candidate))
 
     def _spelling_state(self, page: str, candidate: str) -> int:
         """Lexical pre-check of a spelling in every place recall resolves it (see
@@ -481,14 +490,15 @@ class RecallGate:
         return max(states)
 
     def _probe(self, base: str, rel: str) -> int:
-        """``_DEAD`` when a directory part of ``rel`` under ``base`` is missing,
-        ``_MISSING`` when only its last part is, else ``_MAYBE``.
+        """``_DEAD`` for a missing directory, ``_MISSING`` for a missing leaf,
+        ``_EXISTS`` for an exact directory listing match, else ``_MAYBE``.
 
         Uses cached directory listings, compared case- and normalisation-blind.
         A symlink, an unlistable directory or an excluded member root is
         ``_MAYBE``: it is never followed, listed or entered.
         """
         current = base
+        exact = True
         parts = [part for part in rel.split("/") if part not in ("", ".")]
         for index, part in enumerate(parts):
             if part == "..":
@@ -497,16 +507,18 @@ class RecallGate:
             listing = self._listing(current)
             if listing is None:
                 return _MAYBE
-            kind = listing.get(_fold(part))
+            entry = listing.get(_fold(part))
             last = index == len(parts) - 1
-            if kind is None:
+            if entry is None:
                 return _MISSING if last else _DEAD
+            name, kind = entry
             if kind == "link":
                 return _MAYBE
             if not last and kind != "dir":
                 return _DEAD
+            exact = exact and name == part
             current = os.path.join(current, part)
-        return _MAYBE
+        return _EXISTS if parts and exact else _MAYBE
 
     @cached_property
     def _closed_roots(self) -> frozenset[str]:
@@ -514,15 +526,15 @@ class RecallGate:
         return frozenset(os.path.abspath(root) for root in roots) | frozenset(os.path.realpath(root) for root in roots)
 
     @cached_property
-    def _listings(self) -> dict[str, dict[str, str] | None]:
+    def _listings(self) -> dict[str, dict[str, tuple[str, str]] | None]:
         return {}
 
-    def _listing(self, directory: str) -> dict[str, str] | None:
-        """Folded entry name -> ``link``/``dir``/``file``; ``{}`` when ``directory``
+    def _listing(self, directory: str) -> dict[str, tuple[str, str]] | None:
+        """Folded entry name -> actual name and kind; ``{}`` when ``directory``
         is missing, ``None`` when it cannot (or must not) be listed."""
         if directory in self._listings:
             return self._listings[directory]
-        listing: dict[str, str] | None = {}
+        listing: dict[str, tuple[str, str]] | None = {}
         if directory in self._closed_roots or os.path.realpath(directory) in self._closed_roots:
             listing = None
         else:
@@ -531,8 +543,8 @@ class RecallGate:
                     for entry in entries:
                         kind = "link" if entry.is_symlink() else "dir" if entry.is_dir(follow_symlinks=False) else "file"
                         name = _fold(entry.name)
-                        if listing.get(name) not in ("link", "dir") or kind == "link":
-                            listing[name] = kind
+                        if listing.get(name, ("", ""))[1] not in ("link", "dir") or kind == "link":
+                            listing[name] = (entry.name, kind)
             except (FileNotFoundError, NotADirectoryError):
                 listing = {}
             except OSError:
@@ -582,23 +594,15 @@ class RecallGate:
         if isinstance(value, list):
             return [self._redact_value(page, item, relation_context=relation_context) for item in value]
         if isinstance(value, str):
-            markdown_links = list(_LINK.finditer(value))
-            for match in reversed(markdown_links):
-                target_group = 1 if match[1] else 2
-                target = match[target_group]
-                if target.startswith("#") or not self._raw_markdown_reference(page, target):
-                    continue
-                start, end = match.span(target_group)
-                value = value[:start] + "[redacted]" + value[end:]
             value = self._replace_spans(value, [
-                match.span(1)
-                for match in _SPACED_LINK.finditer(value)
-                if any(c.isspace() for c in match[1]) and not match[1].startswith("#")
-                and (self._raw_markdown_reference(page, match[1]) or self._raw_path_reference(page, match[1]))
+                match.span(1) for match in _LINK.finditer(value)
+                if match[1] and not match[1].startswith("#") and self._raw_markdown_reference(page, match[1])
             ])
-            value = self._replace_spans(value, self._spelled_spans(
-                value, _SPACED_URI, lambda uri, _: self._raw_mesh_reference(uri, spelled=True), anchored=True,
-            ))
+            value = self._replace_spans(value, [
+                (start, end) for start, end, _ in self._spelled_spans(
+                    value, _URI_RUN, lambda uri, _: self._raw_mesh_reference(uri, spelled=True), anchored=True,
+                )
+            ])
             uris: list[tuple[str, str]] = []
 
             def shield_uri(match: re.Match[str]) -> str:
@@ -610,11 +614,30 @@ class RecallGate:
                 return token
 
             value = _ATLAS_URI.sub(shield_uri, value)
-            value = self._replace_spans(value, self._spaced_text_spans(page, value))
-            value = _TEXT_PATH.sub(
-                lambda match: "[redacted]" if self._raw_path_reference(page, match.group()) else match.group(),
-                value,
-            )
+            spellings = self._text_spellings(page, value)
+            claimed = [(start, end) for start, end, _ in spellings]
+            spans = [(start, end) for start, end, raw in spellings if raw]
+
+            def unclaimed(start: int, end: int) -> bool:
+                return not any(start < right and left < end for left, right in claimed)
+
+            for match in _LINK.finditer(value):
+                target = match[2]
+                start, end = match.span(2)
+                if target and unclaimed(start, end) and not target.startswith(("#", "\x00")) and self._raw_markdown_reference(page, target):
+                    claimed.append((start, end))
+                    spans.append((start, end))
+            for match in _SPACED_LINK.finditer(value):
+                start, end = match.span(1)
+                target = match[1]
+                if (unclaimed(start, end) and any(c.isspace() for c in target) and not target.startswith("#")
+                        and (self._raw_markdown_reference(page, target) or self._raw_path_reference(page, target))):
+                    claimed.append((start, end))
+                    spans.append((start, end))
+            for match in _TEXT_PATH.finditer(value):
+                if unclaimed(*match.span()) and self._raw_path_reference(page, match.group()):
+                    spans.append(match.span())
+            value = self._replace_spans(value, spans)
             for token, uri in uris:
                 value = value.replace(token, uri)
             return value

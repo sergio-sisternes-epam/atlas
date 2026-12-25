@@ -24,6 +24,7 @@ import yaml
 
 from ..core import fleet_policy as policy, gitcmd, markdown_links, provenance, raw, redirects, xref
 from ..core.capabilities import effective
+from ..core.frontmatter import WIKILINK
 from ..core.paths import has_symlink_component, raw_alias, store_raw_captures, store_root
 from ..core.schema import load_schema, staging_dir_name
 
@@ -211,7 +212,7 @@ def _mask_code_spans(text: str) -> str:
 
 
 def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]) -> tuple[str, int]:
-    """Rewrite Markdown links and ``relates_to`` paths in one non-raw page."""
+    """Rewrite Markdown links, wikilinks and ``relates_to`` paths in one non-raw page."""
     count = 0
     old_dir = posixpath.dirname(old_page)
     new_dir = posixpath.dirname(new_page)
@@ -286,6 +287,15 @@ def _rewrite_text(text: str, old_page: str, new_page: str, mapf, files: set[str]
         new = relink(dest[1:-1] if angled else dest)
         if new is not None:
             edits.append((start, end, f"<{new}>" if angled or " " in new else new))
+            count += 1
+    for match in WIKILINK.finditer(visible):
+        start, end = match.span(1)
+        dest = match[1]
+        if dest != text[start:end]:
+            continue
+        if new := relink(dest.strip()):
+            leading = len(dest) - len(dest.lstrip())
+            edits.append((start + leading, start + len(dest.rstrip()), new))
             count += 1
     for start, end, replacement in sorted(edits, reverse=True):
         text = text[:start] + replacement + text[end:]

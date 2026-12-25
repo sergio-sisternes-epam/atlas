@@ -16,10 +16,12 @@ from v015_testlib import (  # noqa: E402
     atlas,
     atlas_json,
     commit_all,
+    contract,
     derived_page,
     git,
     make_store,
     page,
+    set_contract,
     write,
 )
 from ws1_evidence_testlib import synthetic_capture  # noqa: E402
@@ -143,6 +145,26 @@ class Evidence(TmpCase):
         code, data = atlas_json("evidence", "verify", "--root", str(self.root), "--verify-payloads")
         self.assertEqual(code, 0, data)
         self.assertEqual(git(self.root, "status", "--porcelain"), "")
+
+    def test_verify_skips_nested_staging_but_checks_its_siblings(self) -> None:
+        schema = contract(self.root)
+        schema.setdefault("structure", {})["staging_dir"] = "drafts/nested"
+        set_contract(self.root, schema)
+        write(self.root, "drafts/nested/deep/draft.raw.md", "unfinished envelope")
+        write(self.root, "drafts/nested/draft.raw.blob", "unfinished payload")
+        derived_page(self.root, "drafts/nested/concept.md", "missing.raw.md", self.rels["content_hash"])
+        self.edge()
+        commit_all(self.root, "nested staging")
+        args = ("evidence", "verify", "--root", str(self.root), "--verify-payloads")
+        code, data = atlas_json(*args)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["raw"]["envelopes"], 1)
+
+        outside = "drafts/nested-sibling/capture.raw.md"
+        write(self.root, outside, "invalid published envelope")
+        code, data = atlas_json(*args)
+        self.assertEqual(code, 4, data)
+        self.assertEqual({finding["path"] for finding in data["critical"]}, {outside})
 
 
 if __name__ == "__main__":

@@ -275,6 +275,34 @@ class ReviewRegressions(TmpCase):
         self.assertEqual(linked.read_text(), original)
         self.assertTrue((root / "notes/link.md").is_symlink())
 
+    def test_move_rewrites_wikilink_destinations_without_touching_labels_or_code(self):
+        root = make_store(self.tmp)
+        body = (
+            "These pages track the documents cited by the current working notes.\n\n"
+            "See [[alpha.md]], [[ alpha.md#part | alpha.md ]] and [[notes/alpha.md|Root link]].\n\n"
+            "Also `[[alpha.md]]` or [[`alpha.md`]].\n\n"
+            "```markdown\n[[alpha.md#part|Example]]\n```\n"
+        )
+        path = write(root, "notes/consumer.md", page("Consumer", body=body))
+        commit_all(root, "wikilink references")
+        code, data = atlas_json("mv", "notes/alpha.md", "notes/beta guide.md", "--root", str(root))
+        self.assertEqual(code, 0, data)
+        self.assertEqual(path.read_text(), page("Consumer", body=body.replace(
+            "[[alpha.md]], [[ alpha.md#part | alpha.md ]] and [[notes/alpha.md|Root link]]",
+            "[[beta guide.md]], [[ beta guide.md#part | alpha.md ]] and [[beta guide.md|Root link]]",
+        )))
+
+    def test_move_updates_wikilink_only_schema_cue_before_compile(self):
+        root = make_store(self.tmp)
+        write(root, "notes/topics.schema.md", page("Topics", type_="schema"))
+        index = write(root, "notes/index.md", "# Notes\n\n- [[alpha.md]]\n- [[topics.schema.md#topics|Schema]]\n")
+        commit_all(root, "wikilink-only schema cue")
+        code, data = atlas_json("compile", "--root", str(root))
+        self.assertEqual(code, 0, data)
+        code, data = atlas_json("mv", "notes/topics.schema.md", "notes/records.schema.md", "--root", str(root))
+        self.assertEqual(code, 0, data)
+        self.assertEqual(index.read_text(), "# Notes\n\n- [[alpha.md]]\n- [[records.schema.md#topics|Schema]]\n")
+
     def test_move_never_opens_local_or_mesh_raw_aliases(self):
         root = make_store(self.tmp)
         member_id = "example.org/test-owner/permitted"
@@ -285,7 +313,7 @@ class ReviewRegressions(TmpCase):
         ]}))
         with (root / ".gitignore").open("a", encoding="utf-8") as ignores:
             ignores.write("/templates/capture.raw.blob\n")
-        original = page("Raw payload", body="See [Alpha](alpha.md) in the captured text.\n").encode()
+        original = page("Raw payload", body="See [Alpha](alpha.md) and [[alpha.md]] in the captured text.\n").encode()
         payloads, aliases = [], []
         for store in (root, member):
             payload = write(store, "templates/capture.raw.blob", original)

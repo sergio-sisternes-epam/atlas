@@ -356,14 +356,18 @@ def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = 
     envelopes: list[str] = []
     payloads: list[str] = []
     root = Path(root)
+    staging = Path(staging_dir)
     # Skip aliases of named evidence but still diagnose misnamed raw envelopes.
     captures = store_raw_captures(root, include_typed=False) if check_type else None
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         rel_dir = here.relative_to(root)
         if rel_dir == Path("."):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK and (include_staging or d != staging_dir)]
-        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK]
+        dirnames[:] = [
+            d for d in dirnames
+            if (include_staging or rel_dir / d != staging) and not (here / d).is_symlink()
+        ]
         for name in filenames:
             rel = (rel_dir / name).as_posix()
             if name.endswith(".raw.md"):
