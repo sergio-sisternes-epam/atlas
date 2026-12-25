@@ -17,6 +17,10 @@ URI_RE = re.compile(r"atlas://[^\s)\]\"'<>`]+")
 WITHHELD_PAGE = "<withheld>"
 
 
+class IncompleteScan(Exception):
+    """A consumer cannot be verified; never include private page names."""
+
+
 @dataclass(frozen=True)
 class Ref:
     store: str  # atlas_id of the referring store
@@ -49,14 +53,16 @@ def _restricted(text: str) -> bool:
 
 def members(root: Path) -> list[tuple[str, Path]]:
     """(atlas_id, root) of mounted mesh members other than ``root``."""
-    root_r = Path(root).resolve()
-    from .mesh_scope import MeshScopeError, STATUS_OK, discover, members as mesh_members
+    from .mesh_scope import MeshScopeError, NoMesh, STATUS_OK, discover, members as mesh_members
 
     try:
-        mesh = discover(root_r)
-    except (MeshScopeError, OSError):
+        root_r = Path(root).resolve()
+        mesh = discover(root_r, strict=True)
+        return [(m.atlas_id, m.root) for m in mesh_members(mesh) if m.status == STATUS_OK and m.root.resolve() != root_r]
+    except NoMesh:
         return []
-    return [(m.atlas_id, m.root) for m in mesh_members(mesh) if m.status == STATUS_OK and m.root.resolve() != root_r]
+    except (MeshScopeError, OSError, RuntimeError, UnicodeError) as e:
+        raise IncompleteScan("consumer discovery failed") from e
 
 
 def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
@@ -71,10 +77,7 @@ def _staging_dirs(base: Path, schema: dict | None) -> set[Path]:
         # A malformed consumer contract still has the default staging directory.
         configured = DEFAULT_STAGING
     for name in (DEFAULT_STAGING, configured):
-        try:
-            out.add((base / name).resolve())
-        except (OSError, RuntimeError, ValueError):
-            continue
+        out.add((base / name).resolve())
     return out
 
 
@@ -122,6 +125,7 @@ def refs_in(
     *,
     withhold_restricted: bool = False,
     raw_captures: RawCaptures | None = None,
+    strict: bool = False,
 ) -> list[Ref]:
     """``atlas://`` references in the published pages of one store.
 
@@ -130,7 +134,7 @@ def refs_in(
     ``.raw.md`` suffix, a ``type: raw`` header in any spelling, or a hard link
     to a raw envelope or payload in ``raw_captures``) are evidence, not
     references: a bounded header read classifies each page before its body is
-    read, and an unclassifiable page is skipped. ``raw_captures`` defaults to
+    read. In strict mode an unreadable page invalidates the scan. ``raw_captures`` defaults to
     this store and its mounted mesh members.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
@@ -141,15 +145,22 @@ def refs_in(
 
     out: list[Ref] = []
     base = Path(store_root)
+    def failed(error: Exception) -> None:
+        if strict:
+            raise IncompleteScan(f"consumer {store_id} could not be fully inspected") from error
+
     try:
         real_base = base.resolve()
-        schema, _ = load_schema(base)
-    except (OSError, RuntimeError, UnicodeError):
+        schema, error = load_schema(base)
+        if error:
+            failed(ValueError(error))
+        staging = _staging_dirs(real_base, schema)
+    except (OSError, RuntimeError, ValueError) as e:
+        failed(e)
         return out
     version = schema_version(schema)
-    staging = _staging_dirs(real_base, schema)
     paths = []
-    for folder, dirs, files in os.walk(base, followlinks=False):
+    for folder, dirs, files in os.walk(base, followlinks=False, onerror=failed):
         directory = Path(folder)
         real = real_base / directory.relative_to(base)
         dirs[:] = sorted(
@@ -175,7 +186,8 @@ def refs_in(
             if is_raw_type(header):
                 continue
             text = path.read_text(encoding="utf-8")
-        except (FrontmatterError, OSError, UnicodeDecodeError):
+        except (FrontmatterError, OSError, UnicodeError) as e:
+            failed(e)
             continue
         withheld = withhold_restricted and (is_restricted(header) or _restricted(text))
         page_rel = WITHHELD_PAGE if withheld else path.relative_to(base).as_posix()
@@ -189,7 +201,7 @@ def refs_in(
     return out
 
 
-def inbound(root: Path, atlas_id: str) -> list[Ref]:
+def scan_inbound(root: Path, atlas_id: str, *, strict: bool = True) -> tuple[dict[str, Path], list[Ref]]:
     refs: list[Ref] = []
     mesh = members(root)
     captures = RawCaptures(lambda: [Path(root), *(mroot for _, mroot in mesh)])
@@ -197,10 +209,14 @@ def inbound(root: Path, atlas_id: str) -> list[Ref]:
         # Restricted consumer pages still count for link validation but are never named.
         refs.extend(
             r
-            for r in refs_in(mroot, mid, withhold_restricted=True, raw_captures=captures)
+            for r in refs_in(mroot, mid, withhold_restricted=True, raw_captures=captures, strict=strict)
             if r.target_id == atlas_id and r.target_path
         )
-    return refs
+    return dict(mesh), refs
+
+
+def inbound(root: Path, atlas_id: str) -> list[Ref]:
+    return scan_inbound(root, atlas_id)[1]
 
 
 def member_root(root: Path, atlas_id: str) -> Path | None:

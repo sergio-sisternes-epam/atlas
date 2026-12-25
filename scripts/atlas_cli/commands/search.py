@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from ..core.frontmatter import FrontmatterError, is_raw_type, read_header, read_page
 from ..core.index_location import warning_text
@@ -26,7 +26,7 @@ from ..core.paths import (
     store_root,
 )
 from ..core.projection import ProjectedPage, ProjectionError, project_store
-from ..core.recall import preview_target, redact_preview, run_recall
+from ..core.recall import RecallGate, run_recall
 from ..core.engine_preference import (
     EnginePreferenceError,
     effective_engine,
@@ -122,7 +122,7 @@ def _is_exit(meta: dict) -> bool:
     return False
 
 
-def _relates_preview(meta: dict, page: str, gate: Gate | None) -> list[dict]:
+def _relates_preview(meta: dict, page: str, gate: RecallGate) -> list[dict]:
     raw = meta.get("relates_to") or []
     out: list[dict] = []
     if not isinstance(raw, list):
@@ -130,10 +130,10 @@ def _relates_preview(meta: dict, page: str, gate: Gate | None) -> list[dict]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        path = str(item.get("path") or "").strip()
-        if not preview_target(page, path, gate):
-            continue
+        path = gate.target(page, str(item.get("path") or "").strip())
         kind = str(item.get("kind") or "").strip()
+        if not path or gate.unsafe(page, kind):
+            continue
         edge = {"path": path}
         if kind:
             edge["kind"] = kind
@@ -141,6 +141,17 @@ def _relates_preview(meta: dict, page: str, gate: Gate | None) -> list[dict]:
         if len(out) >= RELATES_CAP:
             break
     return out
+
+
+def _preview_gate(root: Path, gate: Gate | None, admitted: Iterable[str]) -> RecallGate:
+    if isinstance(gate, RecallGate):
+        return gate
+    # Standalone driver calls may not have come through search().
+    from ..core.projection import eligible_paths
+
+    known: set[str] = set()
+    eligible_paths(root, load_schema(root)[0], preview_paths=known)
+    return RecallGate(root, {p for p in admitted if gate is None or gate(p)}, known)
 
 
 def _present(meta: dict, key: str):
@@ -256,6 +267,7 @@ def _grep_search(
                 continue
         paths.append(path)
 
+    previews = _preview_gate(root, gate, (rel(root, path) for path in paths))
     # Explicit files only. An empty list would make rg search cwd or stdin.
     if paths and len(tokens) == 1 and shutil.which("rg"):
         try:
@@ -330,13 +342,13 @@ def _grep_search(
             "type": str(meta.get("type") or ""),
             "terms": hit_terms,
             "snippet": _snippet(body, tokens or [next(iter(filters.values()), "")]),
-            "relates_to": _relates_preview(meta, rel(root, path), gate),
+            "relates_to": _relates_preview(meta, rel(root, path), previews),
         }
         for key in ("kva", "status", "work_id", "growth"):
             val = _present(meta, key)
             if val is not None:
                 hit[key] = val
-        redact_preview(hit)
+        previews.redact(hit)
         results.append(hit)
 
     if filter_only:
@@ -485,7 +497,7 @@ def _bm25_search(
         if ephemeral and db_path is not None:
             db_path.unlink(missing_ok=True)
 
-    hits = _enrich_hits(ranked[:limit] if limit else ranked, pages, rest, gate)
+    hits = _enrich_hits(root, ranked[:limit] if limit else ranked, pages, rest, gate)
     meta_out = {"ephemeral": ephemeral, "fast_path": not ephemeral, "match": match_mode}
     if note:
         meta_out["note"] = note
@@ -501,23 +513,23 @@ def _bm25_search(
     return hits, warnings, meta_out
 
 
-def _enrich_hits(ranked: list[dict], pages: list[ProjectedPage], text: str, gate: Gate | None) -> list[dict]:
+def _enrich_hits(root: Path, ranked: list[dict], pages: list[ProjectedPage], text: str, gate: Gate | None) -> list[dict]:
     tokens = _tokenise(text)
     by_id = {p.page_id: p for p in pages}
+    previews = _preview_gate(root, gate, by_id)
     hits: list[dict] = []
     for h in ranked:
         page = by_id.get(h["path"])
-        if page is not None:
-            h["title"] = page.title or Path(page.path).stem
-            h["snippet"] = _snippet(page.body, tokens)
-            h["relates_to"] = _relates_preview(page.meta, page.path, gate)
-            for key in ("kva", "status", "work_id", "growth"):
-                val = _present(page.meta, key)
-                if val is not None:
-                    h[key] = val
-        else:
-            h["relates_to"] = []
-        redact_preview(h)
+        if page is None or not previews(page.path):
+            continue
+        h["title"] = page.title or Path(page.path).stem
+        h["snippet"] = _snippet(page.body, tokens)
+        h["relates_to"] = _relates_preview(page.meta, page.path, previews)
+        for key in ("kva", "status", "work_id", "growth"):
+            val = _present(page.meta, key)
+            if val is not None:
+                h[key] = val
+        previews.redact(h)
         hits.append(h)
     return hits
 
@@ -557,7 +569,7 @@ def _nanograph_search(
     except (graph_core.GraphError, DriverError) as e:
         return None, [], {"error": str(e)}
     ranked = [h for h in ranked if h["path"] in eligible]
-    hits = _enrich_hits(ranked[:limit] if limit else ranked, pages, rest, gate)
+    hits = _enrich_hits(root, ranked[:limit] if limit else ranked, pages, rest, gate)
     return hits, warnings, {"index": driver.last_index}
 
 
@@ -706,7 +718,10 @@ def search(
     # Fail closed: recall never searches an unfiltered corpus (cli-contracts 2.5).
     try:
         omitted = [] if allow_partial else None
-        manifest, eligibility_source = eligibility_core.for_recall(r, effective, fleet_policy, omitted=omitted)
+        known: set[str] = set()
+        manifest, eligibility_source = eligibility_core.for_recall(
+            r, effective, fleet_policy, omitted=omitted, preview_paths=known,
+        )
     except Exception as e:  # noqa: BLE001 - any failure to establish eligibility is exit 2
         payload = {
             "ok": False,
@@ -720,8 +735,7 @@ def search(
     asked_exit = any(filters.get(key, "").lower() in EXIT_STATES for key in ("kva", "status"))
     allowed_set, historical_set = eligibility_core.allowed_paths(manifest, include_archived, include_exits or asked_exit)
 
-    def gate(path: str) -> bool:
-        return path in allowed_set
+    gate = RecallGate(r, allowed_set, known)
 
     eligibility_block = {
         "mode": "historical" if include_archived else "default",

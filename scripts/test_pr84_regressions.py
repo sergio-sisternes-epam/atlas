@@ -356,7 +356,8 @@ class ReviewRegressions(TmpCase):
         p.write_bytes(p.read_bytes().replace(b"size 4\n", b"size 104857601\n"))
         report = raw.validate_store(root, contract(root))
         codes = {f["id"] for f in report.critical}
-        self.assertIn("RAW-OVERSIZE", codes)
+        self.assertIn("ADM-RECEIPT-INVALID", codes)
+        self.assertNotIn("RAW-OVERSIZE", codes)
         self.assertIn("RAW-HASH-MISMATCH", codes)
 
     def test_excluded_mesh_members_not_read(self):

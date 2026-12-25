@@ -170,6 +170,10 @@ class MeshScopeError(ValueError):
     """No mesh, an invalid mesh file or an unreadable member; callers map it to exit 2."""
 
 
+class NoMesh(MeshScopeError):
+    """Discovery completed without a listing for this store."""
+
+
 # --- node ids ----------------------------------------------------------------
 
 
@@ -348,7 +352,7 @@ def _refuse_listing_symlink(path: Path) -> None:
     raise MeshScopeError(f"{path} is a symlink; mesh scope does not follow it")
 
 
-def discover(root: Path | str) -> Mesh:
+def discover(root: Path | str, *, strict: bool = False) -> Mesh:
     """The mesh for ``root``: a project directory with atlas-mesh.json, or a store one of its rows lists.
 
     A symlinked ``atlas-mesh.json`` is not followed (discovery fails closed).
@@ -364,7 +368,7 @@ def discover(root: Path | str) -> Mesh:
     # its root. mesh_match remains for a path row reached through a symlink,
     # and for the duplicate-id error. A symlink listing on that walk is not
     # followed.
-    project = _member_root_match(start)
+    project = _member_root_match(start, strict=strict)
     if project is not None:
         return _load_mesh(project)
     blocked = _symlink_listing_before_file(start)
@@ -376,7 +380,7 @@ def discover(root: Path | str) -> Mesh:
         raise MeshScopeError(str(e)) from e
     if match is not None:
         return _load_mesh(match.directory)
-    raise MeshScopeError(f"no atlas-mesh.json lists this store: {start}")
+    raise NoMesh(f"no atlas-mesh.json lists this store: {start}")
 
 
 def _symlink_listing_before_file(start: Path) -> Path | None:
@@ -410,7 +414,7 @@ def _lexically_at(candidate: Path, start: Path) -> bool:
     return os.path.normpath(candidate) == os.path.normpath(start)
 
 
-def _member_root_match(start: Path) -> Path | None:
+def _member_root_match(start: Path, *, strict: bool = False) -> Path | None:
     """Every listed row location, including ones ``mesh_match`` does not cover.
 
     A ``path`` row, a ``subpath`` root and a pathless row all count. Id
@@ -436,7 +440,9 @@ def _member_root_match(start: Path) -> Path | None:
             continue
         try:
             doc = meshfile.load_for_location(directory)
-        except (meshfile.MeshFileError, OSError, ValueError):
+        except (meshfile.MeshFileError, OSError, ValueError) as e:
+            if strict:
+                raise MeshScopeError(f"{listing}: {e}") from e
             continue
         for i, row in enumerate(doc.get("stores") or []):
             if not isinstance(row, dict):

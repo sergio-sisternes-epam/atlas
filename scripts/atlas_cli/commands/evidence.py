@@ -333,11 +333,14 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
             "security_domain": rec.data.get("security_domain"),
             "schema_errors": errs,
         }
-        try:
-            signers = receipts.trusted_signers(r, allowed_signers)
-            ok, code, msg = receipts.verify_signature(rec.data, signers)
-        except ValueError as e:
-            ok, code, msg = False, "ADM-SIGNER-UNTRUSTED", f"unchecked: {e}"
+        if errs:
+            ok, code, msg = False, "ADM-RECEIPT-INVALID", "invalid receipt"
+        else:
+            try:
+                signers = receipts.trusted_signers(r, allowed_signers)
+                ok, code, msg = receipts.verify_signature(rec.data, signers)
+            except ValueError as e:
+                ok, code, msg = False, "ADM-SIGNER-UNTRUSTED", f"unchecked: {e}"
         receipt_info["signature"] = {"verified": ok, "code": code or None, "message": msg}
         if not ok:
             findings.append(finding(code, "critical", rec.path, msg, schema.get("atlas_id")))
@@ -405,6 +408,8 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
         critical.append(finding("RAW-RECEIPT-MISSING", "critical", raw.RECEIPTS_DIR, f"ADM-SIGNER-UNTRUSTED: signatures unchecked: {e}", store_key))
     else:
         for rec in recs.values():
+            if receipts.schema_errors(rec.data, r):
+                continue  # Already reported by validate_store; never count it as trusted.
             signatures["checked"] += 1
             ok, code, msg = receipts.verify_signature(rec.data, signers)
             if ok:

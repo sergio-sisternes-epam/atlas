@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from atlas_cli.commands import search, validate
-from atlas_cli.core import eligibility, mesh_scope, projection, recall_index
+from atlas_cli.core import eligibility, mesh_recall, mesh_scope, projection, recall_index
 from atlas_cli.core.drivers import tgrep
 from atlas_cli.core.frontmatter import FrontmatterError, read_header, split_fm_v2
 from test_jdex_capability import entry, policy_doc
@@ -139,6 +139,103 @@ class RecallAccess(TmpCase):
             self.assertEqual(result.code, 0, result.payload)
             self.assertEqual(result.payload["hits"][0]["relates_to"], [{"path": "notes/alpha.md", "kind": "related"}])
             self.assertNotIn(".raw.md", json.dumps(result.payload["hits"]))
+
+    def test_raw_paths_hidden_on_ordinary_hits_in_every_backend(self):
+        root = self.root
+        write(root, "index.md", page("Root", body="rawsentinel", type_="raw"))
+        write(root, "notes/naming.md", page("Source", body="rawsentinel", type_="raw"))
+        raw = write(root, "notes/capture.raw.blob", "rawsentinel")
+        os.link(raw, root / "notes/hard.md")
+        (root / "notes/alias.md").symlink_to(raw)
+        write(root, "notes/result.md", """---
+type: memory
+title: See notes/alias.md
+work_id: notes/hard.md
+growth: {preview: notes/naming%2Emd}
+relates_to:
+  - {path: index.md, kind: derived_from}
+  - {path: ./naming.md, kind: derived_from}
+  - {path: notes/alpha.md, kind: notes/hard.md}
+  - {path: 'atlas://example.org/test-owner/other/unknown.md', kind: related}
+  - {path: alpha.md, kind: related}
+---
+ordinaryneedle [source](notes/naming.md)
+""")
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+
+        def ranked(*args, **kwargs):
+            return [{"path": "notes/result.md", "score": 1, "preview": "notes/hard.md",
+                     "derived_from": [{"path": "notes/naming.md"}]}]
+
+        driver.bm25_search.side_effect = ranked
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver), \
+                patch.object(tgrep, "search", side_effect=lambda *a, **kw: (ranked(), {})):
+            for archived in (False, True):
+                for options in ({"engine_override": "grep"}, {"engine_override": "bm25"},
+                                {"engine_override": "nanograph"}, {"profile": "atlas:scan"},
+                                {"profile": "atlas:ranked-graph"}, {"profile": "atlas:tgrep"}):
+                    with self.subTest(archived=archived, options=options):
+                        result = search.search(root, "ordinaryneedle", include_archived=archived, **options)
+                        self.assertEqual(result.code, 0, result.payload)
+                        if options.get("engine_override") == "nanograph":
+                            self.assertEqual(result.payload["engine_used"], "nanograph")
+                        if options.get("profile") == "atlas:tgrep":
+                            self.assertEqual(result.payload["engine_used"], "tgrep+sqlite-fts5")
+                        hit, = result.payload["hits"]
+                        self.assertEqual(hit["path"], "notes/result.md")
+                        self.assertEqual(hit["relates_to"], [{"path": "notes/alpha.md", "kind": "related"}])
+                        for name in ("index.md", "naming.md", "naming%2Emd", "alias.md", "hard.md", "unknown.md"):
+                            self.assertNotIn(name, json.dumps(result.payload))
+                self.assertEqual(search.search(root, "rawsentinel", include_archived=archived).payload["hits"], [])
+
+    def test_markdown_targets_are_page_first_and_relations_root_first(self):
+        write(self.root, "source.md", page("Ordinary"))
+        write(self.root, "notes/source.md", page("Evidence", type_="raw"))
+        write(self.root, "notes/result.md", page("Result", """relates_to:
+  - {path: source.md, kind: related}
+""", body="ordinaryneedle [link](source.md)"))
+        result = search.search(self.root, "ordinaryneedle", profile="atlas:ranked-graph")
+        hit, = result.payload["hits"]
+        self.assertNotIn("source.md", hit["snippet"])
+        self.assertEqual(hit["relates_to"], [{"path": "source.md", "kind": "related"}])
+        self.assertIn("source.md", {node["path"] for node in result.payload["neighbourhood"]["nodes"]})
+
+    def test_mesh_redacts_typed_raw_and_hard_link_paths_in_titles(self):
+        other_id = "example.org/test-owner/other"
+        other = make_store(self.tmp, "other", atlas_id=other_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": other_id, "path": other.name},
+        ]}))
+        raw = write(self.root, "notes/naming.md", page("Source", body="rawsentinel", type_="raw"))
+        os.link(raw, self.root / "notes/alias.txt")
+        blob = write(other, "notes/source.raw.blob", page("Blob", body="rawsentinel ordinaryneedle"))
+        os.link(blob, self.root / "notes/cross-store.md")
+        write(other, "notes/hidden.md", page("Hidden", body="rawsentinel", type_="raw"))
+        write(self.root, "notes/result.md", page("See notes/naming.md", f"""relates_to:
+  - {{path: 'atlas://{other_id}/notes/hidden.md', kind: related}}
+  - {{path: 'atlas://other/notes/hidden.md', kind: related}}
+  - {{path: 'atlas://{other_id}/notes/alpha.md', kind: related}}
+""", body="ordinaryneedle"))
+        write(self.root, "notes/other.md", page("See notes/alias.txt and notes/cross-store.md", body="ordinaryneedle"))
+        settings = mesh_recall.resolve_settings(self.root, "mesh")
+        for archived in (False, True):
+            result = search.search(self.root, "ordinaryneedle", include_archived=archived)
+            hit = next(h for h in result.payload["hits"] if h["path"] == "notes/result.md")
+            self.assertEqual(hit["relates_to"], [{"path": f"atlas://{other_id}/notes/alpha.md", "kind": "related"}])
+            for engine in ("grep", "bm25"):
+                data, code = mesh_recall.federate(
+                    settings, "ordinaryneedle", engine_override=engine, include_archived=archived)
+                self.assertEqual(code, 0, data)
+                self.assertEqual({h["path"] for h in data["hits"]}, {"notes/result.md", "notes/other.md"})
+                self.assertTrue(all(h["title"] == "" for h in data["hits"]))
+                self.assertNotIn("naming.md", json.dumps(data))
+                self.assertNotIn("alias.txt", json.dumps(data))
+                self.assertNotIn("cross-store.md", json.dumps(data))
+                raw_data, code = mesh_recall.federate(settings, "rawsentinel", engine_override=engine, include_archived=archived)
+                self.assertEqual((code, raw_data["hits"]), (0, []))
 
     def test_policy_binding_recomputes_manifest_without_writing_on_recall_or_dry_run(self):
         root = self.root

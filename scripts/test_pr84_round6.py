@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from atlas_cli.commands import jdex_cmd
 from atlas_cli.core import raw, receipts, xref
 from atlas_cli.core.compile_v015 import link_findings
 from atlas_cli.core.mesh_scope import node_id
@@ -246,6 +247,34 @@ def test_consumer_staging_drafts_are_not_inbound_dependencies(tmp_path):
         pages = [r.page for r in xref.refs_in(other, OTHER_ID)]
     assert [(r.page, r.target_path) for r in refs] == [("work/published.md", "notes/alpha.md")]
     assert findings == [] and own == [] and pages == ["work/published.md"]
+
+
+def test_incomplete_consumer_inspection_is_not_zero_references(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    data = {"store_key": STORE_ID, "link_impact": {"inbound": [{"consumer": OTHER_ID, "references": 1}]}}
+    target = other / "notes/alpha.md"
+    original = Path.read_text
+
+    def check():
+        assert "JDEX-LINK-UNRESOLVED" in jdex_cmd._consumer_problems(root, data)[0]
+        finding, = link_findings(root, {"atlas_id": STORE_ID}, True)
+        assert finding["code"] == "JDEX-LINK-UNRESOLVED" and finding["blocking"]
+        assert target.name not in finding["msg"]
+
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        for error in (PermissionError(), OSError()):
+            def fail(path, *args, **kwargs):
+                if path == target:
+                    raise error
+                return original(path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", fail):
+                check()
+        target.write_bytes(b"not utf8: \xff")
+        check()
+    write(tmp_path, "atlas-mesh.json", "{")
+    check()
 
 
 def test_raw_aliases_are_not_references_and_never_named(tmp_path):

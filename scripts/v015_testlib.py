@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ if str(SCRIPTS) not in sys.path:
 
 RAW_ATTRS = "*.raw.md   -filter -text\n*.raw.blob filter=lfs diff=lfs merge=lfs -text\n"
 STORE_ID = "example.org/test-owner/test-store"
+TEST_HOST_SHA256 = hashlib.sha256(STORE_ID.partition("/")[0].encode()).hexdigest()
 DOMAIN = "test-domain"
 NOW = "2026-12-20T10:00:00Z"
 
@@ -91,9 +93,22 @@ for _k in ("ATLAS_FLEET_POLICY", "ATLAS_RAW_ADMISSION_CMD", "ATLAS_ADMISSION_ALL
     os.environ.pop(_k, None)
 
 
-def atlas(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None, check: int | None = None) -> subprocess.CompletedProcess[str]:
+def synthetic_host():
+    return patch("atlas_cli.core.receipts.FLEET_HOST_SHA256", TEST_HOST_SHA256)
+
+
+def atlas(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None, check: int | None = None,
+          fleet_host: bool = False) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(ATLAS)]
+    if not fleet_host:
+        # Substitute the fixture pin in the test process only, never via a CLI switch or environment override.
+        command = [sys.executable, "-c", (
+            f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
+            f"from atlas_cli.core import receipts; receipts.FLEET_HOST_SHA256 = {TEST_HOST_SHA256!r}; "
+            "from atlas_cli.cli import main; main()"
+        )]
     proc = subprocess.run(
-        [sys.executable, str(ATLAS), *args],
+        [*command, *args],
         capture_output=True,
         text=True,
         cwd=str(cwd) if cwd else None,
@@ -353,7 +368,13 @@ def locked_contracts_dir() -> Path | None:
 class TmpCase(unittest.TestCase):
     """unittest base with a per-test temp dir (``self.tmp``); works under pytest and plain python."""
 
+    fleet_host = False
+
     def setUp(self) -> None:
+        if not self.fleet_host:
+            pin = synthetic_host()
+            pin.start()
+            self.addCleanup(pin.stop)
         self._td = tempfile.mkdtemp(prefix="atlas-v015-")
         self.tmp = Path(self._td)
 

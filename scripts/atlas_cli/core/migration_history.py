@@ -43,6 +43,10 @@ def valid_moves(moves: Any) -> bool:
     )
 
 
+class ReusedPath(ValueError):
+    pass
+
+
 def reverse_files(root: Path, data: dict[str, Any], parent: str) -> dict[str, str]:
     mid = data["migration_id"]
     base = data.get("base_revision")
@@ -72,6 +76,12 @@ def reverse_files(root: Path, data: dict[str, Any], parent: str) -> dict[str, st
             if old in after or new not in after or new in before or new in reverse:
                 raise ValueError("ambiguous migration move")
             reverse[new] = old
+    if reverse:
+        deleted = gitcmd.git(root, "log", "--format=", "--name-only", "-z", "--no-renames", "--diff-filter=D",
+                             "--full-history", "-m", "--ancestry-path", f"{tip}..{parent}").stdout
+        reused = reverse.keys() & set(deleted.decode("utf-8", "surrogateescape").split("\0"))
+        if reused:
+            raise ReusedPath(f"{min(reused)} was deleted after migration; steward resolution required")
     return reverse
 
 

@@ -45,6 +45,7 @@ from typing import Any, Callable
 
 from . import index_location, mesh_scope, meshfile
 from .paths import mesh_walks
+from .xref import RawCaptures
 
 SCOPES = meshfile.SCOPES
 DEFAULT_SCOPE = "store"
@@ -183,7 +184,8 @@ def fuse(lists: list[RankedList], k: int, limit: int) -> list[dict[str, Any]]:
                     "atlas_id": ranked.atlas_id,
                     "path": path,
                     "uri": mesh_scope.node_id(ranked.atlas_id, path),
-                    "title": str(hit.get("title") or Path(path).stem),
+                    # An explicitly empty title may have been redacted by recall.
+                    "title": str(hit.get("title", Path(path).stem) or ""),
                     "member_rank": rank,
                     "tier": ranked.tier,
                     "rrf_score": 0.0,
@@ -339,14 +341,16 @@ def federate(
     excluded = dict.fromkeys(("raw", "staging", "closed_id", "archive", "exits", "log"), 0)
     warnings = []
     complete = True
-    for member in mesh_scope.members(settings.mesh):
+    members = mesh_scope.members(settings.mesh)
+    captures = RawCaptures(lambda: (m.root for m in members if m.status == mesh_scope.STATUS_OK))
+    for member in members:
         if member.status != mesh_scope.STATUS_OK:
             # excluded, unmounted or invalid: reported, never read
             records.append(_member_record(member, member.status))
             continue
         record = _member_record(member, mesh_scope.STATUS_OK)
         try:
-            with _pinned(member, settings.mesh), mesh_walks():
+            with _pinned(member, settings.mesh), mesh_walks(captures.aliased_by):
                 answer = run_member(member.root, query, per_member, engine_override, include_exits)
         except Exception as e:  # noqa: BLE001 - one broken member must not sink the others
             complete = False

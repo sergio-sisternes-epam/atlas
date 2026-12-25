@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from atlas_cli.commands import evidence, ingest, validate
-from atlas_cli.core import provenance, raw, receipts
+from atlas_cli.core import ingest_workspace, provenance, raw, receipts
 from v015_testlib import (
     DOMAIN, ENV, STORE_ID, TmpCase, atlas_json, commit_all, contract, derived_page,
     git, make_store, page, set_contract, status, write,
@@ -65,11 +65,27 @@ class EvidenceTrust(TmpCase):
             ingest._dedup(self.root, contract(self.root), cap["envelope"], cap["content_hash"], {"allowed_signers": None}, True)
 
     def test_store_identity_cannot_override_pinned_receipt_host(self):
-        synthetic_capture(self.root, "notes", "original", b"one\n")
-        for host in (None, "other.example"):
-            code, result = atlas_json("compile", "--root", str(self.root), env=self.host(receipt_host=host))
+        cap = synthetic_capture(self.root, "notes", "original", b"one\n")
+        derived_page(self.root, "notes/derived.md", cap["envelope"], cap["content_hash"])
+        commit_all(self.root, "capture")
+        bundle = self.tmp / "bundle"
+        synthetic_capture(bundle, "notes", "incoming", b"one\n")
+        for host, fleet_host in ((None, False), ("other.example", False), (STORE_ID.partition("/")[0], True)):
+            env = self.host(receipt_host=host)
+            code, result = atlas_json("compile", "--root", str(self.root), env=env, fleet_host=fleet_host)
             self.assertEqual(code, 2)
             self.assertTrue(any("receipt host" in f["msg"] for f in result["critical"]))
+            for args in (("evidence", "inspect", cap["envelope"]), ("evidence", "verify"),
+                         ("evidence", "selector", cap["envelope"], "--lines", "1"),
+                         ("evidence", "notes/derived.md", "--edge", "1", "--max-tokens", "10"),
+                         ("ingest", "--bundle", str(bundle))):
+                code, result = atlas_json(*args, "--root", str(self.root), env=env, fleet_host=fleet_host)
+                self.assertEqual(code, 4, result)
+                self.assertNotIn("text", result)
+                self.assertFalse(result.get("signatures", {}).get("verified"))
+            if not fleet_host:
+                with patch.dict(os.environ, env), self.assertRaisesRegex(ingest.IngestError, "existing duplicate"):
+                    ingest._dedup(self.root, contract(self.root), cap["envelope"], cap["content_hash"], {"allowed_signers": None}, True)
 
     def test_strict_preflight_and_pinned_command(self):
         source = write(self.tmp, "source", "synthetic")
@@ -117,6 +133,79 @@ class EvidenceTrust(TmpCase):
         self.assertNotIn("manifest.json", git(self.root, "ls-files"))
         self.assertIn(data["envelope"], (self.root / "notes/alpha.md").read_text())
 
+    def test_hard_stop_at_each_ingest_checkpoint_and_atomic_handoff(self):
+        from atlas_cli.cli import main
+
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+        git(bundle, "init", "-q")
+        cap = synthetic_capture(bundle, "notes", "scan", b"", representation="none", payload=b"binary", extraction=b"first\n")
+        args = ["ingest", "--root", str(self.root), "--bundle", str(bundle)]
+        baseline = git(self.root, "rev-parse", "HEAD")
+        checkpoint = ingest_workspace.checkpoint
+        phases = ("verified", "raw", "memory", "gist", "schema", "index", "validated", "prepared", "installed")
+        for phase in phases:
+            def interrupt(workspace, store, envelope, current):
+                checkpoint(workspace, store, envelope, current)
+                if current == phase:
+                    os._exit(77)
+
+            pid = os.fork()
+            if not pid:
+                try:
+                    with patch.object(ingest_workspace, "checkpoint", interrupt):
+                        main([*args, "--json"], standalone_mode=False)
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 77, phase)
+            workspace, = self.tmp.glob(".atlas-ingest-*")
+            self.assertEqual(json.loads((workspace / "manifest.json").read_text())["phase"], phase)
+            self.assertEqual(status(self.root), "")
+            if phase != "installed":
+                self.assertEqual(git(self.root, "rev-parse", "HEAD"), baseline)
+                self.assertFalse((self.root / cap["envelope"]).exists())
+                self.assertFalse(list(self.root.rglob("*.gist.md")))
+                self.assertFalse(list(self.root.rglob("*.schema.md")))
+                self.assertFalse(list(self.root.rglob("*.receipt.json")))
+        publication = git(self.root, "rev-parse", "HEAD")
+        self.assertEqual(git(self.root, "rev-parse", "HEAD^"), baseline)
+        code, data = atlas_json(*args)
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["deduplicated"])
+        self.assertEqual(data["handoff"]["state"], "awaiting_trusted_publisher")
+        self.assertEqual(data["handoff"]["revision"], publication)
+        self.assertEqual(len(data["handoff"]["lfs_oids"]), 2)
+        self.assertFalse(data["handoff"]["remote_published"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), publication)
+        self.assertFalse((self.root / ".atlas-upgrade.lock").exists())
+        self.assertEqual(len(list(self.root.rglob("*.raw.md"))), 1)
+        chain = data["chain"]
+        for layer, target in (("schema", "gist"), ("gist", "memory"), ("memory", "raw")):
+            meta = provenance.page_meta(self.root / chain[layer])
+            self.assertEqual(meta["type"], layer)
+            self.assertEqual(meta["relates_to"][0]["path"], chain[target])
+        self.assertEqual(chain["raw"], cap["envelope"])
+
+    def test_no_commit_requires_complete_chain_and_rejects_orphans(self):
+        bundle = self.tmp / "bundle"
+        cap = synthetic_capture(bundle, "notes", "input", b"source\n")
+        orphan = synthetic_capture(self.root, "notes", "other", b"other\n")
+        baseline = commit_all(self.root, "unrelated orphan")
+        args = ("ingest", "--root", str(self.root), "--bundle", str(bundle), "--no-commit")
+        code, data = atlas_json(*args)
+        self.assertEqual((code, data["code"]), (4, "RAW-ORPHAN"), data)
+        self.assertFalse((self.root / cap["envelope"]).exists())
+        self.assertEqual(status(self.root), "")
+        derived_page(self.root, "notes/other.md", orphan["envelope"], orphan["content_hash"])
+        code, data = atlas_json(*args)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["handoff"]["state"], "staged")
+        self.assertFalse(data["handoff"]["remote_published"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), baseline)
+        staged = git(self.root, "diff", "--cached", "--name-only").splitlines()
+        self.assertTrue(set(data["chain"].values()).issubset(staged))
+        self.assertIn(cap["receipt"], staged)
+
     def test_hydrated_stream_only_selected_once_and_verifies_tail(self):
         text = b"first\r\n" + b"x" * (65535 - 7) + b"\r\nlast"
         cap = synthetic_capture(self.root, "notes", "scan", b"", representation="none", payload=b"binary", extraction=text)
@@ -148,6 +237,25 @@ class EvidenceTrust(TmpCase):
         code, data = atlas_json("evidence", "notes/derived.md", "--root", str(self.root), "--edge", "1", "--max-tokens", "2")
         self.assertEqual(code, 4, data)
         self.assertNotIn("text", data)
+
+    def test_pointer_length_original_is_not_probed_for_extraction(self):
+        original = b"x" * 128
+        cap = synthetic_capture(self.root, "notes", "scan", b"", representation="none", payload=original, extraction=b"first\n")
+        derived_page(self.root, "notes/derived.md", cap["envelope"], cap["content_hash"])
+        commit_all(self.root, "pointers")
+        path = self.root / cap["payload"]
+        self.assertEqual(path.stat().st_size, len(original))
+        self.assertFalse(raw.validate_store(self.root, contract(self.root), verify_payloads=True).critical)
+        path.write_bytes(original)
+        opened = Path.open
+
+        def selected_only(p, *args, **kwargs):
+            self.assertNotEqual(p, path)
+            return opened(p, *args, **kwargs)
+
+        with patch.object(Path, "open", selected_only), redirect_stdout(io.StringIO()):
+            self.assertFalse(raw.validate_store(self.root, contract(self.root)).critical)
+            self.assertEqual(evidence.show("notes/derived.md", str(self.root), 1, 10, False, True), 0)
 
 
 class Storage(TmpCase):
@@ -188,7 +296,7 @@ class Storage(TmpCase):
         env.write_text(env.read_text().replace(blob.name, "other.raw.blob"))
         blob.rename(blob.with_name("other.raw.blob"))
         report = raw.validate_store(self.root, contract(self.root))
-        self.assertTrue({"RAW-ATTRIBUTES", "RAW-HASH-MISMATCH", "RAW-PAYLOAD-MISSING"} <= {f["id"] for f in report.critical})
+        self.assertTrue({"RAW-ATTRIBUTES", "page_contract", "RAW-PAYLOAD-MISSING"} <= {f["id"] for f in report.critical})
         self.assertIn("notes/not-an-envelope.md", report.envelopes)
 
     def test_pointer_only_compile_checks_selector_structure(self):

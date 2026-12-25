@@ -342,7 +342,10 @@ def plan_move(
     plan.mapping = mapping
     # Inbox publication guard.
     atlas_id = str(schema.get("atlas_id") or "")
-    inbound = [r for r in xref.inbound(root, atlas_id) if r.target_path == src or r.target_path.startswith(src + "/")] if atlas_id else []
+    try:
+        inbound = [r for r in xref.inbound(root, atlas_id) if r.target_path == src or r.target_path.startswith(src + "/")] if atlas_id else []
+    except (xref.IncompleteScan, OSError, UnicodeError) as e:
+        raise MvError(3, "consumer unavailable: incomplete link scan", "JDEX-LINK-UNRESOLVED") from e
     if inbound and redirects.is_inbox_path(dst):
         raise MvError(3, f"{src} has {len(inbound)} inbound cross-store reference(s); it may not move into a .01 inbox", "LINK-INTO-INBOX")
     # Rewrites over every mutable, non-raw Markdown page.

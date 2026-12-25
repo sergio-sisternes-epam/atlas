@@ -1,7 +1,7 @@
 """Managed-store fleet policy: binding, cache and the JDEX-* decision table.
 
 Contract 0.14.0 ``managed_store_policy`` and cli-contracts sections 0.5 and 1.4.
-A store is managed only when the authoritative policy says so; local store
+A store is managed only when the authoritative inventory says so; local store
 configuration can make a store stricter, never exempt it.
 """
 
@@ -95,10 +95,23 @@ class PolicyState:
     entry: dict[str, Any] | None = None
     complete_namespace: bool = False
     notes: list[str] = field(default_factory=list)
+    inventory_entry: dict[str, Any] | None = None
+
+    def reconcile_inventory(self, inventory: dict[str, Any]) -> None:
+        """Keep fleet enrolment authoritative without rewriting the published policy."""
+        if self.entry is None:
+            if inventory["management_classification"] == "managed" and not self.unknown_reason:
+                self.unknown_reason = "enrolled managed store is missing from the fleet policy"
+            self.entry = inventory
+        elif self.entry != inventory:
+            self.inventory_entry = inventory
+            if any(self.entry.get(k) != inventory[k] for k in STORE_REQUIRED):
+                self.unknown_reason = "fleet policy contradicts the authoritative inventory"
 
     @property
     def classification(self) -> str | None:
-        return str(self.entry.get("management_classification")) if self.entry else None
+        entry = self.inventory_entry or self.entry
+        return str(entry.get("management_classification")) if entry else None
 
     def block(self) -> dict[str, Any] | None:
         if self.binding is None and self.policy is None and not self.complete_namespace:
@@ -202,7 +215,7 @@ def _document_format(path: Path) -> str:
     return "yaml" if path.suffix in (".yaml", ".yml") else "json"
 
 
-class _PolicyLoader(yaml.SafeLoader):
+class PolicyLoader(yaml.SafeLoader):
     # Validate the original timestamp spelling rather than PyYAML's coerced datetime.
     yaml_implicit_resolvers = {
         key: [rule for rule in rules if rule[0] != "tag:yaml.org,2002:timestamp"]
@@ -213,7 +226,7 @@ class _PolicyLoader(yaml.SafeLoader):
 def _parse_document(data: bytes, fmt: str) -> dict[str, Any]:
     try:
         if fmt == "yaml":
-            doc = yaml.load(data.decode("utf-8"), Loader=_PolicyLoader)
+            doc = yaml.load(data.decode("utf-8"), Loader=PolicyLoader)
         else:
             doc = json.loads(data.decode("utf-8"))
     except (yaml.YAMLError, ValueError, RecursionError) as e:
@@ -650,30 +663,31 @@ def migration_evidence(root: Path, schema: dict[str, Any] | None, state: PolicyS
             if str(e.get("migration_id")) not in rolled_back
         ):
             reasons.append("retained JDex address redirects after disablement")
-    cs = entry.get("compliance_state")
-    if cs in COMPLIANCE_STATES[COMPLIANCE_STATES.index("migrated"):]:
-        if rolled_back and not reasons and (not entry.get("migration_id") or str(entry["migration_id"]) in rolled_back):
-            # The validated local compensating commit supersedes a stale fleet snapshot.
-            # Do not modify the authenticated policy document or its digest.
-            if state is not None:
-                state.entry = {**entry, "compliance_state": "backed-up"}
-        else:
-            reasons.append(f"policy compliance_state {cs}")
+    migrated = COMPLIANCE_STATES[COMPLIANCE_STATES.index("migrated"):]
+    for row in (entry, state.inventory_entry if state else None):
+        if not row or row.get("compliance_state") not in migrated:
+            continue
+        if not isinstance(row.get("migration_id"), str) or row["migration_id"] not in rolled_back:
+            reasons.append(f"policy compliance_state {row['compliance_state']}")
+    if state and not reasons and entry.get("compliance_state") in migrated:
+        # Only explicitly bound assertions can be superseded by a compensating commit.
+        state.entry = {**entry, "compliance_state": "backed-up"}
     return reasons
 
 
-def is_new_store(entry: dict[str, Any] | None, policy: dict[str, Any] | None) -> bool:
+def is_new_store(entry: dict[str, Any] | None, policy: dict[str, Any] | None, *, inventory: dict[str, Any] | None = None) -> bool:
     """B18 is a calendar day; use Wave 3's Madrid calendar for instants."""
     dates = set()
     try:
-        for name in ("provisioned_at", "provisioned_on"):
-            if not entry or name not in entry:
-                continue
-            value = entry[name]
-            if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-                dates.add(dt.date.fromisoformat(value))
-            else:
-                dates.add(parse_instant(value).astimezone(ZoneInfo("Europe/Madrid")).date())
+        for row in (entry, inventory):
+            for name in ("provisioned_at", "provisioned_on"):
+                if not row or name not in row:
+                    continue
+                value = row[name]
+                if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                    dates.add(dt.date.fromisoformat(value))
+                else:
+                    dates.add(parse_instant(value).astimezone(ZoneInfo("Europe/Madrid")).date())
     except (ValueError, OverflowError, KeyError) as e:
         raise PolicyError("invalid managed-store provisioning date or calendar") from e
     if len(dates) != 1:
@@ -707,7 +721,7 @@ def decide(
         if now >= enforcement_at:
             return finding("JDEX-REQUIRED", "critical", path, f"managed store lacks JDex after enforcement ({enforcement_at.isoformat()})", store_key)
         try:
-            if is_new_store(state.entry, state.policy):
+            if is_new_store(state.entry, state.policy, inventory=state.inventory_entry):
                 return finding(
                     "JDEX-REQUIRED",
                     "critical",

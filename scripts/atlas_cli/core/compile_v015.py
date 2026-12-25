@@ -72,7 +72,16 @@ def link_findings(
     if migration_check:
         red, _ = redirects.load(root)
         moved = {str(e.get("to")) for e in (red.entries if red else []) if isinstance(e, dict) and e.get("to")}
-    for ref in xref.inbound(mesh_root, store_key):
+    try:
+        mounted, inbound = xref.scan_inbound(mesh_root, store_key, strict=migration_check)
+        outbound = xref.refs_in(root, store_key, strict=migration_check,
+                                raw_captures=xref.RawCaptures(lambda: [root, *mounted.values()]))
+    except (xref.IncompleteScan, OSError, UnicodeError):
+        if migration_check:
+            out.append(caps_core.finding("JDEX-LINK-UNRESOLVED", "critical", "",
+                                         "consumer unavailable: incomplete link scan", store_key))
+        return out
+    for ref in inbound:
         target = ref.target_path
         live = redirects.resolve_path(root, target)
         if jdex.is_inbox_path(target) or (live and jdex.is_inbox_path(live)):
@@ -95,7 +104,7 @@ def link_findings(
                     store_key,
                 )
             )
-    for ref in xref.refs_in(root, store_key):
+    for ref in outbound:
         if ref.target_id == store_key:
             continue
         if jdex.is_inbox_path(ref.target_path):
@@ -109,7 +118,7 @@ def link_findings(
                 )
             )
         if migration_check:
-            mroot = xref.member_root(mesh_root, ref.target_id)
+            mroot = mounted.get(ref.target_id)
             if mroot is None and _moved(ref.page, moved):
                 out.append(
                     caps_core.finding(

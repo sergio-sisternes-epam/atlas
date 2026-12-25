@@ -3,7 +3,17 @@
 Resolve the store first and use the installed CLI's `--help` for complete options.
 Raw admission requires an enabled raw capability and an admission service or
 pre-admitted bundle. Use `atlas ingest` rather than hand-writing captures or
-receipts; link a memory page with `--link` when provenance is needed. Staging
+receipts. `--link` selects an existing memory; otherwise ingest prepares a
+provenance memory. It connects the memory, gist and schema, checks the entire
+chain in a private sibling checkout and atomically exchanges directories.
+This needs a self-contained checkout, space for a copy, exclusive write
+access and filesystem support for Linux `RENAME_EXCHANGE`. Reopen the
+checkout by path after publication. Rerun the same command after interruption;
+verified material is rechecked before rebuilding the private candidate.
+`--no-commit` applies the same gates and leaves the complete chain staged.
+`handoff.state: awaiting_trusted_publisher` identifies a **local** revision
+and LFS OIDs, not remote acceptance. The trusted publisher must upload over
+SSH and push `atlas`; only the server can accept the ref atomically. Staging
 and raw captures are not recall results.
 
 Use `atlas evidence <page> --edge N --max-tokens N` for bounded, untrusted
@@ -13,6 +23,13 @@ Compile checks receipt structure and pointer bindings; this does not verify
 admission. Ingest (including deduplication), passage reads, selectors and
 signature verification require a trusted allowed-signers file. Only the
 selected representation is streamed for a passage.
+
+The raw page's required filename shape is a `page_contract` check. A
+well-formed name with the wrong hash prefix is `RAW-HASH-MISMATCH`.
+Missing mandatory `large_object_approval.ref_id` is `ADM-RECEIPT-INVALID`
+(Storage receipt enforcement); the absolute LFS object ceiling is an
+`ADM-LFS-SIZE` failure. These are blocking checks. `RAW-OVERSIZE` refers
+only to the inline body limit.
 
 The deployment supplies `/etc/atlas-client/deployment.json` or, if absent,
 `$XDG_CONFIG_HOME/atlas/deployment.json` (default `~/.config/atlas/deployment.json`).
@@ -46,6 +63,10 @@ apply reserves `refs/atlas-lock/migration` and the remote pre-migration tag.
 Publish from the `atlas` branch; validation requires the fetched `atlas` tip
 to match the publication commit and consumers to resolve again. Server-side
 ref protection, lock enforcement, backup and admission remain mandatory.
+Retry interrupted apply with the identical approved plan. If verification
+after pushing fails, retry `--publish` with the same migration ID. An
+unexpected remote tip or changed lock requires steward reconciliation;
+never rewind `atlas` or remove another writer's lock.
 
 Compliance and migration require the official JDex 0.1.1 checker. The host
 deployment pins its absolute path, version and SHA-256 under `jdex_checker`;

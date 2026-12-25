@@ -4,6 +4,7 @@ import contextvars
 import os
 import stat
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -55,10 +56,13 @@ def skipping_symlinks() -> bool:
 _MESH_SKIPPED: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
     "atlas_mesh_skipped_symlinks", default=None
 )
+_MESH_RAW_ALIAS: contextvars.ContextVar[Callable[[os.stat_result], bool] | None] = contextvars.ContextVar(
+    "atlas_mesh_raw_alias", default=None
+)
 
 
 @contextmanager
-def mesh_walks():
+def mesh_walks(raw_alias_check: Callable[[os.stat_result], bool] | None = None):
     """Do not follow symlinks for the duration of a mesh-scope page walk.
 
     Yields the warnings emitted by :func:`note_skipped_symlink` in this
@@ -68,9 +72,11 @@ def mesh_walks():
     token = _MESH_WALKS.set(True)
     skipped: list[str] = []
     skip_token = _MESH_SKIPPED.set(skipped)
+    alias_token = _MESH_RAW_ALIAS.set(raw_alias_check or _MESH_RAW_ALIAS.get())
     try:
         yield skipped
     finally:
+        _MESH_RAW_ALIAS.reset(alias_token)
         _MESH_SKIPPED.reset(skip_token)
         _MESH_WALKS.reset(token)
 
@@ -222,7 +228,11 @@ def raw_alias(root: Path, path: Path) -> bool:
     """Symlink and hard-link spellings of raw files are not concepts."""
     if path.resolve().name.endswith((".raw.md", ".raw.blob")):
         return True
-    if path.stat().st_nlink > 1:
+    info = path.stat()
+    if info.st_nlink > 1:
+        mesh_alias = _MESH_RAW_ALIAS.get()
+        if mesh_alias is not None:
+            return mesh_alias(info)
         from .raw import iter_raw_files
 
         for group in iter_raw_files(root, check_type=False):

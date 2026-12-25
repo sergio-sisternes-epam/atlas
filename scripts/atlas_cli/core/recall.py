@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import posixpath
 import re
+from dataclasses import replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote
 
-from . import eligibility, recall_index
+from . import eligibility, mesh_scope, recall_index
 from .drivers import fts5 as fts5_driver
 from .drivers import scan as scan_driver
 from .drivers import tgrep as tgrep_driver
+from .frontmatter import is_raw_type, read_header
 from .overlay import merge_overlays
 from .ignore_guard import is_warning
+from .paths import INGEST_WORKSPACE_PREFIX, SKIP_DIRS, has_symlink_component, join_under, regular_file, skipping_symlinks
 from .projection import ProjectedPage, ProjectionError, project_store
+from .provenance import local_targets
 from .recall_config import (
     RecallConfigError,
     recall_enabled,
@@ -22,7 +27,7 @@ from .recall_config import (
     schema_version,
 )
 from .retrieve import neighbourhood
-from .schema import load_schema
+from .schema import load_schema, staging_dir_name
 
 _FIELD_TOKEN = re.compile(
     r"(?:^|\s)(type|kva|status|work_id|path):([^\s]+)",
@@ -31,26 +36,113 @@ _FIELD_TOKEN = re.compile(
 EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
 
 
-def preview_target(page: str, target: str, gate: Callable[[str], bool] | None) -> bool:
-    """Only preview local links that can themselves be recalled."""
-    path = unquote(target.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/").strip()
-    if not path or mentions_raw_path(path):
-        return False
-    if gate is None or "://" in path:
-        return True
-    return gate(posixpath.normpath(path.lstrip("/"))) or gate(posixpath.normpath(posixpath.join(posixpath.dirname(page), path)))
+_LINK = re.compile(r"\](?:\(\s*|:\s+)(?:<([^>]+)>|([^\s)]+))")
 
 
-def mentions_raw_path(value: Any) -> bool:
-    text = unquote(str(value)).lower()
-    return ".raw.md" in text or ".raw.blob" in text
+class RecallGate:
+    """Query-local path snapshot. Excluded names must never enter the manifest."""
 
+    def __init__(self, root: Path, allowed: set[str], known: set[str]):
+        self.root = root
+        self.allowed = allowed
+        self.known = known
+        self.unverified = tuple(p for p in known if p.endswith("/"))
+        self.hidden_names = {
+            posixpath.basename(p).casefold() for p in known - allowed
+            if not p.endswith(("/", ".raw.md", ".raw.blob"))
+        }
 
-def redact_preview(hit: dict) -> None:
-    """A normal document may quote an evidence path in its prose or title."""
-    for key in ("title", "snippet", "type", "kva", "status", "work_id", "growth"):
-        if key in hit and mentions_raw_path(hit[key]):
-            hit[key] = ""
+    def __call__(self, path: str) -> bool:
+        return path in self.allowed
+
+    @cached_property
+    def members(self) -> list[mesh_scope.Member]:
+        try:
+            return mesh_scope.members(mesh_scope.discover(self.root, strict=True))
+        except (mesh_scope.MeshScopeError, OSError, RuntimeError):
+            return []
+
+    def _mesh_preview(self, uri: str) -> str | None:
+        """Preserve a cross-store citation only after checking its exact destination."""
+        # Federated hits carry no relation previews. Never rediscover other
+        # member roots (including symlinks) inside a pinned member walk.
+        if skipping_symlinks():
+            return None
+        decoded = unquote(uri).casefold()
+        if ".raw.md" in decoded or ".raw.blob" in decoded or ".." in decoded.split("/") or "\\" in decoded:
+            return None
+        hosts = mesh_scope.mesh_hosts(m.atlas_id for m in self.members)
+        try:
+            if mesh_scope.is_canonical_host(uri, hosts):
+                key, rel = mesh_scope.parse_node_id(uri, hosts)
+                matches = [m for m in self.members if m.atlas_id == key]
+            else:
+                # A short spelling may be displayed, not traversed, if unambiguous.
+                name, _, path = uri.removeprefix("atlas://").partition("/")
+                matches = [m for m in self.members if mesh_scope.repo_name(m.atlas_id).lower() == name.lower()]
+                rel = mesh_scope.decode_path(path)
+            if len(matches) != 1 or matches[0].status != mesh_scope.STATUS_OK:
+                return None
+            root = matches[0].root
+            target = join_under(root, rel)
+            if (not target or not rel.endswith(".md") or rel.endswith(".raw.md")
+                    or any(p in SKIP_DIRS or p.startswith(INGEST_WORKSPACE_PREFIX) for p in Path(rel).parts)
+                    or has_symlink_component(root, rel)):
+                return None
+            schema, error = load_schema(root)
+            if (error or Path(rel).is_relative_to(staging_dir_name(schema))
+                    or not regular_file(target) or target.stat().st_nlink != 1):
+                return None
+            meta = read_header(target, schema_version(schema))
+            return None if is_raw_type(meta) or mesh_scope.is_restricted(meta) else uri
+        except (OSError, ValueError):
+            return None
+
+    def target(self, page: str, target: str, *, markdown: bool = False) -> str | None:
+        """Resolve before checking eligibility: provenance is root-first,
+        Markdown page-first. Never retry a rejected destination as another page."""
+        bare = target.split("#", 1)[0].split("?", 1)[0]
+        if bare.startswith("atlas://"):
+            return self._mesh_preview(bare)
+        path = unquote(bare)
+        if ":" in path:
+            return None
+        for candidate in local_targets(page, path, markdown=markdown):
+            resolved = posixpath.normpath(candidate)
+            if resolved.startswith(self.unverified):
+                return None
+            if resolved in self.known:
+                return resolved if self(resolved) else None
+        return None
+
+    def unsafe(self, page: str, value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(self.unsafe(page, key) or self.unsafe(page, val) for key, val in value.items())
+        if isinstance(value, (list, tuple)):
+            return any(self.unsafe(page, item) for item in value)
+        if not isinstance(value, str):
+            return False
+        decoded = unquote(value).casefold()
+        if ".raw.md" in decoded or ".raw.blob" in decoded or "atlas://" in decoded:
+            return True
+        for match in _LINK.finditer(value):
+            target = match[1] or match[2]
+            if not target.startswith("#") and not self.target(page, target, markdown=True):
+                return True
+        # Includes bare paths, link labels, nested metadata and clipped snippets.
+        return any(name in decoded or name in value for name in self.hidden_names)
+
+    def redact(self, hit: dict) -> None:
+        for key, value in hit.items():
+            if key not in ("path", "relates_to") and self.unsafe(hit["path"], value):
+                hit[key] = ""
+
+    def edges(self, page: ProjectedPage) -> list[dict[str, str]]:
+        return [
+            {**edge, "target": target}
+            for edge in page.edges
+            if (target := self.target(page.path, edge["target"])) and not self.unsafe(page.path, edge["kind"])
+        ]
 
 
 def split_filters(query: str) -> tuple[dict[str, str], str]:
@@ -140,16 +232,19 @@ def run_recall(
         return {"ok": False, "error": str(e)}, 2
 
     filters, rest = split_filters(query)
-    if gate is None:
+    if not isinstance(gate, RecallGate):
         # A direct profile probe must use the same eligibility as recall run.
         omitted = [] if allow_partial else None
         try:
-            manifest, _ = eligibility.for_recall(root, schema, omitted=omitted)
+            known: set[str] = set()
+            manifest, _ = eligibility.for_recall(root, schema, omitted=omitted, preview_paths=known)
         except eligibility.EligibilityError as e:
             return {"ok": False, "error": str(e), "complete": False}, 2
         asked_exit = any(filters.get(key, "").lower() in EXIT_STATES for key in ("kva", "status"))
         allowed, _ = eligibility.allowed_paths(manifest, include_exits=include_exits or asked_exit)
-        gate = allowed.__contains__
+        if gate is not None:
+            allowed = {p for p in allowed if gate(p)}
+        gate = RecallGate(root, allowed, known)
     policy = resolved["effective"]
     max_hits = int(limit if limit is not None else policy["limits"]["max_hits"])
     coarse = str((policy.get("coarse") or {}).get("driver") or "scan")
@@ -313,22 +408,22 @@ def run_recall(
     by_id = {
         p.page_id: p
         for p in projection_pages
-        if (withhold is None or not withhold(p.meta)) and (gate is None or gate(p.path))
+        if (withhold is None or not withhold(p.meta)) and gate(p.path)
     }
-    for hit in hits:
-        page = by_id.get(hit["path"])
-        if page:
-            hit["relates_to"] = [
-                {"path": e["target"], "kind": e["kind"]} for e in page.edges
-                if preview_target(page.path, e["target"], gate)
-            ][:5]
-            for key in ("kva", "status", "work_id", "growth"):
-                val = page.meta.get(key)
-                if val not in (None, ""):
-                    hit[key] = val
-        redact_preview(hit)
-
+    hits = [h for h in hits if h["path"] in by_id]
     max_hops = int((policy.get("retrieve") or {}).get("max_hops") or policy["limits"]["max_hops"])
+    if max_hops > 0:
+        by_id = {key: replace(page, edges=gate.edges(page)) for key, page in by_id.items()}
+    for hit in hits:
+        page = by_id[hit["path"]]
+        edges = page.edges if max_hops > 0 else gate.edges(page)
+        hit["relates_to"] = [{"path": e["target"], "kind": e["kind"]} for e in edges[:5]]
+        for key in ("kva", "status", "work_id", "growth"):
+            val = page.meta.get(key)
+            if val not in (None, ""):
+                hit[key] = val
+        gate.redact(hit)
+
     neighbourhood_block = None
     if max_hops > 0:
         neighbourhood_block = neighbourhood(
@@ -339,6 +434,8 @@ def run_recall(
             policy["limits"]["max_edges"],
             include_exits,
         )
+        for node in neighbourhood_block["nodes"]:
+            gate.redact(node)
 
     payload = {
         "ok": True,

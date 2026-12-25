@@ -37,6 +37,7 @@ from v015_testlib import (
     git,
     lfs_pointer,
     make_store,
+    synthetic_host,
     page,
     set_contract,
     write,
@@ -142,7 +143,7 @@ def test_selector_authorisation_before_read(tmp_path):
     root = make_store(tmp_path, raw=True)
     cap = synthetic_capture(root, "notes", "secret", b"private\n", sensitivity="restricted")
     env = {k: v for k, v in os.environ.items() if k != "ATLAS_EVIDENCE_AUTHORISED"}
-    with patch.dict(os.environ, env, clear=True), patch.object(raw, "representation_text", side_effect=AssertionError("must not read")):
+    with synthetic_host(), patch.dict(os.environ, env, clear=True), patch.object(raw, "representation_text", side_effect=AssertionError("must not read")):
         assert evidence.selector(cap["envelope"], str(root), "1", None, "private", True) == 3
         path = root / cap["envelope"]
         path.write_bytes(path.read_bytes().replace(b"sensitivity: restricted", b"sensitivity: internal"))
@@ -409,7 +410,7 @@ def test_ingest_failure_cleans_new_but_preserves_shared_lfs_objects(tmp_path):
     shared.parent.mkdir(parents=True, exist_ok=True)
     shared.write_bytes(b"source")
     new = gitcmd.lfs_object_path(root, hashlib.sha256(b"extract").hexdigest())
-    with patch.object(raw, "validate_store", side_effect=OSError("synthetic post-write failure")), \
+    with synthetic_host(), patch.object(raw, "validate_store", side_effect=OSError("synthetic post-write failure")), \
          unittest.TestCase().assertRaises(OSError):
         ingest._run(root, None, **opts)
     assert shared.read_bytes() == b"source"
@@ -432,7 +433,7 @@ def test_ingest_failure_preserves_new_object_if_referenced(tmp_path):
         write(root, "notes/other.raw.blob", pointer)
         raise OSError("synthetic post-write failure")
 
-    with patch.object(raw, "validate_store", side_effect=fail_after_reference), \
+    with synthetic_host(), patch.object(raw, "validate_store", side_effect=fail_after_reference), \
          unittest.TestCase().assertRaises(OSError):
         ingest._run(root, None, **opts)
     assert obj.read_bytes() == b"source"

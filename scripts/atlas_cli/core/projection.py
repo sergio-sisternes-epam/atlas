@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -75,7 +76,9 @@ def _contained(root: Path, path: Path) -> bool:
         return False
 
 
-def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
+def eligible_paths(
+    root: Path, schema: dict[str, Any] | None, *, preview_paths: set[str] | None = None,
+) -> list[Path]:
     root = Path(root)
     # Mesh scope: do not open a symlinked root, and do not follow a symlink
     # into another store. Store scope (the default) is unchanged, including
@@ -98,10 +101,22 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
         if parts and parts[0] in skip:
             dirnames[:] = []
             continue
+        if preview_paths is not None:
+            preview_paths.update(
+                (here / d).relative_to(root).as_posix() + "/" for d in dirnames
+                if d in skip or is_symlink_entry(here / d)
+            )
         dirnames[:] = [d for d in dirnames if d not in skip]
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         for name in filenames:
+            if preview_paths is not None:
+                # Remember even *excluded* spellings for this query only. A
+                # symlink or hard link to evidence can have any extension.
+                entry = here / name
+                info = None if name.endswith((".md", ".raw.blob")) else entry.lstat()
+                if info is None or stat.S_ISLNK(info.st_mode) or info.st_nlink > 1:
+                    preview_paths.add(entry.relative_to(root).as_posix())
             # Raw envelopes (*.raw.md) are evidence, never recall content.
             if not name.endswith(".md") or name.endswith(".raw.md"):
                 continue

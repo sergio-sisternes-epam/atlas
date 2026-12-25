@@ -756,7 +756,7 @@ def graph_export_cmd(
 @click.option("--no-commit", is_flag=True, help="stage instead of committing")
 @click.option("--json", "as_json", is_flag=True)
 def ingest_cmd(source: str | None, root: str | None, as_json: bool, **kw) -> None:
-    """Admit a source as an SGM(R) raw capture (receipt, LFS payloads, one local commit)."""
+    """Prepare a complete local raw, memory, gist and schema chain for trusted publication."""
     raise SystemExit(cmd_ingest.run(source, root, as_json=as_json, **kw))
 
 

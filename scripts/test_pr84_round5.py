@@ -19,6 +19,7 @@ from v015_testlib import (
     jdex_tree,
     make_store,
     page,
+    synthetic_host,
     write,
 )
 from ws1_evidence_testlib import configure_admission, synthetic_capture
@@ -215,7 +216,7 @@ def test_ingest_streams_source_and_lfs_object_hashes(tmp_path):
         "policy_version": None, "approval_ref": None, "allowed_signers": None,
         "link": None, "no_commit": True, "as_json": True,
     }
-    with patch.object(ingest, "admission_command", return_value=["unused"]), patch.object(ingest, "_run_admission", side_effect=admit), patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
+    with synthetic_host(), patch.object(ingest, "admission_command", return_value=["unused"]), patch.object(ingest, "_run_admission", side_effect=admit), patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
         assert ingest._run(root, str(source), **source_opts) == 0
         assert source.resolve() in [Path(call.args[0]).resolve() for call in stream.call_args_list]
 
@@ -228,7 +229,7 @@ def test_ingest_streams_source_and_lfs_object_hashes(tmp_path):
         "description": None, "allowed_signers": None, "link": None,
         "no_commit": True, "as_json": True,
     }
-    with patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
+    with synthetic_host(), patch.object(raw, "_stream_sha256", wraps=raw._stream_sha256) as stream:
         assert ingest._run(root, None, **bundle_opts) == 0
         assert object_path.resolve() in [Path(call.args[0]).resolve() for call in stream.call_args_list]
 

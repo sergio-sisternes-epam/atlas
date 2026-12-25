@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,8 @@ NAMESPACE = "atlas-admission-receipt-v1"
 PRINCIPAL = "kings-guard-admission"
 SCHEMA_FILE = "admission-receipt-v1.schema.json"
 SIGNERS_ENV = "ATLAS_ADMISSION_ALLOWED_SIGNERS"
+# SHA-256 of the single literal host in ws1-r2 Storage section 4.1.
+FLEET_HOST_SHA256 = "7e5dda8d2f7b208636dc61d9be29d5751c9e5de9c54b6e63ddeda6fb7c406414"
 
 
 def trusted_signers(root: Path, requested: str | None = None) -> Path:
@@ -110,7 +113,9 @@ def schema_errors(receipt: Any, root: Path | None = None) -> list[str]:
         except ValueError as e:
             errors.append(f"$.store_key: {e}")
         else:
-            if not isinstance(host, str) or not host or receipt["store_key"].partition("/")[0] != host:
+            if (not isinstance(host, str) or not host.isascii()
+                    or hashlib.sha256(host.encode("ascii")).hexdigest() != FLEET_HOST_SHA256
+                    or receipt["store_key"].partition("/")[0] != host):
                 errors.append("$.store_key: missing or mismatched deployment receipt host")
     if isinstance(receipt, dict) and "issued_at" in receipt:
         try:

@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -28,6 +29,7 @@ from v015_testlib import (  # noqa: E402
     NOW,
     REGISTRY_REL,
     STORE_ID,
+    TEST_HOST_SHA256,
     TmpCase,
     atlas,
     atlas_json,
@@ -435,6 +437,18 @@ class AtlasMv(PolicyCase):
         self.assertEqual(red[0]["restored_at"], "2026-12-20")
         self.assertEqual(red[-1]["reason"], "restored")
 
+    def test_move_refuses_unreadable_consumer(self) -> None:
+        consumer_id = "example.org/test-owner/consumer"
+        consumer = make_store(self.tmp, "consumer", atlas_id=consumer_id)
+        write(consumer, "notes/alpha.md", b"invalid \xff")
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": STORE_ID, "path": "store", "ref": "atlas"},
+            {"id": consumer_id, "path": "consumer", "ref": "atlas"},
+        ]}))
+        code, result = self.mv("notes/alpha.md", "10 Projects/10.11 Alpha/alpha.md")
+        self.assertEqual((code, result["code"]), (3, "JDEX-LINK-UNRESOLVED"))
+        self.assertEqual(status(self.root), "")
+
     def test_inbound_reference_blocks_inbox(self) -> None:
         proj = self.tmp
         consumer = make_store(proj, "consumer", atlas_id="example.org/test-owner/consumer")
@@ -605,16 +619,83 @@ class Migration(PolicyCase):
         other = self.tmp / "other"
         git(self.root, "clone", "-qb", "atlas", str(self.remote), str(other))
         held = migration_refs.remote_oid(self.root, migration_refs.LOCK)
-        with self.assertRaises(gitcmd.GitError):
-            migration_refs.acquire(other, jdex_cmd.ulid())
+        for migration_id in (jdex_cmd.ulid(), plan["migration_id"]):
+            with self.assertRaises(gitcmd.GitError):
+                migration_refs.acquire(other, migration_id, plan["digest"])
         self.assertEqual(migration_refs.remote_oid(other, migration_refs.LOCK), held)
         write(other, "legacy.bin", b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"a" * 64 + b"\nsize 5\n")
         revision = commit_all(other, "existing LFS")
         with self.assertRaisesRegex(gitcmd.GitError, "LFS backup"):
             migration_refs.confirm_coverage(other, STORE_ID, revision)
 
+    def test_hard_stop_apply_resumes_only_the_same_plan(self) -> None:
+        _, plan = self.plan()
+        mid = plan["migration_id"]
+        script = """
+import os, sys
+from atlas_cli.commands import jdex_cmd
+from atlas_cli.core import gitcmd, receipts
+
+point, plan, root, staging, now, receipts.FLEET_HOST_SHA256 = sys.argv[1:]
+run = gitcmd.git
+def stop(path, *args, **kw):
+    result = run(path, *args, **kw)
+    if (args[0] == point and args[1] != 'list') or (args[0] == 'update-ref' and args[1].startswith(point)):
+        os._exit(81)
+    return result
+gitcmd.git = stop
+sys.exit(jdex_cmd.migrate_apply(plan, root, 'test-steward', staging, False, now, True))
+"""
+        lock = self.root / ".atlas-upgrade.lock"
+        for point in ("refs/atlas-client-lock/", "push", "worktree", "commit", "refs/heads/atlas-migration/"):
+            with self.subTest(point=point):
+                proc = subprocess.run([sys.executable, "-c", script, point, plan["plan_path"], str(self.root),
+                                       str(self.tmp / "staging"), NOW, TEST_HOST_SHA256], cwd=Path(__file__).parent,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 81, proc.stdout + proc.stderr)
+                self.assertEqual(git(self.root, "rev-parse", "HEAD"), plan["base_revision"])
+                self.assertTrue(lock.exists())
+                if point == "commit":
+                    interrupted_tree = tree(next((self.tmp / "staging").iterdir()))
+        owner = lock.read_bytes()
+        held = migration_refs.remote_oid(self.root, migration_refs.LOCK)
+        other = json.loads(Path(plan["plan_path"]).read_text())
+        other["generated_at"] = JUST_BEFORE
+        other["digest"] = jdex_cmd.plan_digest(other)
+        other_path = write(self.tmp, "other-plan.json", json.dumps(other))
+        self.assertEqual(self.apply(str(other_path))[0], 5)
+        self.assertEqual(lock.read_bytes(), owner)
+        staged = git(self.root, "rev-parse", f"refs/heads/atlas-migration/{mid}")
+        self.assertEqual(git(self.root, "rev-parse", f"{staged}^{{tree}}"), interrupted_tree)
+        code, applied = self.apply(plan["plan_path"])
+        self.assertEqual((code, applied.get("commit")), (0, staged), applied)
+        self.assertEqual(migration_refs.remote_oid(self.root, migration_refs.LOCK), held)
+        self.assertFalse(lock.exists())
+        self.assertEqual(list((self.tmp / "staging").iterdir()), [])
+        self.assertEqual(git(self.root, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(self.apply(str(other_path))[0], 4)
+        self.assertEqual(git(self.root, "rev-parse", f"refs/heads/atlas-migration/{mid}"), staged)
+        self.assertEqual(migration_refs.remote_oid(self.root, migration_refs.LOCK), held)
+        self.assertEqual(atlas_json("jdex", "migrate", "--publish", mid, "--root", str(self.root), "--now", NOW)[0], 0)
+
+    def test_apply_cannot_reclaim_live_writer_even_for_same_plan(self) -> None:
+        from atlas_cli.core import schema_upgrade
+
+        _, plan = self.plan()
+        acquire = schema_upgrade.acquire_store_lock
+
+        def competing(path, tag, **kwargs):
+            lock = acquire(path, tag, **kwargs)
+            self.assertEqual(self.apply(plan["plan_path"])[0], 5)
+            self.assertEqual(lock.path.read_text(), lock.content)
+            return lock
+
+        with patch.object(schema_upgrade, "acquire_store_lock", side_effect=competing), redirect_stdout(StringIO()):
+            code = jdex_cmd.migrate_apply(plan["plan_path"], str(self.root), "test-steward", None, False, NOW, True)
+        self.assertEqual(code, 0)
+
     def test_fetched_tip_and_post_push_consumers_gate_validation(self) -> None:
-        for failure in ("tip", "consumer"):
+        for failure in ("tip", "consumer", "fetch"):
             with self.subTest(failure=failure):
                 self.root = make_store(self.tmp, failure)
                 migration_origin(self.root)
@@ -622,6 +703,12 @@ class Migration(PolicyCase):
                 _, plan = self.plan()
                 self.assertEqual(self.apply(plan["plan_path"])[0], 0)
                 read = gitcmd.out
+                run = gitcmd.git
+
+                def fetch(path, *args, **kwargs):
+                    if failure == "fetch" and args[0] == "fetch":
+                        raise gitcmd.GitError("fetch interrupted")
+                    return run(path, *args, **kwargs)
 
                 def fetched(path, *args, **kwargs):
                     if failure == "tip" and args == ("rev-parse", "FETCH_HEAD"):
@@ -630,10 +717,50 @@ class Migration(PolicyCase):
 
                 output = StringIO()
                 with redirect_stdout(output), patch.object(gitcmd, "out", side_effect=fetched), \
+                        patch.object(gitcmd, "git", side_effect=fetch), \
                         patch.object(jdex_cmd, "_consumer_problems", side_effect=[[], ["JDEX-LINK-UNRESOLVED"]]):
                     code = jdex_cmd.migrate_publish(plan["migration_id"], str(self.root), False, True, now=NOW)
-                self.assertEqual(code, 4 if failure == "tip" else 3, output.getvalue())
+                self.assertEqual(code, 3 if failure == "consumer" else 4, output.getvalue())
                 self.assertNotIn("validated", output.getvalue())
+                self.assertIn("retry --publish", output.getvalue())
+                self.assertTrue(migration_refs.remote_oid(self.root, migration_refs.LOCK))
+                publication = migration_refs.remote_oid(self.root, migration_refs.ATLAS)
+                self.assertEqual(git(self.root, "rev-parse", "HEAD"), publication)
+                with patch.object(gitcmd, "git", wraps=run) as calls, redirect_stdout(StringIO()):
+                    code = jdex_cmd.migrate_publish(plan["migration_id"], str(self.root), False, True, now=NOW)
+                self.assertEqual(code, 0)
+                self.assertFalse(any(c.args[1] == "push" and c.args[-1].endswith(":refs/heads/atlas") for c in calls.call_args_list))
+                self.assertEqual(migration_refs.remote_oid(self.root, migration_refs.ATLAS), publication)
+                self.assertIsNone(migration_refs.remote_oid(self.root, migration_refs.LOCK))
+
+    def test_publish_retry_retains_foreign_lock_or_unexpected_tip(self) -> None:
+        _, plan = self.plan()
+        mid = plan["migration_id"]
+        self.assertEqual(self.apply(plan["plan_path"])[0], 0)
+        with redirect_stdout(StringIO()), patch.object(jdex_cmd, "_consumer_problems", side_effect=[[], ["unavailable"]]):
+            self.assertEqual(jdex_cmd.migrate_publish(mid, str(self.root), False, True, now=NOW), 3)
+        publication = git(self.root, "rev-parse", "HEAD")
+        lock = migration_refs.LOCK
+
+        def remote(*args):
+            return git(self.root, f"--git-dir={self.remote}", *args)
+
+        owned = remote("rev-parse", lock)
+        foreign = remote("rev-parse", f"{publication}:index.md")
+        remote("update-ref", lock, foreign, owned)
+        args = ("jdex", "migrate", "--publish", mid, "--root", str(self.root), "--now", NOW)
+        code, result = atlas_json(*args)
+        self.assertEqual(code, 4, result)
+        self.assertEqual(remote("rev-parse", lock), foreign)
+        remote("update-ref", lock, owned, foreign)
+        later = remote("commit-tree", f"{publication}^{{tree}}", "-p", publication, "-m", "later")
+        remote("update-ref", migration_refs.ATLAS, later, publication)
+        code, result = atlas_json(*args)
+        self.assertEqual(code, 4, result)
+        self.assertIn("uncertain", result["error"])
+        self.assertEqual(remote("rev-parse", lock), owned)
+        self.assertEqual(remote("rev-parse", migration_refs.ATLAS), later)
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), publication)
 
     def test_stale_and_tampered_plans(self) -> None:
         code, plan = self.plan()
@@ -709,6 +836,34 @@ class Migration(PolicyCase):
         self.assertIn("JDEX-LINK-UNRESOLVED", result["error"])
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
         self.assertEqual(status(self.root), "")
+
+    def test_unreadable_consumer_blocks_apply_and_publish(self) -> None:
+        consumer_id = "example.org/test-owner/consumer"
+        consumer = make_store(self.tmp, "consumer", atlas_id=consumer_id)
+        content = page("Consumer", body=f"See atlas://{STORE_ID}/notes/alpha.md for the producer.\n")
+        path = write(consumer, "notes/alpha.md", content)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": STORE_ID, "path": "store", "ref": "atlas"},
+            {"id": consumer_id, "path": "consumer", "ref": "atlas"},
+        ]}))
+        code, plan = self.plan()
+        self.assertEqual(code, 0, plan)
+        path.write_bytes(b"invalid \xff")
+        code, blocked = self.plan()
+        self.assertEqual(code, 1, blocked)
+        code, result = self.apply(blocked["plan_path"])
+        self.assertEqual((code, result["code"]), (3, "JDEX-LINK-UNRESOLVED"))
+        code, result = self.apply(plan["plan_path"])
+        self.assertEqual(code, 3, result)
+        self.assertIn("JDEX-LINK-UNRESOLVED", json.dumps(result))
+        path.write_text(content)
+        code, result = self.apply(plan["plan_path"])
+        self.assertEqual(code, 0, result)
+        path.write_bytes(b"invalid \xff")
+        code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root), "--now", NOW)
+        self.assertEqual(code, 3, result)
+        self.assertIn("JDEX-LINK-UNRESOLVED", json.dumps(result))
+        self.assertEqual(git(self.root, "ls-remote", "origin", "refs/heads/atlas").split()[0], plan["base_revision"])
 
     def test_recorded_consumer_must_remain_mounted_for_apply_and_publish(self) -> None:
         consumer_id = "example.org/test-owner/consumer"
@@ -830,7 +985,7 @@ class Migration(PolicyCase):
         self.assertEqual(status(self.root), "")
         code, data = atlas_json("compile", "--root", str(self.root), "--migration-check", "--now", NOW)
         self.assertEqual(code, 0, data["critical"] + data["warnings"])
-        pol = self.policy(policy_doc([entry(compliance_state="validated")]))
+        pol = self.policy(policy_doc([entry(compliance_state="validated", migration_id=mid)]))
         _, data = atlas_json("compile", "--root", str(self.root), "--fleet-policy", pol, "--now", JUST_BEFORE)
         self.assertNotIn("JDEX-REGRESSION", [f.get("code") for f in data["critical"]])
         self.assertEqual(data["policy"]["compliance_state"], "backed-up")
@@ -839,6 +994,23 @@ class Migration(PolicyCase):
         for invalid in ({"store_key": "other"}, {"base_revision": "0" * 40}, {"moves_reverted": 0}):
             rollback.write_text(json.dumps({**original, **invalid}))
             self.assertEqual(self.decide(self.root, pol, JUST_BEFORE)[:2], (2, ["JDEX-REGRESSION"]))
+
+    def test_rollback_blocks_deleted_and_recreated_migrated_path(self) -> None:
+        _, plan = self.plan()
+        mid = plan["migration_id"]
+        self.assertEqual(self.apply(plan["plan_path"])[0], 0)
+        self.assertEqual(atlas_json("jdex", "migrate", "--publish", mid, "--root", str(self.root), "--now", NOW)[0], 0)
+        rel = "10 Projects/10.11 Alpha/alpha.md"
+        git(self.root, "rm", rel)
+        commit_all(self.root, "delete migrated page")
+        write(self.root, rel, page("Replacement"))
+        replacement = commit_all(self.root, "reuse migrated address")
+        for flags in (("--dry-run",), ()):
+            code, result = atlas_json("jdex", "migrate", "--rollback", mid, "--root", str(self.root), *flags)
+            self.assertEqual(code, 3, result)
+            self.assertIn("steward resolution", result["error"])
+            self.assertEqual(git(self.root, "rev-parse", "HEAD"), replacement)
+            self.assertEqual((self.root / rel).read_text(), page("Replacement"))
 
     def test_local_only(self) -> None:
         pol = self.policy(policy_doc([entry(confidentiality_boundary="confidential_local_only")]))

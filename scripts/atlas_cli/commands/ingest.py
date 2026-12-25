@@ -1,13 +1,13 @@
-"""``atlas ingest``: admit one source as an SGM(R) raw capture and publish it locally.
+"""``atlas ingest``: prepare one local SGM(R) chain for trusted publication.
 
 Flow (receipt-and-storage contract section 3): private workspace outside the
 store -> King's Guard admission (``atlas-raw-admission admit``) or a pre-admitted
 bundle -> Atlas verification of envelope, payload pointers, LFS objects and the
 signed receipt -> dedup on (store_key, security_domain, sha256(admitted bytes))
--> one local commit carrying the envelope, payload pointers and receipt together.
-Fail-closed: any failure leaves the store unchanged. Nothing is pushed.
+-> complete memory, gist and schema in a private checkout, then exchange it
+atomically with the live checkout. Nothing is pushed.
 
-Exit codes: 0 published (or deduplicated); 2 usage; 3 refused (capability,
+Exit codes: 0 prepared locally (or deduplicated); 2 usage; 3 refused (capability,
 attributes, store state); 4 admission denied or verification failed;
 5 admission unavailable.
 """
@@ -22,14 +22,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ..core import capabilities, fleet_policy, gitcmd, provenance, raw, receipts
-from ..core.capabilities import effective, finding
+from ..core import capabilities, fleet_policy, gitcmd, ingest_workspace, provenance, raw, receipts
+from ..core.capabilities import effective
+from ..core.compile_v015 import mesh_context
 from ..core.deployment import deployment, trusted_command
 from ..core.overlay import merge_overlays
 from ..core.paths import INGEST_WORKSPACE_PREFIX, has_symlink_component, iter_concept_md, join_under, regular_file, store_root
@@ -54,11 +56,12 @@ def _emit(as_json: bool, payload: dict[str, Any]) -> None:
         if payload.get("deduplicated"):
             print(f"atlas ingest — deduplicated: {payload['envelope']}")
         else:
-            print(f"atlas ingest — published {payload['envelope']} (receipt {payload['receipt']})")
+            print(f"atlas ingest — prepared {payload['envelope']} (receipt {payload['receipt']})")
             for p in payload.get("payloads") or []:
                 print(f"  payload: {p}")
         if payload.get("commit"):
             print(f"commit: {payload['commit']}")
+        print(f"{payload['handoff']['state']}; not pushed")
     else:
         print(f"atlas ingest — FAIL [{payload.get('code')}]: {payload.get('error')}")
 
@@ -124,7 +127,7 @@ def _preflight(root: Path) -> dict[str, Any]:
     return schema
 
 
-def _graph_gate(root: Path, schema: dict[str, Any], no_commit: bool) -> None:
+def _graph_gate(root: Path, schema: dict[str, Any], chain: dict[str, str]) -> None:
     from . import validate
 
     store = schema["atlas_id"]
@@ -132,22 +135,31 @@ def _graph_gate(root: Path, schema: dict[str, Any], no_commit: bool) -> None:
     problems = list(report.critical)
     if not problems:
         pages = list(iter_concept_md(root, staging_dir_name(schema)))
-        problems, _, _ = provenance.check_store(root, pages, report.envelopes, store, verify_payloads=True)
+        problems, _, referenced = provenance.check_store(root, pages, report.envelopes, store, verify_payloads=True)
+        if set(report.envelopes) - referenced or any(f["id"] == "RAW-ORPHAN" for f in report.warnings):
+            raise IngestError(4, "RAW-ORPHAN", "an orphan cannot be handed to the publisher")
     if problems:
         raise IngestError(4, problems[0]["id"], "store-side verification failed: " + "; ".join(f"{f['id']} {f['path']}: {f['msg']}" for f in problems))
-    if not no_commit:
-        # Apply the store's memory, gist, schema and link rules without publishing indexes.
-        with redirect_stdout(io.StringIO()):
-            result = validate.run(str(root), as_json=True, dry_run=True)
-        if result != 0:
-            raise IngestError(4, "validation", f"graph validation failed (compile exit {result})")
+    for key, kinds, edge, target in (
+        ("memory", validate.GIST_PARENT_TYPES, "derived_from", "raw"),
+        ("gist", {"gist"}, "derived_from", "memory"),
+        ("schema", {"schema"}, "related", "gist"),
+    ):
+        meta = provenance.page_meta(root / chain[key])
+        if meta.get("type") not in kinds or not _has_edge(meta, edge, chain[target]):
+            raise IngestError(4, "page_contract", f"incomplete {key} layer")
+    output = io.StringIO()
+    with redirect_stdout(output):
+        result = validate.run(str(root), as_json=True, dry_run=True, verify_payloads=True)
+    if result != 0:
+        raise IngestError(4, "validation", f"graph validation failed (compile exit {result})")
+    if any(f.get("id") == "RAW-ORPHAN" for f in json.loads(output.getvalue())["warnings"]):
+        raise IngestError(4, "RAW-ORPHAN", "compile found an orphan")
 
 
-def _stage_manifest(workspace: Path, store: str, envelope: str) -> None:
-    staged = finding("RAW-STAGED", "info", envelope, "verified capture pending local commit", store, blocking=False)
-    path = workspace / "manifest.json"
-    with path.open("x", encoding="utf-8") as output:
-        json.dump({"findings": [staged]}, output, indent=2)
+def _has_edge(meta: dict, kind: str, target: str) -> bool:
+    return any(isinstance(item, dict) and item.get("kind") == kind and item.get("path") == target
+               for item in meta.get("relates_to") or [])
 
 
 def _find_duplicate(root: Path, content_hash: str, domain: str | None, staging: str) -> str | None:
@@ -190,22 +202,62 @@ def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
     return True
 
 
-def _snapshot_link(root: Path, link: str) -> tuple[bytes, str]:
-    content = (root / link).read_bytes()
-    index = gitcmd.out(root, "ls-files", "--format=%(objectmode) %(objectname) %(stage)", "--", link)
-    if index and (len(index.splitlines()) != 1 or index.split()[2] != "0"):
-        raise IngestError(3, "dirty", "--link has unresolved index conflicts")
-    return content, index
+def _chain(root: Path, env: raw.Envelope, link: str | None, staging: str,
+           progress: Callable[[str], None]) -> tuple[dict[str, str], bool, list[str]]:
+    from .validate import GIST_PARENT_TYPES
 
+    changed = []
+    day = str(env.meta["captured_at"])[:10]
+    identity = env.content_hash[7:23]
+    sensitivity = env.meta["sensitivity"]
 
-def _restore_link(root: Path, link: str, snapshot: tuple[bytes, str]) -> None:
-    content, index = snapshot
-    (root / link).write_bytes(content)
-    if index:
-        mode, oid, _ = index.split()
-        gitcmd.git(root, "update-index", "--add", "--cacheinfo", mode, oid, link)
-    else:
-        gitcmd.git(root, "update-index", "--force-remove", "--", link)
+    def create(path: str, kind: str, title: str, prose: str, edges: list[dict]) -> None:
+        if has_symlink_component(root, path):
+            raise IngestError(4, "destination", "unsafe chain destination")
+        meta = {"type": kind, "title": title, "created": day, "sensitivity": sensitivity, "relates_to": edges}
+        with (root / path).open("x", encoding="utf-8") as out:
+            out.write("---\n" + yaml.safe_dump(meta, sort_keys=False) + "---\n\n" + prose + "\n")
+        changed.append(path)
+
+    pages = {p.relative_to(root).as_posix(): provenance.page_meta(p) for p in iter_concept_md(root, staging)
+             if not p.is_symlink() and not p.is_relative_to(root / staging)}
+    memory = link or next((p for p, m in pages.items()
+                          if m.get("type") in GIST_PARENT_TYPES and _has_edge(m, "derived_from", env.path)), None)
+    linked = False
+    if memory is None:
+        memory = str(Path(env.path).with_name(f"admission-{identity}.memory.md"))
+        create(memory, "memory", f"Admission on {day}",
+               f"On {day} this store received an approved source through the admission service. "
+               "Its evidence is available through the verified provenance edge.",
+               [{"path": env.path, "kind": "derived_from", "target_hash": env.content_hash}])
+    elif link:
+        linked = append_derived_from(root / memory, env.path, env.content_hash)
+        if linked:
+            changed.append(memory)
+    progress("memory")
+    folder = Path(memory).parent
+    local = {p: m for p, m in pages.items() if Path(p).parent == folder}
+    gist = next((p for p, m in local.items() if m.get("type") == "gist" and _has_edge(m, "derived_from", memory)), None)
+    if gist is None:
+        gist = str(folder / f"{Path(memory).stem}.gist.md")
+        create(gist, "gist", "Evidence provenance",
+               "The linked memory is supported by an admitted source. Follow its provenance to verify the original evidence.",
+               [{"path": memory, "kind": "derived_from"}])
+    progress("gist")
+    schema = next((p for p, m in local.items() if m.get("type") == "schema" and _has_edge(m, "related", gist)), None)
+    if schema is None:
+        schema = str(folder / f"{Path(memory).stem}.schema.md")
+        create(schema, "schema", "Evidence-backed memory",
+               "This schema groups evidence-backed knowledge by the memory that records its provenance.",
+               [{"path": gist, "kind": "related"}])
+        index = str(folder / "index.md")
+        if has_symlink_component(root, index):
+            raise IngestError(4, "destination", "unsafe index destination")
+        with (root / index).open("a", encoding="utf-8") as out:
+            out.write(f"\n- [Evidence-backed memory](<{Path(schema).name}>)\n")
+        changed.append(index)
+    progress("schema")
+    return {"raw": env.path, "memory": memory, "gist": gist, "schema": schema}, linked, changed
 
 
 def _rewrite_frontmatter(envelope: bytes, overrides: dict[str, Any]) -> bytes:
@@ -369,7 +421,8 @@ def run(
     lock = None
     try:
         try:
-            lock = acquire_store_lock(r, "ingest")
+            identity = json.dumps([str(r), source, bundle, folder, slug, link, no_commit])
+            lock = acquire_store_lock(r, "resume:ingest:" + raw.sha256_hex(identity.encode()))
         except FileExistsError as e:
             raise IngestError(5, "lock", "store writer lock is busy") from e
         except OSError as e:
@@ -416,6 +469,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
     as_json = o["as_json"]
     schema = _preflight(r)
     staging = Path(staging_dir_name(schema))
+    if staging.is_absolute() or not staging.parts or ".." in staging.parts or staging.parts[0] in (".git", ".atlas"):
+        raise IngestError(3, "schema_contract", "invalid configured staging directory")
     caps = effective(schema)["raw"]
     domain = caps.get("security_domain")
     store_key = str(schema.get("atlas_id") or "")
@@ -427,7 +482,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             raise IngestError(2, "usage", "--link must be a page inside the store") from e
         if not link_path.is_file() or link_path.name.endswith(".raw.md"):
             raise IngestError(2, "usage", f"--link page {o['link']} does not exist")
-        # Snapshot, edit, stage and commit one path: refuse links, use the canonical relative path.
+        # Edit, stage and commit one path: refuse links, use the canonical relative path.
         canonical = link_path.relative_to(r.resolve()).as_posix()
         lexical = os.path.normpath(os.path.join(r, o["link"]))
         if has_symlink_component(r, canonical) or lexical not in (os.path.normpath(r / canonical), str(r.resolve() / canonical)):
@@ -436,28 +491,39 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
 
         if link_path.suffix != ".md" or Path(canonical).is_relative_to(staging) or provenance.page_meta(link_path).get("type") not in GIST_PARENT_TYPES:
             raise IngestError(2, "usage", "--link must be a memory page outside staging")
+        if gitcmd.out(r, "--literal-pathspecs", "ls-files", "-u", "--", canonical):
+            raise IngestError(3, "dirty", "--link has unresolved index conflicts")
         o["link"] = canonical
     if gitcmd.is_repo(r) and gitcmd.head_commit(r) is not None:
         dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(".atlas/indexes") and not p.startswith(".atlas/policy") and p != ".atlas-upgrade.lock"]
         if dirty and not o["no_commit"]:
             raise IngestError(3, "dirty", f"working tree is not clean ({len(dirty)} paths); commit or use --no-commit")
 
-    workspace = Path(tempfile.mkdtemp(prefix=INGEST_WORKSPACE_PREFIX, dir=r.resolve().parent))
-    keep_workspace = False
+    src = Path(source).expanduser().resolve() if source and not o["bundle"] else None
+    if src is not None and not src.is_file():
+        raise IngestError(2, "usage", f"source {source} is not a file")
+    source_digest = raw._stream_sha256(src)[0] if src else None
+    request = raw.sha256_hex(json.dumps([str(r), store_key, domain, str(src), source_digest, o], sort_keys=True).encode())
+    workspace = ingest_workspace.workspace_for(r, request)
+    capture = workspace / "capture"
+    keep_workspace = (workspace / "manifest.json").is_file()
     try:
-        if o["bundle"]:
-            bundle = Path(o["bundle"]).expanduser().resolve()
+        if capture.is_symlink():
+            raise IngestError(4, "destination", "unsafe admission checkpoint")
+        if o["bundle"] or capture.is_dir():
+            bundle = Path(o["bundle"]).expanduser().resolve() if o["bundle"] else capture
+            if capture.is_dir() and not bundle.exists():
+                bundle = capture
+            if bundle.name.startswith(INGEST_WORKSPACE_PREFIX) and (bundle / "manifest.json").is_file():
+                bundle = bundle / "capture"
             if not bundle.is_dir():
                 raise IngestError(2, "usage", f"--bundle {bundle} is not a directory")
             env_rel, rec_rel, ptr_rels = _bundle_files(bundle)
             src_root = bundle
-            extra_objects = Path(o["lfs_objects"]).expanduser().resolve() if o["lfs_objects"] else None
+            extra_objects = Path(o["lfs_objects"]).expanduser().resolve() if o.get("lfs_objects") else None
         else:
-            if not source:
+            if not src:
                 raise IngestError(2, "usage", "a source file (or --bundle) is required")
-            src = Path(source).expanduser().resolve()
-            if not src.is_file():
-                raise IngestError(2, "usage", f"source {source} is not a file")
             for key in ("folder", "slug"):
                 if not o[key]:
                     raise IngestError(2, "usage", f"--{key} is required when admitting a source")
@@ -473,12 +539,11 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             for key in ("policy", "signing_key", "public_key", "audit_log"):
                 if not o[key]:
                     raise IngestError(2, "usage", f"--{key.replace('_', '-')} is required for admission")
-            source_digest, _ = raw._stream_sha256(src)
-            source_hash = "sha256:" + source_digest
             day = o["date"] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
                 raise IngestError(2, "usage", "--date must be YYYY-MM-DD")
-            gitcmd.git(workspace, "init", "-q")
+            admission = Path(tempfile.mkdtemp(dir=workspace))
+            gitcmd.git(admission, "init", "-q")
             opts = {
                 "policy": Path(o["policy"]).expanduser(),
                 "signing_key": Path(o["signing_key"]).expanduser(),
@@ -491,23 +556,23 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                 "policy_version": o["policy_version"],
                 "approval_ref": o["approval_ref"],
             }
-            hash8 = source_hash[7:15]
+            hash8 = source_digest[:8]
             artifact = f"{folder}/{day}-{o['slug']}-{hash8}.raw.md"
-            _run_admission(cmd, src, artifact, workspace, opts)
-            env_rel, rec_rel, ptr_rels = _bundle_files(workspace)
-            admitted = raw.read_envelope(workspace, env_rel)
+            _run_admission(cmd, src, artifact, admission, opts)
+            env_rel, rec_rel, ptr_rels = _bundle_files(admission)
+            admitted = raw.read_envelope(admission, env_rel)
             if admitted.content_hash[7:15] != hash8:
                 # Transformed admission changed the bytes: re-admit at the bound name.
-                shutil.rmtree(workspace)
-                workspace.mkdir(mode=0o700)
-                gitcmd.git(workspace, "init", "-q")
+                admission = Path(tempfile.mkdtemp(dir=workspace))
+                gitcmd.git(admission, "init", "-q")
                 artifact = f"{folder}/{day}-{o['slug']}-{admitted.content_hash[7:15]}.raw.md"
-                _run_admission(cmd, src, artifact, workspace, opts)
-                env_rel, rec_rel, ptr_rels = _bundle_files(workspace)
-            src_root = workspace
+                _run_admission(cmd, src, artifact, admission, opts)
+                env_rel, rec_rel, ptr_rels = _bundle_files(admission)
+            src_root = admission
             extra_objects = None
 
-        destinations = [env_rel, rec_rel, *ptr_rels]
+        bundle_paths = [env_rel, rec_rel, *ptr_rels]
+        destinations = bundle_paths
         for dest_rel in destinations:
             dest = join_under(r, dest_rel)
             if dest is not None and dest.is_relative_to(r / staging):
@@ -581,7 +646,11 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         if dup:
             if raw.read_envelope(r, dup).meta.get("sensitivity") != env.meta.get("sensitivity"):
                 raise IngestError(4, "ADM-RECEIPT-MISMATCH", "duplicate sensitivity differs from the canonical capture")
-            return _dedup(r, schema, dup, env.content_hash, o, as_json)
+            env = _dedup(r, schema, dup, env.content_hash, o, as_json)
+            env_rel = dup
+            rec = raw.load_receipts(r)[0][env.meta["admission"]["receipt_id"]]
+            rec_rel, receipt_data = rec.path, rec.data
+            destinations = []
 
         for dest_rel in destinations:
             dest = join_under(r, dest_rel)
@@ -592,83 +661,118 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         if problems:
             raise IngestError(4, "destination", "admitted bundle cannot be published: " + " | ".join(problems))
 
-        _stage_manifest(workspace, store_key, env_rel)
-        keep_workspace = src_root == workspace
-        # Publish into the store (envelope, pointers, receipt, local LFS objects).
-        written: list[Path] = []
-        created_objects: dict[str, tuple[Path, int]] = {}
-        link_snapshot = _snapshot_link(r, o["link"]) if o["link"] else None
+        def progress(phase: str) -> None:
+            ingest_workspace.checkpoint(workspace, store_key, env_rel, phase)
+
+        if src_root != capture:
+            if o["bundle"]:
+                saved = Path(tempfile.mkdtemp(dir=workspace))
+                gitcmd.git(saved, "init", "-q")
+                for rel in bundle_paths:
+                    path = saved / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(_safe_bundle_file(src_root, rel), path)
+                for _, obj, oid, _ in objects:
+                    dest = gitcmd.lfs_object_path(saved, oid)
+                    assert dest is not None
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(obj, dest)
+            else:
+                saved = src_root
+            if capture.exists():
+                # The supplied bundle may have changed since the last attempt.
+                previous = Path(tempfile.mkdtemp(dir=workspace))
+                capture.rename(previous / "capture")
+            saved.rename(capture)
+        keep_workspace = True
+        progress("verified")
+        baseline = ingest_workspace.snapshot(r)
+        candidate = ingest_workspace.checkout(r, workspace)
+        commit = None
         try:
-            for prel, obj, oid, _size in objects:
-                dest = gitcmd.lfs_object_path(r, oid)
-                assert dest is not None
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    with dest.open("xb") as target:
-                        created_objects[oid] = (dest, os.fstat(target.fileno()).st_ino)
-                        with obj.open("rb") as source_file:
-                            shutil.copyfileobj(source_file, target)
-                except FileExistsError:
-                    pass
-                p = r / prel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                with p.open("xb") as target:
-                    written.append(p)
-                    with _safe_bundle_file(src_root, prel).open("rb") as source_file:
-                        shutil.copyfileobj(source_file, target)
-            p = r / env_rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("xb") as target:
-                written.append(p)
-                target.write(rewritten)
-            p = r / rec_rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("xb") as target:
-                written.append(p)
-                with _safe_bundle_file(src_root, rec_rel).open("rb") as source_file:
-                    shutil.copyfileobj(source_file, target)
-            linked = False
-            if o["link"]:
-                linked = append_derived_from(r / o["link"], env_rel, env.content_hash)
-            _graph_gate(r, schema, o["no_commit"])
-            installed, errors = raw.load_receipts(r)
+            if not dup:
+                for _, _, oid, _ in objects:
+                    obj = _lfs_source(capture, oid, None)
+                    dest = gitcmd.lfs_object_path(candidate, oid)
+                    if not obj or not dest or has_symlink_component(candidate, dest.relative_to(candidate).as_posix()):
+                        raise IngestError(4, "RAW-PAYLOAD-MISSING", "unsafe or absent staged object")
+                    if not dest.exists():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(obj, dest)
+                for rel in destinations:
+                    path = candidate / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("xb") as out:
+                        out.write(rewritten if rel == env_rel else _safe_bundle_file(capture, rel).read_bytes())
+            progress("raw")
+            chain, linked, changed = _chain(candidate, env, o["link"], str(staging), progress)
+            paths = destinations + changed
+            if paths:
+                gitcmd.git(candidate, "add", "--", *paths)
+            progress("index")
+            installed, errors = raw.load_receipts(candidate)
             if errors or installed.get(str(receipt_data["receipt_id"])) != rec:
                 raise IngestError(4, "ADM-RECEIPT-MISMATCH", "admitted receipt changed during ingest")
-            commit = None
-            paths = [env_rel, rec_rel, *ptr_rels] + ([o["link"]] if o["link"] else [])
-            gitcmd.git(r, "add", "--", *paths)
-            if not o["no_commit"]:
-                gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: {Path(env_rel).name}", "--", *paths)
-                commit = gitcmd.head_commit(r)
-        except BaseException as e:
-            for p in written:
-                p.unlink(missing_ok=True)
-            if o["link"] and link_snapshot is not None:
-                _restore_link(r, o["link"], link_snapshot)
-            if written and gitcmd.is_repo(r):
-                gitcmd.git(r, "reset", "-q", "--", *[str(x.relative_to(r)) for x in written], check=False)
-            for oid, (obj, inode) in created_objects.items():
-                if obj.exists() and obj.stat().st_ino == inode and not _lfs_object_shared(r, oid):
-                    obj.unlink()
-            if keep_workspace and isinstance(e, Exception):
-                code = e.finding if isinstance(e, IngestError) else "ADM-INTERNAL"
-                raise IngestError(4, code, f"{e}; resume verified capture with --bundle {workspace}") from e
+            # Untracked drafts are not part of the proposed publication.
+            drafts = candidate / staging
+            if (o["no_commit"] and drafts.is_dir() and not has_symlink_component(candidate, str(staging))
+                    and not gitcmd.out(candidate, "ls-files", "--", str(staging))):
+                private_drafts = Path(tempfile.mkdtemp(dir=workspace)) / "drafts"
+                drafts.rename(private_drafts)
+            else:
+                private_drafts = None
+            with mesh_context(candidate, r):
+                _graph_gate(candidate, schema, chain)
+            if private_drafts:
+                private_drafts.rename(drafts)
+            progress("validated")
+            if paths and not o["no_commit"]:
+                tree = gitcmd.out(candidate, "write-tree")
+                gitcmd.git(candidate, "commit", "-q", "-m", f"atlas ingest: {Path(env_rel).name}", "--", *paths)
+                commit = gitcmd.head_commit(candidate)
+                remaining = [p for p in gitcmd.dirty_paths(candidate)
+                             if p != ".atlas-upgrade.lock" and not p.startswith((".atlas/indexes/", ".atlas/policy/"))]
+                if not commit or gitcmd.head_tree(candidate) != tree or remaining:
+                    raise IngestError(4, "validation", "ingest commit differs from the validated tree")
+            progress("prepared")
+            if ingest_workspace.snapshot(r) != baseline:
+                raise IngestError(3, "dirty", "live checkout changed during ingest")
+            if paths:
+                ingest_workspace.exchange(r, candidate)
+            progress("installed")
+        except IngestError as e:
+            raise IngestError(e.exit_code, e.finding, f"{e}; resume verified capture with --bundle {workspace}") from e
+        except OSError:
+            # A concurrent writer may have independently referenced a verified
+            # object. Preserve its cache entry without installing any pages.
+            for _, _, oid, _ in objects:
+                dest = gitcmd.lfs_object_path(r, oid)
+                obj = _lfs_source(capture, oid, None)
+                if (dest and obj and not dest.exists() and not has_symlink_component(r, dest.relative_to(r).as_posix())
+                        and ingest_workspace.snapshot(r) != baseline and _lfs_object_shared(r, oid)):
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(obj, dest)
             raise
         keep_workspace = False
         payload = {
             "ok": True,
             "root": str(r),
-            "deduplicated": False,
+            "deduplicated": bool(dup),
             "envelope": env_rel,
             "receipt": rec_rel,
             "receipt_id": receipt_data.get("receipt_id"),
             "verdict": receipt_data.get("verdict"),
             "content_hash": env.content_hash,
             "representation": env.representation,
-            "payloads": [p for p, *_ in objects],
+            "payloads": [str(Path(env_rel).parent / Path(item["path"]).name) for item in receipt_data.get("payloads", [])],
             "signature_verified": True,
             "linked": o["link"] if linked else None,
             "commit": commit,
+            "chain": chain,
+            "handoff": {"state": "staged" if o["no_commit"] else "awaiting_trusted_publisher",
+                        "revision": None if o["no_commit"] else gitcmd.head_commit(r),
+                        "lfs_oids": [item["lfs_oid"] for item in receipt_data.get("payloads", [])],
+                        "remote_published": False},
         }
         _emit(as_json, payload)
         return 0
@@ -677,33 +781,17 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
             shutil.rmtree(workspace, ignore_errors=True)
 
 
-def _dedup(r: Path, schema: dict[str, Any], existing: str, content_hash: str, o: dict[str, Any], as_json: bool) -> int:
-    """Repeat acquisition: append provenance to the canonical capture; never mutate it."""
+def _dedup(r: Path, schema: dict[str, Any], existing: str, content_hash: str, o: dict[str, Any], as_json: bool) -> raw.Envelope:
+    """Re-verify the canonical capture before staging any additional provenance."""
     env = raw.read_envelope(r, existing)
     recs, receipt_problems = raw.load_receipts(r)
     adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
     rec = recs.get(str(adm.get("receipt_id") or ""))
     problems = raw.check_envelope_fields(env, effective(schema)["raw"])
     problems += raw.check_receipt(env, recs, schema)
-    if env.error or receipt_problems or rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data, r) or any(sev == "critical" for _, sev, _ in problems):
+    if env.error or env.content_hash != content_hash or receipt_problems or rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data, r) or any(sev == "critical" for _, sev, _ in problems):
         raise IngestError(4, "ADM-RECEIPT-INVALID", "existing duplicate failed integrity or receipt validation")
     _require_signature(r, rec.data, o["allowed_signers"])
     if raw.check_payloads(r, env, True, raw.RawReport(), rec, effective(schema)["raw"]):
         raise IngestError(4, "ADM-RECEIPT-INVALID", "existing duplicate failed payload verification")
-    linked = False
-    commit = None
-    if o["link"]:
-        snapshot = _snapshot_link(r, o["link"])
-        try:
-            linked = append_derived_from(r / o["link"], existing, content_hash)
-            if linked:
-                _graph_gate(r, schema, o["no_commit"])
-                gitcmd.git(r, "add", "--", o["link"])
-                if not o["no_commit"]:
-                    gitcmd.git(r, "commit", "-q", "-m", f"atlas ingest: link {Path(existing).name}", "--", o["link"])
-                    commit = gitcmd.head_commit(r)
-        except BaseException:
-            _restore_link(r, o["link"], snapshot)
-            raise
-    _emit(as_json, {"ok": True, "signature_verified": True, "root": str(r), "deduplicated": True, "envelope": existing, "content_hash": content_hash, "linked": o["link"] if linked else None, "commit": commit})
-    return 0
+    return env

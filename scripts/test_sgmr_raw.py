@@ -135,11 +135,14 @@ class StorageBoundary(RawCase):
         rec_p.write_text(json.dumps(rec))
         code, data = self.compile(root)
         self.assertEqual(code, 2)
-        self.assertIn("RAW-OVERSIZE", codes(data))
+        self.assertIn("ADM-RECEIPT-INVALID", codes(data))
+        self.assertNotIn("RAW-OVERSIZE", codes(data))
+        self.assertTrue(any(f.get("blocking") and "large_object_approval.ref_id" in f["msg"] for f in data["critical"]))
         rec["large_object_approval"] = {"ref_id": "synthetic-approval-1"}
         rec_p.write_text(json.dumps(rec))
         code, data = self.compile(root)
         self.assertNotIn("RAW-OVERSIZE", codes(data), data["critical"])
+        self.assertNotIn("ADM-RECEIPT-INVALID", codes(data), data["critical"])
 
 
 class EvidenceIntegrity(RawCase):
@@ -229,6 +232,17 @@ class ReceiptsAndBindings(RawCase):
         p.write_bytes(p.read_bytes().replace(b"redaction: none\n", b"redaction: none\nsource:\n  uri: https://example.invalid/doc?sig=abc&token=def\n"))
         code, data = self.compile(root)
         self.assertIn("RAW-SOURCE-CREDENTIAL", codes(data))
+
+    def test_filename_syntax_is_a_page_contract_failure(self) -> None:
+        root = self.store()
+        rels = synthetic_capture(root, "notes", "cap", b"x\n")
+        (root / rels["envelope"]).rename(root / "notes/bad.raw.md")
+        receipt = root / rels["receipt"]
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "artifact_path": "notes/bad.raw.md"}))
+        code, data = self.compile(root)
+        self.assertEqual(code, 2, data)
+        self.assertNotIn("RAW-HASH-MISMATCH", codes(data))
+        self.assertTrue(any(f.get("code") == "page_contract" and f["blocking"] and "filename" in f["msg"] for f in data["critical"]))
 
     def test_filename_hash8_binding(self) -> None:
         root = self.store()
@@ -374,6 +388,8 @@ class ShippedContract(unittest.TestCase):
         if hashlib.sha256(raw_locked).hexdigest() != LOCKED_SHA256:
             raise unittest.SkipTest("local locked contract differs from ws1-r2")
         host = json.loads(raw_locked)["reference_store_contract"]["atlas_id"].split("/")[0]
+        from atlas_cli.core.receipts import FLEET_HOST_SHA256
+        self.assertEqual(hashlib.sha256(host.encode()).hexdigest(), FLEET_HOST_SHA256)
         self.assertEqual(raw_locked.decode("utf-8").replace(host, "atlas.example.net"), shipped.read_text(encoding="utf-8"))
 
     def test_lfs_pointer_helper(self) -> None:

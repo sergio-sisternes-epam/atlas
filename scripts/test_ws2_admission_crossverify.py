@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import unittest
+from functools import partial
 from unittest.mock import patch
 from pathlib import Path
 
@@ -34,6 +35,8 @@ from v015_testlib import (  # noqa: E402
     write,
 )
 
+atlas = partial(atlas, fleet_host=True)
+atlas_json = partial(atlas_json, fleet_host=True)
 SRC = admission_src()
 if SRC is not None and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -70,6 +73,8 @@ def _store_key() -> str:
 
 @unittest.skipIf(SRC is None, "ws2-admission package not present (cross-verification runs on the box only)")
 class AdmissionCrossVerify(TmpCase):
+    fleet_host = True
+
     def setUp(self) -> None:
         super().setUp()
         from atlas_raw_admission.constants import SIGNATURE_PRINCIPAL
@@ -157,7 +162,8 @@ class AdmissionCrossVerify(TmpCase):
         self.assertRegex(env_rel, r"^notes/2026-12-20-meeting-notes-[0-9a-f]{8}\.raw\.md$")
         self.assertRegex(rec_rel, r"^\.atlas/receipts/[0-9]{4}/[0-9A-HJKMNP-TV-Z]{26}\.receipt\.json$")
         self.assertEqual(git(self.root, "status", "--porcelain"), "")
-        self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").splitlines(), sorted([env_rel, rec_rel, "notes/summary.md"]))
+        self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").splitlines(),
+                         sorted([env_rel, rec_rel, "notes/summary.md", "notes/summary.gist.md", "notes/summary.schema.md", "notes/index.md"]))
         receipt = json.loads((self.root / rec_rel).read_text(encoding="utf-8"))
 
         # 2. Schema match: the admission schema and Atlas's shipped schema agree on the receipt.

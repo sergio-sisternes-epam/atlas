@@ -10,6 +10,7 @@ from __future__ import annotations
 import codecs
 import hashlib
 import io
+import posixpath
 import re
 from dataclasses import dataclass
 from itertools import pairwise
@@ -54,17 +55,24 @@ def page_meta(path: Path) -> dict[str, Any]:
     return meta if isinstance(meta, dict) else {}
 
 
-def resolve_target(root: Path, page_rel: str, target: str) -> str | None:
+def local_targets(page_rel: str, target: str, *, markdown: bool = False) -> tuple[str, ...]:
+    """Provenance tries the root first; Markdown tries the page's directory first."""
     t = target.strip().replace("\\", "/")
     while t.startswith("./"):
         t = t[2:]
     if t.startswith("/") or not t:
-        return None
+        return ()
+    local = posixpath.join(posixpath.dirname(page_rel), t)
+    if local == t:
+        return (t,)
+    return (local, t) if markdown else (t, local)
+
+
+def resolve_target(root: Path, page_rel: str, target: str) -> str | None:
     root_r = root.resolve()
-    candidates = [root / t, (root / page_rel).parent / t]
-    for cand in candidates:
+    for candidate in local_targets(page_rel, target):
         try:
-            rel = cand.resolve().relative_to(root_r).as_posix()
+            rel = (root / candidate).resolve().relative_to(root_r).as_posix()
         except (OSError, ValueError):
             continue
         if (root / rel).is_file():

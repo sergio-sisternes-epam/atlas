@@ -7,9 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from atlas_cli.commands import jdex_cmd
 from atlas_cli.core import fleet_policy as policy, jdex
-from test_jdex_capability import entry, policy_doc
+from test_jdex_capability import AT_ENFORCEMENT, entry, policy_doc
 from v015_testlib import (
     JDEX_CAP, REGISTRY_REL, STORE_ID, TmpCase, atlas_json, commit_all, contract,
     git, jdex_tree, make_store, set_contract, sha256, write,
@@ -78,6 +80,35 @@ class ApprovedPolicy(TmpCase):
                 self.assertEqual(result["code"], expected)
                 self.assertEqual(result["blocking"], expected != "JDEX-MIGRATION-PENDING")
 
+    def test_fleet_inventory_enrolment_survives_missing_or_conflicting_policy(self):
+        inventory = write(self.tmp, "inventory.yaml", json.dumps(policy_doc([entry()])))
+        args = ("jdex", "compliance", "--fleet", str(inventory), "--checkouts", str(self.tmp),
+                "--fleet-policy", str(self.source))
+        for doc in (None, policy_doc([]), policy_doc([], complete=True), policy_doc([entry("unmanaged")]),
+                    policy_doc([entry("retired")]), policy_doc([entry(), entry("archived")])):
+            if doc is None:
+                self.source.unlink()
+            else:
+                self.source.write_text(json.dumps(doc))
+            for when, expected in ((NOW.isoformat(), "JDEX-POLICY-UNKNOWN"), (AT_ENFORCEMENT, "JDEX-REQUIRED")):
+                with self.subTest(policy=doc, when=when):
+                    code, report = atlas_json(*args, "--now", when)
+                    row, = report["stores"]
+                    self.assertEqual((code, row["management_classification"], row["findings"]), (2, "managed", [expected]))
+        code, report = atlas_json(*args, "--now", AT_ENFORCEMENT, "--attest")
+        row, = report["stores"]
+        self.assertEqual((code, row["classification"], row["codes"]), (2, "managed", ["JDEX-REQUIRED"]))
+
+    def test_fleet_inventory_and_policy_must_agree_on_madrid_provisioning_day(self):
+        inventory = write(self.tmp, "inventory.yaml", yaml.safe_dump({"stores": [entry(provisioned_on=dt.date(2027, 2, 12))]}))
+        for instant, expected in (("2027-02-11T23:00:00Z", "JDEX-REQUIRED"),
+                                  ("2027-02-11T22:59:59Z", "JDEX-POLICY-UNKNOWN")):
+            with self.subTest(instant=instant):
+                self.source.write_text(json.dumps(document(provisioned_at=instant)))
+                code, report = atlas_json("jdex", "compliance", "--fleet", str(inventory), "--checkouts", str(self.tmp),
+                                          "--fleet-policy", str(self.source), "--now", NOW.isoformat())
+                self.assertEqual((code, report["stores"][0]["findings"]), (2, [expected]))
+
     def test_only_outages_can_use_the_pinned_cache(self):
         digest = sha256(self.source.read_bytes())
         xdg = self.tmp / "xdg"
@@ -127,7 +158,7 @@ class ApprovedPolicy(TmpCase):
         for suffix in (".json", ".rollback.json"):
             write(self.root, f".atlas/jdex-migration/{MID}{suffix}", json.dumps({"rollback_of": MID}))
         commit_all(self.root, "unsupported rollback assertion")
-        self.source.write_text(json.dumps(document(provisioned_at="2026-12-20", compliance_state="validated")))
+        self.source.write_text(json.dumps(document(provisioned_at="2026-12-20", compliance_state="validated", migration_id=MID)))
         state = policy.load_state(STORE_ID, str(self.source), self.root, NOW, write_cache=False)
         args = self.root, contract(self.root), state, NOW
         self.assertEqual(policy.decide(*args, store_key=STORE_ID)["code"], "JDEX-REGRESSION")
@@ -138,6 +169,31 @@ class ApprovedPolicy(TmpCase):
             self.assertEqual(state.policy["stores"][0]["compliance_state"], "validated")
             write(self.root, f".atlas/jdex-migration/{MID[:-1]}9.json", "{}")
             self.assertEqual(policy.decide(*args, store_key=STORE_ID)["code"], "JDEX-REGRESSION")
+
+    def test_rollback_does_not_discount_unbound_or_different_fleet_assertions(self):
+        bound = entry(compliance_state="validated", migration_id=MID)
+        with patch.object(policy, "validated_rollbacks", return_value={MID}):
+            for other in (entry(compliance_state="validated"), entry(compliance_state="validated", migration_id=MID[:-1] + "9")):
+                for published, inventory in ((other, None), (other, bound), (bound, other)):
+                    with self.subTest(published=published, inventory=inventory):
+                        state = policy.PolicyState(policy.Binding("flag", "policy"), entry=published)
+                        if inventory:
+                            state.reconcile_inventory(inventory)
+                        result = policy.decide(self.root, contract(self.root), state, NOW, store_key=STORE_ID)
+                        self.assertEqual(result["code"], "JDEX-REGRESSION")
+                        self.assertEqual(state.entry["compliance_state"], "validated")
+
+    def test_exempt_and_offline_stores_keep_independent_regression_evidence(self):
+        write(self.root, f".atlas/jdex-migration/{MID}.json", json.dumps({"migration_id": MID}))
+        for classification in ("unmanaged", "archived", "retired", None):
+            with self.subTest(classification=classification):
+                if classification:
+                    self.source.write_text(json.dumps(policy_doc([entry(classification)])))
+                else:
+                    self.source.unlink()
+                state = policy.load_state(STORE_ID, str(self.source), self.root, NOW, write_cache=False)
+                result = policy.decide(self.root, contract(self.root), state, NOW, store_key=STORE_ID)
+                self.assertEqual((result["code"], result["severity"]), ("JDEX-REGRESSION", "critical"))
 
     def test_committed_disable_cannot_retain_registry_or_dependent_redirects(self):
         schema = contract(self.root)

@@ -269,16 +269,30 @@ def read_payload_pointer(root: Path, rel_path: str) -> tuple[tuple[str, int] | N
     size = path.stat().st_size
     indexed = _index_pointer(root, rel_path)
     tracked = parse_lfs_pointer(indexed) if indexed else None
-    if tracked and indexed and size == tracked[1] and size != len(indexed):
+    if tracked and size == tracked[1]:
+        # Even a hydrated object can have the exact length of its pointer.
+        # Only a selected or explicitly verified reader may disambiguate.
         return tracked, True
     if size < MAX_POINTER_BYTES:
         with path.open("rb") as fh:
             ptr = parse_lfs_pointer(fh.read(MAX_POINTER_BYTES))
         if ptr is not None:
             return ptr, False
-    if tracked and size == tracked[1]:
-        return tracked, True
     return None, False
+
+
+def _payload_source(root: Path, rel: str, ptr: tuple[str, int], hydrated: bool) -> Path | bytes | None:
+    if hydrated:
+        path = root / rel
+        if ptr[1] >= MAX_POINTER_BYTES:
+            return path
+        indexed = _index_pointer(root, rel)
+        if indexed is None or ptr[1] != len(indexed):
+            return path
+        data = path.read_bytes()
+        if data != indexed:
+            return data
+    return gitcmd.lfs_object_path(root, ptr[0])
 
 
 def make_lfs_pointer(oid: str, size: int) -> bytes:
@@ -637,7 +651,11 @@ def representation_source(root: Path, env: Envelope, verify_lfs: bool = True) ->
         return None, f"extraction payload {rel} pointer is corrupt"
     if not verify_lfs:
         return None, f"extraction payload {rel} object check {DEFERRED}"
-    obj = Path(root) / rel if hydrated else gitcmd.lfs_object_path(Path(root), ptr[0])
+    obj = _payload_source(Path(root), rel, ptr, hydrated)
+    if isinstance(obj, bytes):
+        if sha256_hex(obj) != ptr[0]:
+            return None, f"extraction payload {rel} object is corrupt"
+        return obj, None
     if obj is None or not regular_file(obj):
         return None, f"extraction payload {rel} is not hydrated"
     if obj.stat().st_size != ptr[1]:
@@ -747,8 +765,8 @@ def check_envelope_fields(env: Envelope, limits: dict[str, Any]) -> list[tuple[s
         out.append(("frontmatter", "critical", "source must be a mapping"))
     # Filename and hash8 binding.
     name = Path(env.path).name
-    if not ENVELOPE_RE.match(name):
-        out.append(("RAW-HASH-MISMATCH", "critical", "envelope filename must be YYYY-MM-DD-<slug>-<hash8>.raw.md"))
+    if not ENVELOPE_RE.fullmatch(name):
+        out.append(("page_contract", "critical", "envelope filename must be YYYY-MM-DD-<slug>-<hash8>.raw.md"))
     elif isinstance(ch, str) and HASH_RE.match(ch) and name[-15:-7] != ch[7:15]:
         out.append(("RAW-HASH-MISMATCH", "critical", f"filename hash8 {name[-15:-7]} != content_hash prefix {ch[7:15]}"))
     # Inline hash bindings.
@@ -815,19 +833,22 @@ def check_payloads(root: Path, env: Envelope, verify: bool, report: RawReport, r
             approval = receipt.data.get("large_object_approval") if isinstance(receipt.data.get("large_object_approval"), dict) else {}
             threshold = int((limits or {}).get("approval_threshold_bytes") or 104857600)
             if size > MAX_OBJECT_BYTES:
-                out.append(("RAW-OVERSIZE", "critical", f"{label} pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
+                out.append(("ADM-LFS-SIZE", "critical", f"{label} pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
             elif size > threshold and not approval.get("ref_id"):
-                out.append(("RAW-OVERSIZE", "critical", f"{label} pointer needs large_object_approval.ref_id"))
+                out.append(("ADM-RECEIPT-INVALID", "critical", f"{label} pointer needs large_object_approval.ref_id"))
         if want_hash[7:] != oid:
             out.append(("RAW-HASH-MISMATCH", "critical", f"{label} pointer oid != {('content_hash' if label == 'payload' else 'extraction.content_hash')}"))
         if want_size is not None and size != want_size:
             out.append(("RAW-HASH-MISMATCH", "critical", f"{label} pointer size {size} != content_bytes {want_size}"))
         if verify:
-            obj = p if hydrated else gitcmd.lfs_object_path(Path(root), oid)
-            if obj is None or not regular_file(obj):
+            obj = _payload_source(Path(root), rel, ptr, hydrated)
+            if isinstance(obj, bytes):
+                got, got_size = sha256_hex(obj), len(obj)
+            elif obj is None or not regular_file(obj):
                 out.append(("RAW-PAYLOAD-MISSING", "critical", f"{label} {rel}: LFS object {oid[:12]} is missing"))
                 continue
-            got, got_size = _stream_sha256(obj)
+            else:
+                got, got_size = _stream_sha256(obj)
             if got != oid or got_size != size:
                 out.append(("RAW-HASH-MISMATCH", "critical", f"{label} {rel}: LFS object {oid[:12]} is corrupt (sha256 or size mismatch)"))
                 continue
@@ -899,13 +920,13 @@ def check_receipt(env: Envelope, receipts: dict[str, Receipt], schema: dict[str,
     if r.get("verdict") == "transformed" and env.meta.get("redaction") != "transformed":
         out.append(("RAW-REDACTION-UNDISCLOSED", "critical", f"receipt {rid} verdict transformed but envelope redaction is {env.meta.get('redaction')!r}"))
     threshold = int(raw_cap.get("approval_threshold_bytes") or 104857600)
-    sizes = [env.meta.get("content_bytes")] + [p.get("byte_size") for p in _receipt_payloads(r)]
+    sizes = [env.meta.get("content_bytes"), r.get("byte_size")] + [p.get("byte_size") for p in _receipt_payloads(r)]
     biggest = max((s for s in sizes if isinstance(s, int) and not isinstance(s, bool)), default=0)
     approval = r.get("large_object_approval") if isinstance(r.get("large_object_approval"), dict) else {}
     if biggest > MAX_OBJECT_BYTES:
-        out.append(("RAW-OVERSIZE", "critical", f"admitted object of {biggest} bytes exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
+        out.append(("ADM-LFS-SIZE", "critical", f"admitted object of {biggest} bytes exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"))
     elif biggest > threshold and not approval.get("ref_id"):
-        out.append(("RAW-OVERSIZE", "critical", f"admitted object of {biggest} bytes > {threshold} needs large_object_approval.ref_id in receipt {rid}"))
+        out.append(("ADM-RECEIPT-INVALID", "critical", f"admitted object of {biggest} bytes > {threshold} needs large_object_approval.ref_id in receipt {rid}"))
     if r.get("verdict") not in ("approved", "transformed"):
         out.append(("RAW-RECEIPT-MISSING", "critical", f"receipt {rid} verdict {r.get('verdict')!r} is not committable"))
     return out
@@ -979,7 +1000,7 @@ def validate_store(
                 if ptr is None:
                     add("RAW-PAYLOAD-MISSING", "critical", p, "payload blob is not a Git LFS pointer")
                 elif ptr[1] > MAX_OBJECT_BYTES:
-                    add("RAW-OVERSIZE", "critical", p, f"payload pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap")
+                    add("ADM-LFS-SIZE", "critical", p, f"payload pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap")
             add("RAW-ORPHAN", "warning", p, "payload blob is not referenced by any envelope in its folder")
     for path, msg in mutation_problems(root):
         add("RAW-MUTATED", "critical", path, msg)

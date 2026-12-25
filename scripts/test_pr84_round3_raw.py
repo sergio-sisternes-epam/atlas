@@ -155,7 +155,8 @@ class Round3Raw(TmpCase):
         write(self.root, "notes/huge.raw.blob", f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {3 * 1024**3}\n")
         write(self.root, "notes/small.raw.blob", lfs_pointer(b"small"))
         report = raw.validate_store(self.root, contract(self.root))
-        oversize = [f["path"] for f in report.critical if f.get("code") == "RAW-OVERSIZE"]
+        oversize = [f["path"] for f in report.critical if f.get("code") == "ADM-LFS-SIZE"]
+        self.assertNotIn("RAW-OVERSIZE", codes(report.critical))
         self.assertEqual(oversize, ["notes/huge.raw.blob"], report.critical)
         self.assertIn("RAW-ORPHAN", codes(report.warnings))
 

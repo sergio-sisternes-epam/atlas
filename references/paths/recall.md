@@ -59,7 +59,10 @@ Other paths (remember, work, landscape, an Autogenesis Run) may call `atlas reca
    ```bash
    python3 <atlas-skill>/scripts/atlas.py recall run "<query>" --root <root> --json
    ```
-   **Eligibility.** Raw evidence and staging are never searched. `--include-archived`
+   **Eligibility.** Raw evidence and staging are never searched. Recall also hides
+   evidence paths in snippets, metadata and mesh titles. Relation previews resolve
+   from the store root first, Markdown links from the page first; an excluded
+   destination cannot fall back to another page. `--include-archived`
    adds closed JDex IDs and `XX.09 Archive/` content (archive folders are historical
    even with JDex off); `--include-exits` is independent. Each store reports its
    eligibility mode, manifest digest and exclusion counts in JSON. `--fleet-policy`

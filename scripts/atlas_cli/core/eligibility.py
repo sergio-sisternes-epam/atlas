@@ -127,6 +127,7 @@ def compute(
     cache: bool = False,
     save_cache: bool = False,
     omitted: list[dict[str, str]] | None = None,
+    preview_paths: set[str] | None = None,
 ) -> dict[str, Any]:
     """Fresh eligibility. Only compile persists the negative cache. ``omitted``
     is supplied exclusively for an explicitly requested partial projection."""
@@ -137,7 +138,7 @@ def compute(
     root = Path(root)
     try:
         closed, registry_digest = _historical_prefixes(root, schema)
-        paths = eligible_paths(root, schema)
+        paths = eligible_paths(root, schema, preview_paths=preview_paths)
         envelopes, payloads = iter_raw_files(root, check_type=False)
     except OSError as e:
         raise EligibilityError(str(e)) from e
@@ -306,7 +307,7 @@ def read(root: Path) -> dict[str, Any] | None:
 
 def for_recall(
     root: Path, schema: dict[str, Any] | None, fleet_policy: str | None = None,
-    *, omitted: list[dict[str, str]] | None = None,
+    *, omitted: list[dict[str, str]] | None = None, preview_paths: set[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Eligibility for one recall: the compile manifest when it is bound to the
     current revision and its lists equal a fresh computation, else the fresh
@@ -324,7 +325,7 @@ def for_recall(
     except (PolicyError, OSError, index_location.IndexLocationError):
         # Policy availability is not a prerequisite for offline retrieval.
         policy_digest = None
-    fresh = compute(root, schema, policy_digest, cache=True, omitted=omitted)
+    fresh = compute(root, schema, policy_digest, cache=True, omitted=omitted, preview_paths=preview_paths)
     stored = read(root)
     if (
         stored is not None
