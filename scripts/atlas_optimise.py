@@ -47,11 +47,13 @@ from atlas_cli.core.claimtext import (  # noqa: E402
 )
 from atlas_cli.core.frontmatter import (  # noqa: E402
     FrontmatterError,
+    is_raw_type,
+    read_header,
     read_page,
     split_fm,
     split_fm_v2,
 )
-from atlas_cli.core.paths import CONTRACT_FILENAMES, CONTRACT_NAME, RESERVED  # noqa: E402
+from atlas_cli.core.paths import CONTRACT_FILENAMES, CONTRACT_NAME, RESERVED, raw_alias, store_raw_captures  # noqa: E402
 from atlas_cli.core.recall_config import schema_version  # noqa: E402
 from atlas_cli.core.schema import (  # noqa: E402
     BETA3_LAYERS,
@@ -159,7 +161,16 @@ def _head(root: Path) -> tuple[str | None, bool | None]:
     return head, bool(status)
 
 
-def _all_md(root: Path) -> list[Path]:
+def _all_md(root: Path, version: str = "1.0", unreadable: list[str] | None = None) -> list[Path]:
+    """Markdown the optimiser may read. Raw evidence never enters this shared inventory.
+
+    Envelopes, hard links to an envelope or payload (by inode, across the
+    store and its permitted mesh members) and ``type: raw`` pages are
+    classified by metadata and a bounded header read before any body read.
+    A concept page whose header cannot be classified is left out and listed
+    in ``unreadable``.
+    """
+    captures = store_raw_captures(root)
     out = []
     for path in sorted(root.rglob("*.md")):
         parts = path.relative_to(root).parts
@@ -167,8 +178,16 @@ def _all_md(root: Path) -> list[Path]:
             continue
         if path.name.endswith(".raw.md"):
             continue
-        if path.is_file() and not path.is_symlink():
-            out.append(path)
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            if raw_alias(root, path, captures) or is_raw_type(read_header(path, version)):
+                continue
+        except (FrontmatterError, OSError):
+            if unreadable is not None and _is_concept(root, path):
+                unreadable.append(_rel(root, path))
+            continue
+        out.append(path)
     return out
 
 
@@ -206,7 +225,7 @@ class Store:
         self.claimed = _claimed_folders(root)
         self.pages: dict[str, tuple[Path, dict, str]] = {}
         self.unreadable: list[str] = []
-        self.md_files = _all_md(root)
+        self.md_files = _all_md(root, self.version, self.unreadable)
         for path in self.md_files:
             if not _is_concept(root, path):
                 continue

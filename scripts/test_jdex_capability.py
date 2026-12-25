@@ -788,6 +788,70 @@ class Migration(PolicyCase):
                     self._reset_migration_store("merge-store")
                     mid, _ = self._plan_and_apply()
 
+    def test_publish_requires_a_private_worktree_parent(self) -> None:
+        import stat
+
+        mid, _ = self._plan_and_apply()
+        parent = jdex_cmd._publish_worktree_path(self.root, mid).parent
+        marker = jdex_cmd._publish_worktree_marker(self.root, mid)
+        decoy = self.tmp / "decoy"
+        decoy.mkdir(mode=0o700)
+        head = git(self.root, "rev-parse", "HEAD")
+        remote = git(self.root, "ls-remote", "origin", "refs/heads/atlas")
+
+        def publish() -> tuple[int, dict]:
+            out = StringIO()
+            with redirect_stdout(out):
+                code = jdex_cmd.migrate_publish(mid, str(self.root), False, True, now=NOW)
+            return code, json.loads(out.getvalue())
+
+        def refused(code: int, result: dict) -> None:
+            self.assertEqual(code, 4, result)
+            self.assertIn("not a private directory owned by this user", result["error"])
+            self.assertIsNone(result.get("code"))
+            self.assertFalse(marker.exists() or marker.is_symlink())
+            self.assertEqual(git(self.root, "rev-parse", "HEAD"), head)
+            self.assertEqual(git(self.root, "ls-remote", "origin", "refs/heads/atlas"), remote)
+
+        parent.symlink_to(decoy, target_is_directory=True)
+        try:
+            refused(*publish())
+            self.assertEqual(list(decoy.iterdir()), [])
+        finally:
+            parent.unlink()
+        for mode in (0o755, 0o777):
+            with self.subTest(mode=oct(mode)):
+                parent.mkdir()
+                try:
+                    parent.chmod(mode)
+                    refused(*publish())
+                    self.assertEqual(list(parent.iterdir()), [])
+                    self.assertEqual(stat.S_IMODE(parent.stat().st_mode), mode)
+                finally:
+                    parent.rmdir()
+        umask = os.umask(0o277)
+        try:
+            with patch.object(jdex_cmd.os, "getuid", return_value=os.getuid() + 1):
+                refused(*publish())
+        finally:
+            os.umask(umask)
+        # The refused run still created the parent for this user, 0700 whatever the umask; a retry reuses it.
+        self.assertEqual(stat.S_IMODE(os.lstat(parent).st_mode), 0o700)
+        modes = []
+        real_git = gitcmd.git
+
+        def spy(root, *args, **kwargs):
+            if args[:2] == ("worktree", "add"):
+                modes.append(stat.S_IMODE(os.lstat(parent).st_mode))
+            return real_git(root, *args, **kwargs)
+
+        with patch.object(gitcmd, "git", spy):
+            code, result = publish()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(modes, [0o700])
+        self.assertFalse(parent.exists())
+        self.assertFalse(marker.exists())
+
     def test_apply_resume_removes_abandoned_staging_worktree(self) -> None:
         code, plan = self.plan()
         self.assertEqual(code, 0, plan)

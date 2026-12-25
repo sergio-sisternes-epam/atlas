@@ -16,7 +16,7 @@ from . import eligibility, mesh_scope, recall_index
 from .drivers import fts5 as fts5_driver
 from .drivers import scan as scan_driver
 from .drivers import tgrep as tgrep_driver
-from .frontmatter import is_raw_type, read_header
+from .frontmatter import FrontmatterError, is_raw_type, read_header
 from .overlay import merge_overlays
 from .ignore_guard import is_warning
 from .paths import INGEST_WORKSPACE_PREFIX, SKIP_DIRS, has_symlink_component, join_under, regular_file, skipping_symlinks
@@ -147,17 +147,80 @@ class RecallGate:
         if candidate.casefold().endswith((".raw.md", ".raw.blob")):
             return True
         if candidate.startswith("/"):
+            # A filesystem spelling into a mesh member, else a store-rooted path.
+            if self._raw_location(posixpath.normpath(candidate), escape=True):
+                return True
             candidate = candidate.lstrip("/")
         store_path = posixpath.normpath(candidate)
         if self._raw_file_reference(self.root, store_path):
             return True
+        project = self._mesh_project
+        if project is not None and not store_path.startswith("../") and store_path != "..":
+            # A mesh-root spelling such as ``reader/notes/page.md``.
+            if self._raw_location(os.path.join(project, store_path), escape=False):
+                return True
         if not page_first or store_path in self.known:
             return False
         page_path = posixpath.normpath(posixpath.join(posixpath.dirname(page), candidate))
         return self._raw_file_reference(self.root, page_path)
 
-    def _raw_file_reference(self, root: Path, rel: str, seen: set[str] | None = None) -> bool:
-        if rel in ("", ".") or rel.startswith("../") or rel.startswith("/"):
+    @cached_property
+    def _mesh_roots(self) -> list[tuple[Path, mesh_scope.Member | None]]:
+        """Lexical store and member roots, most specific first. ``None`` is the searched store."""
+        own = {Path(os.path.normpath(self.root))}
+        try:
+            own.add(self.root.resolve())
+        except (OSError, RuntimeError):
+            pass
+        roots: list[tuple[Path, mesh_scope.Member | None]] = [(root, None) for root in own]
+        roots += [
+            (root, member)
+            for member in self.members
+            if (root := Path(os.path.normpath(member.root))) not in own
+        ]
+        return sorted(roots, key=lambda item: len(item[0].parts), reverse=True)
+
+    @cached_property
+    def _mesh_project(self) -> Path | None:
+        return next((member.project for member in self.members if member.project is not None), None)
+
+    def _raw_location(self, location: str, seen: set[tuple[str, str]] | None = None, *, escape: bool) -> bool:
+        """Classify an absolute lexical path with the store or mesh member that holds it.
+
+        Only the searched store and permitted (``ok``) members are read, with
+        the same raw rules. A path that leaves the store into an excluded,
+        unmounted or invalid member cannot be verified, so it is unsafe when
+        ``escape``. A path outside every member is not a store page.
+        """
+        where = Path(os.path.normpath(location))
+        for root, member in self._mesh_roots:
+            if not where.is_relative_to(root):
+                continue
+            rel = where.relative_to(root).as_posix()
+            if member is None:
+                return self._raw_file_reference(self.root, rel, seen)
+            if member.status != mesh_scope.STATUS_OK:
+                return escape
+            return self._raw_file_reference(root, rel, seen, strict=True)
+        return False
+
+    def _raw_file_reference(
+        self, root: Path, rel: str, seen: set[tuple[str, str]] | None = None, *, strict: bool = False,
+    ) -> bool:
+        """True when ``rel`` under ``root`` names raw evidence.
+
+        A directory symlink on the way is never traversed: the reference is
+        unsafe to disclose. ``strict`` (a mesh member) also treats a path that
+        cannot be inspected as unsafe; a missing path is never raw.
+        """
+        seen = seen if seen is not None else set()
+        if rel.startswith("../") or rel == "..":
+            key = (str(root), rel)
+            if key in seen:
+                return False
+            seen.add(key)
+            return self._raw_location(os.path.join(root, rel), seen, escape=True)
+        if rel in ("", ".") or rel.startswith("/"):
             return False
         if rel.casefold().endswith((".raw.md", ".raw.blob")):
             return True
@@ -168,36 +231,40 @@ class RecallGate:
             for part in parts
         ):
             return False
-        seen = seen if seen is not None else set()
-        if rel in seen:
+        key = (str(root), rel)
+        if key in seen:
             return False
-        seen.add(rel)
+        seen.add(key)
+
+        def unknown(error: OSError) -> bool:
+            return strict and not isinstance(error, (FileNotFoundError, NotADirectoryError))
+
         path = root
         for index, part in enumerate(parts):
             path = path / part
             try:
-                is_link = path.is_symlink()
-            except OSError:
-                return False
+                is_link = stat.S_ISLNK(os.lstat(path).st_mode)
+            except OSError as e:
+                return unknown(e)
             if is_link:
                 if index != len(parts) - 1:
-                    return False
+                    return True
                 try:
                     target = os.readlink(path)
-                except OSError:
-                    return False
+                except OSError as e:
+                    return unknown(e)
                 if os.path.isabs(target):
                     try:
                         target_rel = Path(target).relative_to(root).as_posix()
                     except ValueError:
-                        return False
+                        return self._raw_location(target, seen, escape=True)
                 else:
                     target_rel = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
-                return self._raw_file_reference(root, target_rel, seen)
+                return self._raw_file_reference(root, target_rel, seen, strict=strict)
         try:
             info = path.stat()
-        except OSError:
-            return False
+        except OSError as e:
+            return unknown(e)
         if not stat.S_ISREG(info.st_mode):
             return False
         if info.st_nlink > 1 and self.raw_captures.aliased_by(info):
@@ -207,7 +274,7 @@ class RecallGate:
                 schema, _ = load_schema(root)
                 return is_raw_type(read_header(path, schema_version(schema)))
             except (FrontmatterError, OSError, UnicodeError, ValueError):
-                return False
+                return strict
         return False
 
     def _raw_mesh_reference(self, uri: str) -> bool:
@@ -230,7 +297,7 @@ class RecallGate:
             return (
                 len(matches) == 1
                 and matches[0].status == mesh_scope.STATUS_OK
-                and self._raw_file_reference(matches[0].root, rel)
+                and self._raw_file_reference(matches[0].root, rel, strict=True)
             )
         except (mesh_scope.MeshScopeError, OSError, RuntimeError, ValueError):
             return False

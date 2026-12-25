@@ -14,7 +14,7 @@ from atlas_cli.core.drivers import tgrep
 from atlas_cli.core.frontmatter import FrontmatterError, read_header, split_fm_v2
 from atlas_cli.core.recall import RecallGate
 from test_jdex_capability import entry, policy_doc
-from v015_testlib import TmpCase, atlas_json, contract, make_store, page, write
+from v015_testlib import TmpCase, atlas_json, contract, fake_tgrep_dir, make_store, page, write
 
 
 class RecallAccess(TmpCase):
@@ -263,6 +263,209 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
                 self.assertNotIn("hidden.md", json.dumps(data))
                 raw_data, code = mesh_recall.federate(settings, "rawsentinel", engine_override=engine, include_archived=archived)
                 self.assertEqual((code, raw_data["hits"]), (0, []))
+
+    def test_mesh_member_raw_paths_hidden_in_plain_text_on_every_backend_and_scope(self):
+        reader_id = "example.org/test-owner/reader"
+        excluded_id = "example.org/test-owner/excluded"
+        reader = make_store(self.tmp, "reader", atlas_id=reader_id)
+        write(reader, "notes/memberraw.md", page("Member raw", body="rawsentinel", type_="raw"))
+        write(reader, "notes/memberok.md", page("Member ok", body="fine"))
+        excluded = make_store(self.tmp, "excluded", atlas_id=excluded_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": reader_id, "path": reader.name},
+            {"id": excluded_id, "path": excluded.name, "mesh_member": False},
+        ]}))
+        write(self.root, "notes/rough.md", page("Ordinary rough", body="ordinary"))
+        write(self.root, "notes/hit.md", page(
+            "Cites ../reader/notes/memberraw.md",
+            body="meshneedle ../reader/notes/memberraw.md `reader/notes/memberraw.md` "
+                 "\"./../reader/notes/memberraw.md\" ..%2Freader%2Fnotes%2Fmemberraw.md "
+                 "../excluded/notes/secret.md\n",
+        ))
+        write(self.root, "notes/ok.md", page(
+            "Cites ../reader/notes/memberok.md", body="meshneedle ../reader/notes/memberok.md and notes/rough.md\n",
+        ))
+
+        def check(payload):
+            blob = json.dumps(payload)
+            self.assertNotIn("memberraw", blob)
+            self.assertNotIn("secret.md", blob)
+            hits = {h["path"]: h for h in payload["hits"]}
+            self.assertEqual(set(hits), {"notes/hit.md", "notes/ok.md"})
+            self.assertTrue(any(key in hits["notes/hit.md"] for key in ("title", "snippet")))
+            for key, raw_text, ordinary in (
+                ("title", "Cites [redacted]", "Cites ../reader/notes/memberok.md"),
+                ("snippet", "[redacted]", "../reader/notes/memberok.md and notes/rough.md"),
+            ):
+                if hits["notes/hit.md"].get(key):
+                    self.assertIn(raw_text, hits["notes/hit.md"][key])
+                if hits["notes/ok.md"].get(key):
+                    self.assertIn(ordinary, hits["notes/ok.md"][key])
+
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.side_effect = lambda *a, **kw: [
+            {"path": "notes/hit.md", "score": 2}, {"path": "notes/ok.md", "score": 1},
+        ]
+        excluded_reads = []
+        real_lstat, real_stat, real_scandir = os.lstat, os.stat, os.scandir
+
+        def record(real):
+            def call(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)):
+                    seen = Path(os.fsdecode(path))
+                    if seen != excluded and seen.is_relative_to(excluded):
+                        excluded_reads.append(str(seen))
+                return real(path, *args, **kwargs)
+            return call
+
+        fake_tgrep = fake_tgrep_dir(self.tmp) / "tgrep"
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep), \
+                patch.object(os, "lstat", record(real_lstat)), patch.object(os, "stat", record(real_stat)), \
+                patch.object(os, "scandir", record(real_scandir)):
+            for archived in (False, True):
+                for options in ({}, {"engine_override": "grep"}, {"engine_override": "bm25"},
+                                {"engine_override": "nanograph"}, {"profile": "atlas:scan"},
+                                {"profile": "atlas:ranked"}, {"profile": "atlas:ranked-graph"},
+                                {"profile": "atlas:tgrep"}):
+                    with self.subTest(scope="store", archived=archived, options=options):
+                        result = search.search(self.root, "meshneedle", include_archived=archived, **options)
+                        self.assertEqual(result.code, 0, result.payload)
+                        check(result.payload)
+            settings = mesh_recall.resolve_settings(self.root, "mesh")
+            for archived in (False, True):
+                for engine in (None, "grep", "bm25"):
+                    with self.subTest(scope="mesh", archived=archived, engine=engine):
+                        data, code = mesh_recall.federate(
+                            settings, "meshneedle", engine_override=engine, include_archived=archived)
+                        self.assertEqual(code, 0, data)
+                        check(data)
+                        raw_data, code = mesh_recall.federate(
+                            settings, "rawsentinel", engine_override=engine, include_archived=archived)
+                        self.assertEqual((code, raw_data["hits"]), (0, []))
+        self.assertEqual(excluded_reads, [])
+        for scope in ("store", "mesh"):
+            for archived in ([], ["--include-archived"]):
+                with self.subTest(cli=scope, archived=archived):
+                    code, data = atlas_json("recall", "run", "meshneedle", "--root", str(self.root), "--scope", scope, *archived)
+                    self.assertEqual(code, 0, data)
+                    check(data)
+
+    def test_directory_symlink_alias_paths_are_redacted_without_traversal(self):
+        write(self.root, "evidence/secret.md", page("Secret", body="rawsentinel", type_="raw"))
+        (self.root / "notes/linked").symlink_to(self.root / "evidence", target_is_directory=True)
+        write(self.root, "notes/rough.md", page("Ordinary rough", body="ordinary"))
+        write(self.root, "notes/hit.md", page(
+            "Cites notes/linked/secret.md", body="dirneedle notes/linked/secret.md `./linked/secret.md` and notes/rough.md\n",
+        ))
+        gate = RecallGate(self.root, {"notes/hit.md"}, set())
+        touched = []
+        real_lstat, real_stat = os.lstat, os.stat
+
+        def record(real):
+            def call(path, *args, **kwargs):
+                touched.append(os.fsdecode(path))
+                return real(path, *args, **kwargs)
+            return call
+
+        with patch.object(os, "lstat", record(real_lstat)), patch.object(os, "stat", record(real_stat)):
+            self.assertTrue(gate._raw_path_reference("notes/hit.md", "notes/linked/secret.md"))
+        self.assertIn(str(self.root / "notes/linked"), touched)
+        self.assertFalse([path for path in touched if Path(path).is_relative_to(self.root / "notes/linked/secret.md")])
+        driver = Mock(last_index=None)
+        driver.detect.return_value.available = True
+        driver.bm25_search.side_effect = lambda *a, **kw: [{"path": "notes/hit.md", "score": 1}]
+        with patch.object(search, "get_driver", return_value=driver), \
+                patch("atlas_cli.core.driver_overlay.get_driver", return_value=driver), \
+                patch.object(tgrep, "find_binary", return_value=fake_tgrep_dir(self.tmp) / "tgrep"):
+            for archived in (False, True):
+                for options in ({}, {"engine_override": "grep"}, {"engine_override": "bm25"},
+                                {"engine_override": "nanograph"}, {"profile": "atlas:scan"},
+                                {"profile": "atlas:ranked-graph"}, {"profile": "atlas:tgrep"}):
+                    with self.subTest(archived=archived, options=options):
+                        result = search.search(self.root, "dirneedle", include_archived=archived, **options)
+                        self.assertEqual(result.code, 0, result.payload)
+                        hit, = result.payload["hits"]
+                        self.assertNotIn("secret.md", json.dumps(result.payload))
+                        self.assertTrue(hit.get("title") or hit.get("snippet"))
+                        if hit.get("title"):
+                            self.assertEqual(hit["title"], "Cites [redacted]")
+                        if hit.get("snippet"):
+                            self.assertIn("[redacted]", hit["snippet"])
+                            self.assertIn("notes/rough.md", hit["snippet"])
+
+    def test_hard_link_aliases_of_template_payloads_are_never_recall_candidates(self):
+        member_id = "example.org/test-owner/reader"
+        member = make_store(self.tmp, "reader", atlas_id=member_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": member_id, "path": member.name},
+        ]}))
+        body = page("Payload alias", body="aliassentinel hidden evidence text\n")
+        os.link(write(self.root, "templates/payload.raw.blob", body), self.root / "notes/local-leak.md")
+        os.link(write(member, "templates/payload.raw.blob", body), self.root / "notes/member-leak.md")
+        write(self.root, "notes/visible.md", page("Visible", body="aliassentinel ordinary text\n"))
+        settings = mesh_recall.resolve_settings(self.root, "mesh")
+        for archived in (False, True):
+            for options in ({}, {"engine_override": "grep"}, {"engine_override": "bm25"},
+                            {"profile": "atlas:scan"}, {"profile": "atlas:ranked"}):
+                with self.subTest(scope="store", archived=archived, options=options):
+                    result = search.search(self.root, "aliassentinel", include_archived=archived, **options)
+                    self.assertEqual(result.code, 0, result.payload)
+                    self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/visible.md"])
+                    self.assertNotIn("hidden evidence", json.dumps(result.payload))
+            for engine in (None, "grep", "bm25"):
+                with self.subTest(scope="mesh", archived=archived, engine=engine):
+                    data, code = mesh_recall.federate(
+                        settings, "aliassentinel", engine_override=engine, include_archived=archived)
+                    self.assertEqual(code, 0, data)
+                    self.assertEqual(
+                        [(h["atlas_id"], h["path"]) for h in data["hits"]],
+                        [(self.schema["atlas_id"], "notes/visible.md")],
+                    )
+        for scope in ("store", "mesh"):
+            code, data = atlas_json("recall", "run", "aliassentinel", "--root", str(self.root), "--scope", scope)
+            self.assertEqual(code, 0, data)
+            self.assertEqual([h["path"] for h in data["hits"]], ["notes/visible.md"])
+
+    def test_tgrep_retry_recovers_after_a_query_killed_with_its_corpus(self):
+        import signal
+
+        alpha = [p for p in projection.project_store(self.root, self.schema)["pages"] if p.path == "notes/alpha.md"]
+        dest = tgrep.index_dir(self.root)
+        work = dest.with_name(f".{dest.name}-query")
+
+        def killed(binary, args, *, cwd, timeout):
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                tgrep.search(self.root, alpha, "alpha", 10, "fixture", binary=Path("tgrep"), runner=killed)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
+        self.assertTrue((work / "pages/notes/alpha.md").is_file())
+        self.assertTrue((work / ".lock").is_file())
+        calls = []
+
+        def run(binary, args, *, cwd, timeout):
+            calls.append(args[0])
+            self.assertEqual([p.relative_to(cwd).as_posix() for p in cwd.rglob("*.md")], ["notes/alpha.md"])
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        tgrep.search(self.root, alpha, "alpha", 10, "fixture", binary=Path("tgrep"), runner=run)
+        self.assertEqual(calls[-1], "search")
+        self.assertFalse(work.exists())
+        outside = write(self.tmp, "outside/keep.md", "kept")
+        work.mkdir()
+        (work / "pages").symlink_to(outside.parent, target_is_directory=True)
+        tgrep.search(self.root, alpha, "alpha", 10, "fixture", binary=Path("tgrep"), runner=run)
+        self.assertEqual(outside.read_text(), "kept")
+        self.assertFalse(work.exists())
 
     def test_policy_binding_recomputes_manifest_without_writing_on_recall_or_dry_run(self):
         root = self.root

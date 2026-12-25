@@ -393,6 +393,44 @@ class ReviewRegressions(TmpCase):
             (member_id, "notes/valid.md", "notes/alpha.md"),
         ])
 
+    def test_unmounted_atlas_uri_warnings_never_read_raw_evidence_aliases(self):
+        root = make_store(self.tmp, "store")
+
+        def uri(name: str) -> str:
+            return f"atlas://example.org/test-owner/{name}/notes/x.md"
+
+        blob = write(root, "notes/capture.raw.blob", f"evidence {uri('hard-blob')}\n")
+        os.link(blob, root / "notes/hard.md")
+        template = write(root, "templates/payload.raw.blob", f"evidence {uri('template-blob')}\n")
+        os.link(template, root / "notes/template.md")
+        envelope = write(root, "notes/capture.raw.md", f"evidence {uri('symlinked-envelope')}\n")
+        (root / "notes/alias.md").symlink_to(envelope)
+        typed = write(root, "notes/typed.md", page("Typed", body=f"evidence {uri('typed-raw')}\n", type_="raw"))
+        (root / "notes/typed-alias.md").symlink_to(typed)
+        write(root, "notes/ordinary.md", page("Ordinary", body=f"See {uri('ordinary')}.\n"))
+        evidence = {root / name for name in (
+            "notes/hard.md", "notes/template.md", "notes/alias.md", "notes/typed.md", "notes/typed-alias.md",
+        )}
+        opened = []
+        real_open = Path.open
+
+        def spy(path, mode="r", *args, **kwargs):
+            if path in evidence:
+                opened.append((path.name, mode))
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", spy):
+            issues = validate._unknown_atlas_uri_warnings(root)
+        self.assertEqual(
+            [(issue["path"], issue["msg"]) for issue in issues],
+            [("notes/ordinary.md", "atlas:// id not in atlas-mesh.json: example.org/test-owner/ordinary")],
+        )
+        self.assertTrue(all(mode == "rb" for _, mode in opened), opened)
+        self.assertFalse({"hard.md", "template.md", "alias.md"} & {name for name, _ in opened}, opened)
+        code, data = atlas_json("validate", "--root", str(root))
+        unmounted = [w["msg"] for w in data.get("warnings", []) if w.get("id") == "atlas_uri_unmounted"]
+        self.assertEqual(unmounted, ["atlas:// id not in atlas-mesh.json: example.org/test-owner/ordinary"], data)
+
     def test_external_angle_link(self):
         root = make_store(self.tmp)
         self.assertEqual(validate._check_internal_links(root, root / "notes/alpha.md", "[site](<https://example.org>)"), [])

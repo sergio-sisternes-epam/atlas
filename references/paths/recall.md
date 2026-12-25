@@ -60,7 +60,10 @@ Other paths (remember, work, landscape, an Autogenesis Run) may call `atlas reca
    python3 <atlas-skill>/scripts/atlas.py recall run "<query>" --root <root> --json
    ```
    **Eligibility.** Raw evidence and staging are never searched. Recall also hides
-   evidence paths in snippets, metadata and mesh titles. Relation previews resolve
+   evidence paths in snippets, metadata and mesh titles, including plain-text paths
+   into a permitted mesh member (classified with that member's raw rules) and any path
+   beneath a directory symlink (not traversed); a path that leaves the store into an
+   excluded or unmounted member is hidden unread. Relation previews resolve
    from the store root first, Markdown links from the page first; an excluded
    destination cannot fall back to another page. `--include-archived`
    adds closed JDex IDs and `XX.09 Archive/` content (archive folders are historical

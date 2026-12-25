@@ -85,13 +85,17 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
     """(device, inode) of every raw envelope and payload under ``roots``.
 
     Every directory a page walk could reach is inventoried, staging included;
-    only ``.git``, ``.atlas`` and symlinked directories are pruned.
+    only ``.git``, ``.atlas`` and symlinked directories are pruned. Raw file
+    names are inventoried by ``lstat`` first, so a hard link to an envelope or
+    payload is never opened; only a hard-linked page that matches no raw name
+    gets a bounded header read, once per inode.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
     from .recall_config import schema_version
     from .schema import load_schema
 
     ids: set[tuple[int, int]] = set()
+    linked: dict[tuple[int, int], tuple[Path, str]] = {}
     for root in roots:
         schema, _ = load_schema(root)
         version = schema_version(schema)
@@ -104,15 +108,20 @@ def _raw_inodes(roots: Iterable[Path]) -> set[tuple[int, int]]:
                     st = os.lstat(os.path.join(folder, name))
                 except OSError:
                     continue
-                if stat.S_ISREG(st.st_mode):
-                    if name.endswith((".raw.md", ".raw.blob")):
-                        ids.add((st.st_dev, st.st_ino))
-                    elif st.st_nlink > 1:
-                        try:
-                            if is_raw_type(read_header(Path(folder) / name, version)):
-                                ids.add((st.st_dev, st.st_ino))
-                        except (FrontmatterError, OSError, UnicodeError):
-                            continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if name.endswith((".raw.md", ".raw.blob")):
+                    ids.add((st.st_dev, st.st_ino))
+                elif st.st_nlink > 1:
+                    linked.setdefault((st.st_dev, st.st_ino), (Path(folder) / name, version))
+    for key, (path, version) in linked.items():
+        if key in ids:
+            continue
+        try:
+            if is_raw_type(read_header(path, version)):
+                ids.add(key)
+        except (FrontmatterError, OSError, UnicodeError):
+            continue
     return ids
 
 

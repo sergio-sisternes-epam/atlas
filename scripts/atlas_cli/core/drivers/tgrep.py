@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -268,6 +270,18 @@ def _meta(store: Path, dest: Path, rebuilt: bool, binary: Path) -> dict[str, Any
     return meta
 
 
+def _discard_stale_corpus(corpus: Path) -> None:
+    """Remove a private corpus an interrupted query left behind. A symlink is unlinked, never followed."""
+    try:
+        info = os.lstat(corpus)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(corpus)
+    else:
+        corpus.unlink()
+
+
 @contextmanager
 def _candidate_tree(store: Path, dest: Path, pages: dict[str, ProjectedPage]) -> Iterator[Path]:
     """Keep tgrep's source path stable for reuse and private to one search."""
@@ -278,6 +292,8 @@ def _candidate_tree(store: Path, dest: Path, pages: dict[str, ProjectedPage]) ->
         raise TgrepError("tgrep index busy")
     try:
         corpus = work / "pages"
+        # Only the lock holder reaches here, so leftovers belong to a dead query.
+        _discard_stale_corpus(corpus)
         corpus.mkdir(mode=0o700)
         try:
             for name, page in pages.items():

@@ -10,9 +10,11 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import posixpath
 import re
 import secrets
+import stat
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -782,6 +784,40 @@ def _publish_worktree_path(root: Path, mid: str) -> Path:
     return fallback
 
 
+def _private_publish_parent(parent: Path) -> None:
+    """Create, or reuse, the publish worktree parent only as this user's private directory.
+
+    Its name under the temporary directory is predictable, so an existing
+    entry must be a real directory (never a symlink) owned by the current
+    user with no group or other permission bits. A directory this call
+    creates is set to 0700 whatever the umask.
+    """
+    try:
+        os.mkdir(parent, 0o700)
+        created = True
+    except FileExistsError:
+        created = False
+    except OSError as e:
+        raise JdexCmdError(4, f"cannot create the publish worktree parent: {e}") from e
+    try:
+        fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        raise JdexCmdError(4, "publish worktree parent is not a private directory owned by this user") from e
+    try:
+        if created:
+            os.fchmod(fd, 0o700)
+        info = os.fstat(fd)
+        entry = os.lstat(parent)
+    except OSError as e:
+        raise JdexCmdError(4, f"publish worktree parent is unavailable: {e}") from e
+    finally:
+        os.close(fd)
+    mode = stat.S_IMODE(info.st_mode)
+    if (not stat.S_ISDIR(entry.st_mode) or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
+            or info.st_uid != os.getuid() or mode & 0o077 or mode & 0o700 != 0o700):
+        raise JdexCmdError(4, "publish worktree parent is not a private directory owned by this user")
+
+
 def _owned_publish_worktree_path(root: Path, mid: str, worktree: Path) -> bool:
     token = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
     try:
@@ -983,7 +1019,7 @@ def migrate_publish(receipt: str, root: str | None, local_only: bool, as_json: b
             raise JdexCmdError(4, "publish worktree must be outside the store")
         if wt.exists() or wt.is_symlink() or marker.exists() or marker.is_symlink():
             raise JdexCmdError(4, "publish worktree path is occupied")
-        wt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_publish_parent(wt.parent)
         with marker.open("x", encoding="utf-8") as stream:
             json.dump({"store": str(r.resolve()), "migration_id": mid, "worktree": str(wt)}, stream)
         try:

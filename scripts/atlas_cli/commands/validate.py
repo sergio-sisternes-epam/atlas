@@ -533,15 +533,38 @@ def _finding_in_focus(
     return True
 
 
+def _raw_evidence_page(root: Path, path: Path, version: str, captures) -> bool:
+    """True when ``path`` is raw evidence or an alias of it. Reads at most a bounded header.
+
+    A symlink or hard link to an envelope or payload is evidence by name or
+    inode; a ``type: raw`` header is evidence under any name. A header that
+    cannot be classified is not read further.
+    """
+    from ..core.frontmatter import is_raw_type, read_header
+    from ..core.paths import raw_alias
+
+    try:
+        if not path.is_file() or raw_alias(root, path, captures):
+            return True
+        return is_raw_type(read_header(path, version))
+    except (FrontmatterError, OSError, RuntimeError, UnicodeError, ValueError):
+        return True
+
+
 def _unknown_atlas_uri_warnings(root: Path) -> list[dict]:
+    from ..core.paths import store_raw_captures
+
     issues: list[dict] = []
     try:
         ids = known_ids(find_project_root(root))
     except MeshFileError:
         ids = set()
     seen: set[str] = set()
+    schema, _ = load_schema(root)
+    version = schema_version(schema) if schema else "1.0"
+    captures = store_raw_captures(root)
     for path in root.rglob("*.md"):
-        if path.name.endswith(".raw.md"):
+        if path.name.endswith(".raw.md") or _raw_evidence_page(root, path, version, captures):
             continue
         try:
             text = path.read_text(encoding="utf-8")

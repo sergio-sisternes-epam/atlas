@@ -33,6 +33,7 @@ from .paths import (
     raw_alias,
     rel,
     skipping_symlinks,
+    store_raw_captures,
     store_root,
 )
 from .recall_config import schema_version
@@ -91,6 +92,7 @@ def eligible_paths(
     root_r = root.resolve()
     staging_r = (root / staging).resolve()
     mesh = skipping_symlinks()
+    captures = store_raw_captures(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         try:
@@ -130,7 +132,7 @@ def eligible_paths(
                 target_parts = target.relative_to(root_r).parts
                 if any(part in skip for part in target_parts[:-1]):
                     continue
-            if path.is_file() and (not target.is_relative_to(root_r) or not raw_alias(root, path)):
+            if path.is_file() and (not target.is_relative_to(root_r) or not raw_alias(root, path, captures)):
                 out.append(path)
     return sorted(out)
 

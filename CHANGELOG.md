@@ -10,6 +10,14 @@
   trusted receipt signatures, store-specific access and bounded passage reads.
 - Recall excludes raw evidence before indexing or searching (FTS5, tgrep,
   scan and nanograph), including raw pages without the expected suffix.
+- Recall hides raw paths in hit titles and snippets, including plain-text
+  paths into permitted mesh members (`../reader/notes/page.md`) and paths
+  beneath a directory symlink. Hard links to raw payloads in `templates/` or a
+  permitted mesh member are never recall candidates. `atlas_uri_unmounted`
+  warnings and the optimiser inventory skip raw aliases and `type: raw` pages.
+- A tgrep query recovers a private corpus left by an interrupted query, and
+  `jdex migrate --publish` refuses a publish worktree parent that is not a
+  private (0700, non-symlink) directory of the current user.
 - SCHEMA 1.x pages keep legacy frontmatter parsing (`title: Retry: policy`
   stays a string); a YAML spelling of `type: raw` or `sensitivity: restricted`
   still classifies the page.

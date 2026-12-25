@@ -224,8 +224,31 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
-def raw_alias(root: Path, path: Path) -> bool:
-    """Symlink and hard-link spellings of raw files are not concepts."""
+def store_raw_captures(root: Path):
+    """Raw inode inventory for a store-scope walk of ``root``, built on first use.
+
+    Covers every directory of ``root`` (``templates`` and staging included)
+    and the raw captures of permitted mesh members, by ``lstat`` and bounded
+    header reads only. Excluded, unmounted and invalid members are never read.
+    """
+    from .xref import IncompleteScan, RawCaptures, members
+
+    def roots() -> list[Path]:
+        try:
+            others = [member_root for _, member_root in members(Path(root))]
+        except IncompleteScan:
+            others = []
+        return [Path(root), *others]
+
+    return RawCaptures(roots)
+
+
+def raw_alias(root: Path, path: Path, captures=None) -> bool:
+    """Symlink and hard-link spellings of raw files are not concepts.
+
+    ``captures`` (an ``xref.RawCaptures``) lets one walk share an inventory;
+    by default store scope inventories ``root`` and its permitted mesh members.
+    """
     if path.resolve().name.endswith((".raw.md", ".raw.blob")):
         return True
     info = path.stat()
@@ -233,13 +256,7 @@ def raw_alias(root: Path, path: Path) -> bool:
         mesh_alias = _MESH_RAW_ALIAS.get()
         if mesh_alias is not None:
             return mesh_alias(info)
-        from .raw import iter_raw_files
-
-        for group in iter_raw_files(root, check_type=False):
-            for name in group:
-                target = root / name
-                if not target.is_symlink() and target.samefile(path):
-                    return True
+        return (captures or store_raw_captures(root)).aliased_by(info)
     return False
 
 
@@ -297,6 +314,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
     found: list[Path] = []
     top = True
     mesh = skipping_symlinks()
+    captures = store_raw_captures(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if top:
@@ -315,7 +333,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             continue
         if _under_skip(root, path, staging_dir):
             continue
-        if path.name == SCHEMA_NAME or raw_alias(root, path):
+        if path.name == SCHEMA_NAME or raw_alias(root, path, captures):
             continue
         yield path
 
