@@ -1780,6 +1780,33 @@ def _set_registry_status(text: str, reg: jdex.Registry, target: jdex.JdexId, clo
     return _update_registry_entry(text, reg, target, {"status": "closed", "closed": f'"{closed}"'}, {"status": "closed", "closed": closed})
 
 
+def _close_registry(r: Path, reg_rel: str, new_text: str, ident: str, no_commit: bool, now: str | None) -> str | None:
+    """Write, gate and (optionally) commit a closed registry; restore registry and index on any failure."""
+    path = r / reg_rel
+    original = path.read_bytes()
+    index_tree = gitcmd.out(r, "write-tree")
+    head = gitcmd.head_commit(r)
+    try:
+        path.write_text(new_text, encoding="utf-8")
+        gitcmd.git(r, "add", "--", reg_rel)
+        # Same staged gate as partial archival through atlas mv.
+        code, critical = mvcmd._compile_exit(r, None, now)
+        if code != 0:
+            if any(f.get("code", f.get("id")) == "JDEX-LINK-UNRESOLVED" for f in critical):
+                raise JdexCmdError(3, "unresolved migration reference")
+            detail = "; ".join(f"{c.get('id')} {c.get('path')}: {c.get('msg')}" for c in critical[:3]) or f"compile exit {code}"
+            raise JdexCmdError(4, f"compile --migration-check failed on the staged result: {detail}")
+        if no_commit:
+            return None
+        gitcmd.git(r, "commit", "-q", "-m", f"atlas jdex archive: close {ident}")
+        return gitcmd.head_commit(r)
+    except BaseException:
+        if gitcmd.head_commit(r) == head:
+            path.write_bytes(original)
+            gitcmd.git(r, "restore", "--staged", f"--source={index_tree}", "--", reg_rel)
+        raise
+
+
 def archive(target: str | None, root: str | None, close_id: str | None, year: str | None, now: str | None, no_commit: bool, dry_run: bool, as_json: bool) -> int:
     """Two archival scopes: whole-ID closure (registry only) or partial archival into XX.09 Archive/YYYY/."""
     from ..core.schema_upgrade import acquire_store_lock, release_store_lock
@@ -1820,11 +1847,7 @@ def archive(target: str | None, root: str | None, close_id: str | None, year: st
                 dirty = [p for p in gitcmd.dirty_paths(r) if not p.startswith(mvcmd.IGNORED_DIRTY)]
                 if dirty:
                     raise JdexCmdError(5, "working tree is not clean")
-                (r / reg_rel).write_text(new_text, encoding="utf-8")
-                gitcmd.git(r, "add", "--", reg_rel)
-                if not no_commit:
-                    gitcmd.git(r, "commit", "-q", "-m", f"atlas jdex archive: close {ident.id}")
-                    payload["commit"] = gitcmd.head_commit(r)
+                payload["commit"] = _close_registry(r, reg_rel, new_text, ident.id, no_commit, now)
             _emit(payload, as_json, "archive")
             return 0
         assert target is not None

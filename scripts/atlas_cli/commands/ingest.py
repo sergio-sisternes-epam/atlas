@@ -321,8 +321,11 @@ def _run_admission(
             args += [flag, str(opts[key])]
     try:
         proc = subprocess.run(args, capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise IngestError(5, "ADM-INTERNAL", f"admission command failed to run: {e}") from e
+    except subprocess.TimeoutExpired:
+        # The exception text carries the full argv (including --source-uri credentials).
+        raise IngestError(5, "ADM-INTERNAL", "admission command timed out") from None
+    except OSError:
+        raise IngestError(5, "ADM-INTERNAL", "admission command failed to run") from None
     line = (proc.stdout.strip().splitlines() or [""])[-1]
     try:
         payload = json.loads(line) if line else {}

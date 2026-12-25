@@ -59,7 +59,8 @@ else:
         print(json.dumps({"stale": [{"path": p} for p in paths]}))
     elif command == "check-tree":
         reg = jdex.parse_registry_text(registry.read_text())
-        issues = jdex.builtin_check(registry.parents[2], reg, rows, registry.name, None)
+        root = next((p for p in registry.parents if (p / ".git").exists()), registry.parents[2])
+        issues = jdex.builtin_check(root, reg, rows, registry.name, None)
         print(json.dumps({"findings": [{"code": i["jd_code"], "severity": "error",
                                         "message": i["msg"], "path": i["path"]} for i in issues]}))
         sys.exit(int(bool(issues)))
