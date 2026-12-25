@@ -21,7 +21,10 @@ from .drivers import tgrep as tgrep_driver
 from .frontmatter import FrontmatterError, is_raw_type, read_header
 from .overlay import merge_overlays
 from .ignore_guard import is_warning
-from .paths import INGEST_WORKSPACE_PREFIX, SKIP_DIRS, has_symlink_component, join_under, regular_file, skipping_symlinks
+from .paths import (
+    INGEST_WORKSPACE_PREFIX, SKIP_DIRS, has_symlink_component, join_under, regular_file,
+    skipping_symlinks, store_raw_captures,
+)
 from .projection import ProjectedPage, ProjectionError, project_store
 from .provenance import local_targets
 from .recall_config import (
@@ -77,6 +80,8 @@ class RecallGate:
 
     @cached_property
     def raw_captures(self):
+        if not skipping_symlinks():
+            return store_raw_captures(self.root)
         from .xref import RawCaptures
 
         return RawCaptures(lambda: (

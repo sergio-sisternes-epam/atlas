@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from .capabilities import finding
+from .frontmatter import legacy_entries, split_fm
 from .raw import DEFERRED, HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_source, sha256_tag
 
 
@@ -40,18 +41,34 @@ class RawEdge:
     raw_item: dict[str, Any]
 
 
-def page_meta(path: Path) -> dict[str, Any]:
-    """Full YAML frontmatter of a Markdown page (nested selectors included)."""
+def page_meta(path: Path, version: str = "1.0") -> dict[str, Any]:
+    """Page frontmatter with nested provenance, including SCHEMA 1.x scalars."""
     text = path.read_text(encoding="utf-8", errors="replace")
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
     if end < 0:
         return {}
+    block = text[3:end].strip("\n")
     try:
-        meta = load_yaml(text[3:end])
+        meta = load_yaml(block)
     except yaml.YAMLError:
-        return {}
+        if version == "2.0":
+            return {}
+        # The legacy reader handles plain scalars with colons, but flattens
+        # selectors. Load the provenance field separately as nested YAML.
+        meta, _ = split_fm(text)
+        relations = "\n".join(
+            "\n".join(lines) for lines in legacy_entries(block)
+            if re.match(r"^ *relates_to\s*:", lines[0])
+        )
+        if relations:
+            try:
+                parsed = load_yaml(relations)
+            except yaml.YAMLError:
+                return {}
+            if isinstance(parsed, dict) and "relates_to" in parsed:
+                meta["relates_to"] = parsed["relates_to"]
     return meta if isinstance(meta, dict) else {}
 
 
@@ -301,6 +318,8 @@ def check_store(
     envelopes: dict[str, Envelope],
     store_key: str | None = None,
     verify_payloads: bool = False,
+    *,
+    page_schema_version: str = "1.0",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     """(critical, warnings, referenced envelope paths) for every raw edge in the store.
 
@@ -311,7 +330,7 @@ def check_store(
     referenced: set[str] = set()
     for page in pages:
         page_rel = page.resolve().relative_to(root.resolve()).as_posix()
-        meta = page_meta(page)
+        meta = page_meta(page, page_schema_version)
         if not meta:
             continue
         ranges: dict[str, list[tuple[int, int, int]]] = {}

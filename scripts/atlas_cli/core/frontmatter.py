@@ -286,16 +286,14 @@ def _legacy_header(text: str) -> dict:
     return out
 
 
-def _classifying_entries(text: str) -> list[dict]:
-    """YAML readings of the top-level entries that could set a classifying key."""
-    end = text.find("\n---", 3)
-    block = text[3:end].strip("\n") if end != -1 else ""
+def legacy_entries(block: str) -> list[list[str]]:
+    """Top-level legacy entries, with their nested lines and without document end markers."""
     entries: list[list[str]] = []
     base: int | None = None
     for line in block.splitlines():
         if re.fullmatch(r"\.\.\.(?:[ \t]+#.*)?[ \t]*", line):
             # A document end isn't a field. Only the closing --- ends v1
-            # frontmatter, so classify any following entries independently.
+            # frontmatter, so read any following entries independently.
             base = None
             continue
         body = line.lstrip(" ")
@@ -308,8 +306,15 @@ def _classifying_entries(text: str) -> list[dict]:
             entries[-1].append(line)
         else:
             entries.append([line])
+    return entries
+
+
+def _classifying_entries(text: str) -> list[dict]:
+    """YAML readings of the top-level entries that could set a classifying key."""
+    end = text.find("\n---", 3)
+    block = text[3:end].strip("\n") if end != -1 else ""
     views: list[dict] = []
-    for lines in entries:
+    for lines in legacy_entries(block):
         entry = "\n".join(lines)
         if ":" in entry:
             key = lines[0].split(":", 1)[0].strip()

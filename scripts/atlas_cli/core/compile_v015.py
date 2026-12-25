@@ -192,7 +192,10 @@ def run(
 
     # Provenance selectors (step 4) + orphans
     pages = list(iter_concept_md(root, staging))
-    crit, warn, referenced = provenance.check_store(root, pages, report.envelopes, store_key, verify_payloads=verify_payloads)
+    crit, warn, referenced = provenance.check_store(
+        root, pages, report.envelopes, store_key, verify_payloads=verify_payloads,
+        page_schema_version=schema_version(schema),
+    )
     res.critical.extend(crit)
     res.warnings.extend(warn)
     for rel in sorted(report.envelopes):

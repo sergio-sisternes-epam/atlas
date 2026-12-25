@@ -35,6 +35,7 @@ from ..core.compile_v015 import mesh_context
 from ..core.deployment import deployment, trusted_command
 from ..core.overlay import merge_overlays
 from ..core.paths import INGEST_WORKSPACE_PREFIX, has_symlink_component, iter_concept_md, join_under, raw_alias, regular_file, store_root
+from ..core.recall_config import schema_version
 from ..core.schema import compute_stamp_shape, contract_filename, load_schema, staging_dir_name
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
@@ -135,11 +136,14 @@ def _graph_gate(root: Path, schema: dict[str, Any], chain: dict[str, str]) -> No
     from . import validate
 
     store = schema["atlas_id"]
+    version = schema_version(schema)
     report = raw.validate_store(root, schema, verify_payloads=True, store_key=store)
     problems = list(report.critical)
     if not problems:
         pages = list(iter_concept_md(root, staging_dir_name(schema)))
-        problems, _, referenced = provenance.check_store(root, pages, report.envelopes, store, verify_payloads=True)
+        problems, _, referenced = provenance.check_store(
+            root, pages, report.envelopes, store, verify_payloads=True, page_schema_version=version,
+        )
         if set(report.envelopes) - referenced or any(f["id"] == "RAW-ORPHAN" for f in report.warnings):
             raise IngestError(4, "RAW-ORPHAN", "an orphan cannot be handed to the publisher")
     if problems:
@@ -149,7 +153,7 @@ def _graph_gate(root: Path, schema: dict[str, Any], chain: dict[str, str]) -> No
         ("gist", {"gist"}, "derived_from", "memory"),
         ("schema", {"schema"}, "related", "gist"),
     ):
-        meta = provenance.page_meta(root / chain[key])
+        meta = provenance.page_meta(root / chain[key], version)
         if meta.get("type") not in kinds or not _has_edge(meta, edge, chain[target]):
             raise IngestError(4, "page_contract", f"incomplete {key} layer")
     output = io.StringIO()
@@ -207,7 +211,7 @@ def append_derived_from(page: Path, target_rel: str, target_hash: str) -> bool:
 
 
 def _chain(root: Path, env: raw.Envelope, link: str | None, staging: str,
-           progress: Callable[[str], None]) -> tuple[dict[str, str], bool, list[str]]:
+           progress: Callable[[str], None], *, version: str) -> tuple[dict[str, str], bool, list[str]]:
     from .validate import GIST_PARENT_TYPES
 
     changed = []
@@ -223,7 +227,7 @@ def _chain(root: Path, env: raw.Envelope, link: str | None, staging: str,
             out.write("---\n" + yaml.safe_dump(meta, sort_keys=False) + "---\n\n" + prose + "\n")
         changed.append(path)
 
-    pages = {p.relative_to(root).as_posix(): provenance.page_meta(p) for p in iter_concept_md(root, staging)
+    pages = {p.relative_to(root).as_posix(): provenance.page_meta(p, version) for p in iter_concept_md(root, staging)
              if not p.is_symlink() and not p.is_relative_to(root / staging)}
     memory = link or next((p for p, m in pages.items()
                           if m.get("type") in GIST_PARENT_TYPES and _has_edge(m, "derived_from", env.path)), None)
@@ -472,6 +476,7 @@ def run(
 def _run(r: Path, source: str | None, **o: Any) -> int:
     as_json = o["as_json"]
     schema = _preflight(r)
+    version = schema_version(schema)
     staging = Path(staging_dir_name(schema))
     if staging.is_absolute() or not staging.parts or ".." in staging.parts or staging.parts[0] in (".git", ".atlas"):
         raise IngestError(3, "schema_contract", "invalid configured staging directory")
@@ -494,7 +499,8 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
         from .validate import GIST_PARENT_TYPES
 
         if (link_path.suffix != ".md" or Path(canonical).is_relative_to(staging)
-                or raw_alias(r, link_path) or provenance.page_meta(link_path).get("type") not in GIST_PARENT_TYPES):
+                or raw_alias(r, link_path)
+                or provenance.page_meta(link_path, version).get("type") not in GIST_PARENT_TYPES):
             raise IngestError(2, "usage", "--link must be a memory page outside staging")
         if gitcmd.out(r, "--literal-pathspecs", "ls-files", "-u", "--", canonical):
             raise IngestError(3, "dirty", "--link has unresolved index conflicts")
@@ -710,7 +716,7 @@ def _run(r: Path, source: str | None, **o: Any) -> int:
                     with path.open("xb") as out:
                         out.write(rewritten if rel == env_rel else _safe_bundle_file(capture, rel).read_bytes())
             progress("raw")
-            chain, linked, changed = _chain(candidate, env, o["link"], str(staging), progress)
+            chain, linked, changed = _chain(candidate, env, o["link"], str(staging), progress, version=version)
             paths = list(dict.fromkeys([*destinations, *changed, *chain.values()]))
             if paths:
                 gitcmd.git(candidate, "add", "-f", "--", *paths)

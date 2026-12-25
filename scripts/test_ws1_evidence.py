@@ -28,6 +28,40 @@ class EvidenceTrust(TmpCase):
         write(self.tmp, "config/atlas/deployment.json", json.dumps({**self.config, **settings}))
         return {"XDG_CONFIG_HOME": str(self.tmp / "config")}
 
+    def test_legacy_colon_title_keeps_provenance_hashes_and_selectors(self):
+        cap = synthetic_capture(self.root, "notes", "legacy", b"line one\nline two\n")
+        rel = "notes/derived.md"
+        path = self.root / rel
+        selector = {
+            "representation": "verbatim", "line_start": 2, "line_end": 2,
+            "quote_hash": raw.sha256_tag(b"line two\n"),
+        }
+        write(self.root, "notes/index.md", "# Notes\n\n- [Alpha](alpha.md)\n- [Derived](derived.md)\n")
+        for title, marker in (("Retry: policy", ""), ("Demo: plain", "... # end\n")):
+            with self.subTest(title=title, marker=marker):
+                derived_page(self.root, rel, cap["envelope"], cap["content_hash"], selector, title)
+                valid = path.read_text(encoding="utf-8").replace("relates_to:", marker + "relates_to:")
+                path.write_text(valid, encoding="utf-8")
+                code, data = atlas_json("evidence", "show", rel, "--edge", "1", "--max-tokens", "10", "--root", str(self.root))
+                self.assertEqual(code, 0, data)
+                self.assertEqual(data["target_hash"], cap["content_hash"])
+                self.assertEqual((data["selector"]["line_start"], data["selector"]["line_end"], data["text"]),
+                                 (2, 2, "line two\n"))
+                code, data = atlas_json("compile", "--root", str(self.root), "--dry-run")
+                self.assertEqual(code, 0, data)
+                self.assertNotIn("RAW-ORPHAN", [f["id"] for f in data["warnings"]])
+
+                for broken, message in (
+                    (valid.replace(cap["content_hash"], raw.sha256_tag(b"other")), "target_hash does not match"),
+                    (valid.replace("line_end: 2", "line_end: 3"), "line_end 3 > line count 2"),
+                    (valid.replace(selector["quote_hash"], raw.sha256_tag(b"other")), "quote_hash does not match"),
+                ):
+                    path.write_text(broken, encoding="utf-8")
+                    code, data = atlas_json("compile", "--root", str(self.root), "--dry-run")
+                    self.assertNotEqual(code, 0, data)
+                    self.assertTrue(any(f["id"] == "SELECTOR-INVALID" and f["path"] == rel and message in f["msg"]
+                                        for f in data["critical"]), data)
+
     def test_authorisation_is_bound_to_principal_and_signed_store(self):
         cap = synthetic_capture(self.root, "notes", "private", b"sensitive\n", sensitivity="restricted")
         derived_page(self.root, "notes/derived.md", cap["envelope"], cap["content_hash"])

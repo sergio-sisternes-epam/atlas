@@ -7,6 +7,7 @@ import re
 import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import yaml
@@ -142,18 +143,21 @@ def _raw_inodes(roots: Iterable[Path], *, include_typed: bool) -> set[tuple[int,
 class RawCaptures:
     """Evidence inodes under some store roots, inventoried once on first use."""
 
-    def __init__(self, roots: Callable[[], Iterable[Path]], *, include_typed: bool = True):
+    def __init__(self, roots: Callable[[], Iterable[Path] | None], *, include_typed: bool = True):
         self._roots = roots
         self._include_typed = include_typed
-        self._ids: set[tuple[int, int]] | None = None
+
+    @cached_property
+    def _ids(self) -> set[tuple[int, int]] | None:
+        roots = self._roots()
+        return None if roots is None else _raw_inodes(roots, include_typed=self._include_typed)
 
     def aliased_by(self, st: os.stat_result) -> bool:
-        """True when ``st`` is a hard link to one of the raw captures."""
+        """True for hard links to evidence or hard links we cannot verify."""
         if st.st_nlink < 2:
             return False
-        if self._ids is None:
-            self._ids = _raw_inodes(self._roots(), include_typed=self._include_typed)
-        return (st.st_dev, st.st_ino) in self._ids
+        ids = self._ids
+        return ids is None or (st.st_dev, st.st_ino) in ids
 
 
 def refs_in(

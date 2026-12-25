@@ -228,17 +228,17 @@ def store_raw_captures(root: Path, *, include_typed: bool = True):
     """Raw inode inventory for a store-scope walk of ``root``, built on first use.
 
     Covers raw captures and admission receipts in ``root`` and permitted mesh
-    members, by ``lstat`` and, when ``include_typed``, bounded header reads.
-    Excluded, unmounted and invalid members are never read.
+    members. If discovery fails, hard links cannot be proven safe. Excluded,
+    unmounted and invalid members are never read.
     """
     from .xref import IncompleteScan, RawCaptures, members
 
-    def roots() -> list[Path]:
+    def roots() -> list[Path] | None:
         try:
-            others = [member_root for _, member_root in members(Path(root))]
-        except IncompleteScan:
-            others = []
-        return [Path(root), *others]
+            return [Path(root), *(member_root for _, member_root in members(Path(root)))]
+        except IncompleteScan as e:
+            print(f"warning: {e}; excluding unverified hard links", file=sys.stderr)
+            return None
 
     return RawCaptures(roots, include_typed=include_typed)
 

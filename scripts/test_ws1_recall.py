@@ -766,6 +766,43 @@ ordinaryneedle [source](notes/naming.md), then ../notes/naming.md, ./naming.md,
             self.assertEqual(code, 0, data)
             self.assertEqual([h["path"] for h in data["hits"]], ["notes/visible.md"])
 
+    def test_failed_mesh_discovery_excludes_unverified_hard_links_from_store_recall(self):
+        ordinary = write(self.root, "notes/ordinary.md", page("Ordinary", body="ordinaryneedle\n"))
+        (self.root / "templates").mkdir(exist_ok=True)
+        os.link(ordinary, self.root / "templates/ordinary.txt")
+        result = search.search(self.root, "ordinaryneedle")
+        self.assertEqual(result.code, 0, result.payload)
+        self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/ordinary.md"])
+
+        member_id = "example.org/test-owner/reader"
+        member = make_store(self.tmp, "reader", atlas_id=member_id)
+        listing = write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": self.schema["atlas_id"], "path": self.root.name},
+            {"id": member_id, "path": member.name},
+        ]}))
+        payload = write(member, "templates/payload.raw.blob", page("Payload", body="aliasneedle hidden evidence\n"))
+        alias = self.root / "notes/payload.md"
+        os.link(payload, alias)
+        write(self.root, "notes/visible.md", page("Visible", body="aliasneedle ordinary text cites notes/payload.md\n"))
+        result = search.search(self.root, "aliasneedle")
+        self.assertEqual(result.code, 0, result.payload)
+        self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/visible.md"])
+
+        listing.write_text("{", encoding="utf-8")
+        original = Path.open
+
+        def guarded(path, *args, **kwargs):
+            self.assertNotIn(path, (payload, alias))
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", guarded):
+            for engine in ("grep", "bm25"):
+                with self.subTest(engine=engine):
+                    result = search.search(self.root, "aliasneedle", engine_override=engine)
+                    self.assertEqual(result.code, 0, result.payload)
+                    self.assertEqual([h["path"] for h in result.payload["hits"]], ["notes/visible.md"])
+                    self.assertNotIn("notes/payload.md", json.dumps(result.payload))
+
     def test_receipt_hard_links_are_excluded_before_page_reads(self):
         member_id = "example.org/test-owner/reader"
         member = make_store(self.tmp, "reader", atlas_id=member_id)

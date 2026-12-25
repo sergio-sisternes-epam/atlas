@@ -26,6 +26,7 @@ from ..core import fleet_policy as policy, gitcmd, markdown_links, provenance, r
 from ..core.capabilities import effective
 from ..core.frontmatter import WIKILINK
 from ..core.paths import has_symlink_component, raw_alias, store_raw_captures, store_root
+from ..core.recall_config import schema_version
 from ..core.schema import load_schema, staging_dir_name
 
 RESERVED = frozenset({"CONTRACT.json", "SCHEMA.json", "index.md", "log.md", "atlas-mesh.json", ".gitattributes", ".gitignore"})
@@ -393,8 +394,9 @@ def plan_move(
     envelopes = {f for f in moved if f.endswith(".raw.md")}
     if envelopes and reason != "jdex-migration":
         consumers: dict[str, set[str]] = {}
+        version = schema_version(schema)
         for page in pages:
-            for edge in provenance.raw_edges(root, page, provenance.page_meta(root / page)):
+            for edge in provenance.raw_edges(root, page, provenance.page_meta(root / page, version)):
                 if edge.resolved in envelopes:
                     consumers.setdefault(edge.resolved, set()).add(page)
         for capture, references in consumers.items():

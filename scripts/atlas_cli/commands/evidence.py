@@ -22,6 +22,7 @@ from ..core import eligibility, gitcmd, provenance, raw, receipts
 from ..core.capabilities import effective, finding, validate
 from ..core.deployment import deployment
 from ..core.paths import regular_file, store_root
+from ..core.recall_config import schema_version
 from ..core.schema import load_schema, staging_dir_name
 
 HARD_MAX_ENV = "ATLAS_EVIDENCE_HARD_MAX_TOKENS"
@@ -185,7 +186,7 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
     allowed, _ = eligibility.allowed_paths(manifest, include_archived=True)
     if page_rel not in allowed:
         raise EvidenceError(3, f"page {page_rel} is not eligible for recall")
-    meta = provenance.page_meta(r / page_rel)
+    meta = provenance.page_meta(r / page_rel, schema_version(schema))
     edges = provenance.raw_edges(r, page_rel, meta)
     if n > len(edges):
         raise EvidenceError(2, f"edge {n} out of range ({len(edges)} raw derived_from edges)")
@@ -290,9 +291,10 @@ def backlinks(r: Path, target: str) -> list[dict[str, Any]]:
         raise EvidenceError(2, error or "missing contract")
     out: list[dict[str, Any]] = []
     target_hash = raw.read_envelope(r, target).content_hash
+    version = schema_version(schema)
     for page in iter_concept_md(r, staging_dir_name(schema)):
         prel = relpath(r, page)
-        meta = provenance.page_meta(page)
+        meta = provenance.page_meta(page, version)
         for e in provenance.raw_edges(r, prel, meta):
             if e.resolved == target:
                 out.append({"page": prel, "edge": e.ordinal, "target_hash_ok": bool(e.target_hash and e.target_hash == target_hash)})
@@ -420,7 +422,7 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
 
     crit, warn, _ = provenance.check_store(
         r, list(iter_concept_md(r, staging_dir_name(schema))), report.envelopes,
-        store_key, verify_payloads=verify_payloads,
+        store_key, verify_payloads=verify_payloads, page_schema_version=schema_version(schema),
     )
     critical = list(report.critical) + crit
     warnings = list(report.warnings) + warn
