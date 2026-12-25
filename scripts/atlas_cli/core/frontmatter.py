@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .paths import is_symlink_entry, note_skipped_symlink, skipping_symlinks
 
@@ -218,29 +218,62 @@ def _safe_yaml(block: str) -> Any:
         raise FrontmatterError(f"invalid YAML frontmatter: {e}") from e
 
 
+def _header_line(stream: BinaryIO, limit: int, first: bytes = b"") -> bytes:
+    line = bytearray(first)
+    while len(line) < limit and not line.endswith((b"\n", b"\r")):
+        byte = stream.read(1)
+        if not byte:
+            break
+        line.extend(byte)
+    return bytes(line)
+
+
 def read_header(path: Path, schema_version: str = "1.0") -> dict:
     """Classify a candidate without buffering bytes beyond the closing delimiter."""
     if skipping_symlinks() and is_symlink_entry(path):
         note_skipped_symlink(path, "page")
         raise OSError(f"mesh scope skipped symlink page: {path}")
     with path.open("rb", buffering=0) as stream:
-        first = stream.readline(5)
-        if not first.startswith(b"---"):
+        marker = stream.read(3)
+        if marker != b"---":
             return {}
-        if first not in (b"---\n", b"---\r\n"):
+        ending = stream.read(1)
+        if ending not in (b"\n", b"\r"):
             raise FrontmatterError("invalid frontmatter delimiter")
-        data = bytearray(first)
-        while len(data) <= MAX_FRONTMATTER_BYTES + len(first):
-            line = stream.readline(MAX_FRONTMATTER_BYTES + len(first) + 5 - len(data))
+        data = bytearray(marker + ending)
+        start = len(data)
+        while len(data) <= MAX_FRONTMATTER_BYTES + start:
+            # Consume the optional LF of the previous CR, charging it to
+            # that line rather than treating it as another newline.
+            first = b""
+            if data.endswith(b"\r"):
+                first = stream.read(1)
+                if first == b"\n":
+                    if len(data) == start:
+                        start += 1
+                    data.extend(first)
+                    first = b""
+            remaining = MAX_FRONTMATTER_BYTES + start - len(data)
+            if remaining < 0:
+                raise FrontmatterError("frontmatter exceeds size limit")
+            line = _header_line(stream, remaining + 5, first)
             if not line:
                 raise FrontmatterError("unterminated frontmatter")
             data.extend(line)
             if line.rstrip(b"\r\n") == b"---":
+                if line.endswith(b"\r"):
+                    # Distinguish CRLF from CR with one byte of lookahead.
+                    # Leave the stream at the end of the delimiter in either case.
+                    following = stream.read(1)
+                    if following == b"\n":
+                        data.extend(following)
+                    elif following:
+                        stream.seek(-1, 1)
                 break
         else:
             raise FrontmatterError("frontmatter exceeds size limit")
     try:
-        text = data.decode("utf-8").replace("\r\n", "\n")
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as e:
         raise FrontmatterError("invalid UTF-8 in frontmatter") from e
     if str(schema_version).strip() == "2.0":

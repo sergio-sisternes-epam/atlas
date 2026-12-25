@@ -388,11 +388,11 @@ def _discover_lexically(root: Path) -> Mesh:
         listing = _listing(directory)
         if not _strict_listing(listing):
             continue
-        found_listing = True
         try:
             doc = meshfile.load(directory, required=True)
         except (ValueError, OSError, RecursionError) as e:
             raise MeshScopeError(f"{listing}: {e}") from e
+        found_listing |= bool(doc["stores"])
         if directory == start or any(
             _lexically_at(_row_root(directory, row, i), start)
             for i, row in enumerate(doc["stores"])
@@ -409,7 +409,7 @@ def discover(root: Path | str, *, strict: bool = False, lexical_only: bool = Fal
     A symlinked ``atlas-mesh.json`` is not followed (discovery fails closed).
     The file is project-level: it is read once here, and a pinned member does
     not read it again. ``lexical_only`` never resolves the root or candidate
-    member rows and fails closed if an ancestor listing has no lexical match.
+    member rows and fails closed if nonempty ancestor listings have no lexical match.
     """
     root = Path(root).expanduser()
     if lexical_only:
