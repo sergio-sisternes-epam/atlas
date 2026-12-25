@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .capabilities import validate as validate_capabilities
 from .jsonutil import StrictJsonError, load_strict
 from .overlay import (
     SCHEMA_D,
@@ -53,6 +54,7 @@ KNOWN_ROOT_KEYS = frozenset(
         "presets",
         "memory",
         "atlas_release",
+        "capabilities",
     }
 )
 COMPAT_ID = "atlas-compat-v1"
@@ -199,6 +201,13 @@ def preview(root: Path) -> dict[str, Any]:
     overlay = _compat_overlay(schema)
     target = _target_schema(schema)
     v2_errs = validate_store_v2(target) if not unknown else []
+    if not unknown:
+        contract_path, _ = find_contract_path(root)
+        contract_name = contract_path.name if contract_path is not None else "CONTRACT.json"
+        v2_errs.extend(
+            f"{finding['id']}: {finding['msg']}"
+            for finding in validate_capabilities(target, contract_name, run_json_schema=False)
+        )
     if not unknown and not v2_errs:
         # Installed overlays must also hold under 2.0 rules, or compile fails after upgrade.
         merged, critical, _ = merge_overlays(target, root)
