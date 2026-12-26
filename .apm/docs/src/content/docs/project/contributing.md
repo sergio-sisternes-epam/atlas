@@ -61,6 +61,94 @@ requests from branches of this repository, pushes to `main`, workflow calls
 and manual dispatches from `main`; they are skipped for pull requests from
 forks.
 
+The separate **Rust CLI CI** workflow (`.github/workflows/rust-ci.yml`) runs
+on every pull request and push to `main` with `contents: read`:
+
+| Job | What it proves |
+| --- | --- |
+| Rust fmt | `cargo fmt --all -- --check`. |
+| Rust clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings`. |
+| Rust minimum version | `cargo check --workspace --all-targets --locked` with the toolchain named by `rust-version` in `rust/Cargo.toml`. |
+| Rust tests | `cargo test --workspace --locked`. |
+| Rust build (*target*) | Each release target (Linux musl x86_64/aarch64 via `cargo zigbuild`, macOS aarch64, Windows x86_64): a `--release --locked` build, clippy with `-D warnings` on the native macOS and Windows runners, and `atlas-rs --version` where the binary runs. |
+| Python-vs-Rust parity | A release build reports the manifest version, then `scripts/test_rust_parity.py` runs with `ATLAS_REQUIRE_RUST_PARITY=1`, so a missing binary fails instead of skipping. |
+
+## The native Rust CLI
+
+`rust/` holds `atlas-rs`, an experimental native port of the Python CLI.
+`rust/README.md` covers the crate in detail and `rust/PARITY.md` tracks the
+status of every command. The Python CLI stays the default; see
+[Install](/atlas/getting-started/install/#optional-the-experimental-native-cli)
+for the engine selector.
+
+### Build and test
+
+```bash
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace
+cargo build --manifest-path rust/Cargo.toml --release
+```
+
+The crate version in `rust/Cargo.toml` is a release surface:
+`scripts/release_readiness.py` fails unless it equals the package version.
+
+### Parity suite
+
+`scripts/test_rust_parity.py` runs `python3 scripts/atlas.py` and the binary
+one after the other, each on a freshly restored, identical copy of the same
+fixture store, and
+asserts the same exit code, the same stdout (parsed JSON for `--json`), the
+same stderr and the same resulting file tree. Before comparing it replaces
+the program name and the temporary root path, and it ignores a short,
+documented list of volatile values such as generation timestamps. It also
+tests the engine selector itself.
+
+```bash
+python3 scripts/test_rust_parity.py --list                       # every case id
+ATLAS_PARITY_ONLY=recall,index python3 scripts/test_rust_parity.py -v
+ATLAS_REQUIRE_RUST_PARITY=1 python3 -m pytest scripts/test_rust_parity.py -v
+```
+
+| Setting | Effect |
+| --- | --- |
+| `ATLAS_RUST_BIN` | Binary under test. Default: the release build, then the debug build, then the package version's cache, then `atlas-rs` on `PATH` if its version matches. |
+| `ATLAS_PARITY_ONLY` | Comma-separated substrings; only case ids that contain one of them run. |
+| `ATLAS_REQUIRE_RUST_PARITY=1` | Fail, rather than skip, when no binary is found. |
+| `--python-smoke` | Run only the Python side of every case, to check the fixtures and case table without a binary. |
+
+Without a binary the parity cases skip, so `scripts/run_tests.py` stays green
+on machines without a Rust toolchain. To add a case, add a row to the case
+tables: a case id, a setup (fixture store) name, the arguments, and any
+stderr or environment options.
+
+### Release workflow and artefacts
+
+The **Release atlas-rs** workflow (`.github/workflows/rust-release.yml`) runs
+on `v*` and `rust-v*` tags, or by manual dispatch with a tag. It refuses a tag
+whose version differs from `rust/Cargo.toml`, then builds four targets:
+
+| Target | Runner | Archive |
+| --- | --- | --- |
+| `x86_64-unknown-linux-musl` | Linux, `cargo zigbuild` | `.tar.gz` |
+| `aarch64-unknown-linux-musl` | Linux, `cargo zigbuild` | `.tar.gz` |
+| `aarch64-apple-darwin` | macOS (Apple silicon) | `.tar.gz` |
+| `x86_64-pc-windows-msvc` | Windows | `.zip` |
+
+The Linux binaries are static. `cargo-zigbuild` and the Zig toolchain it uses
+to cross-compile the bundled SQLite C code come from hash-pinned wheels in
+`scripts/requirements-rust-release.txt`. Each archive holds the binary,
+`LICENSE` and `NOTICE`.
+
+The publish job writes `SHA256SUMS` and `binary-manifest.json`, creates a
+build-provenance attestation for every archive and the manifest, and uploads
+them to the GitHub Release: to the release that the main release workflow
+creates for a `v*` tag, or to a new pre-release for a `rust-v*` tag. Only the
+publish job has `contents: write`, `id-token: write` and
+`attestations: write`; every other job has `contents: read`. Every
+third-party action is pinned to a full commit SHA.
+`scripts/install_rust_binary.py` downloads and verifies these artefacts.
+
 ## The documentation site
 
 This site is an [Astro](https://astro.build/) +
@@ -205,4 +293,7 @@ Release checklist for the documentation site:
 `.apm/docs/src/lib/versioning.mjs`, `.apm/docs/scripts/build-snapshots.mjs`,
 `.apm/docs/scripts/checks.test.mjs`, `.apm/docs/src/components/DraftNotice.astro`,
 `apm.yml`, `scripts/test_ci_activation.py`,
-`scripts/test_vally_evals.py`
+`scripts/test_vally_evals.py`, `.github/workflows/rust-ci.yml`,
+`.github/workflows/rust-release.yml`, `scripts/test_rust_parity.py`,
+`scripts/install_rust_binary.py`, `scripts/requirements-rust-release.txt`,
+`scripts/release_readiness.py`, `rust/README.md`, `rust/PARITY.md`

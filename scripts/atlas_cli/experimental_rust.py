@@ -1,0 +1,1184 @@
+"""Experimental engine selector: run the native ``atlas-rs`` binary instead of, or beside, Python.
+
+Python stays the default CLI. The launchers (``scripts/atlas.py`` and
+``python3 -m atlas_cli``) import this module only when ``ATLAS_CLI_ENGINE`` or
+``ATLAS_EXPERIMENTAL_RUST`` is set, so the default path costs one environment
+lookup.
+
+Engines:
+
+``python`` (default)
+    :func:`dispatch` returns ``None`` and the caller runs the Click CLI.
+``rust`` (also ``ATLAS_EXPERIMENTAL_RUST=1|true|rust``)
+    Resolve the binary (``ATLAS_RUST_BIN``, ``rust/target/release/atlas-rs``,
+    ``rust/target/debug/atlas-rs``, the versioned user cache, or a matching
+    ``atlas-rs`` on ``PATH``) and hand the
+    process over to it: argv, stdin, stdout, stderr and the exit code are
+    forwarded unchanged. No binary: a message on stderr and exit 2.
+``parallel`` (also ``ATLAS_EXPERIMENTAL_RUST=parallel``)
+    Run the Python CLI and the binary concurrently. Python's stdout, stderr
+    and exit code are the result. One JSON parity report goes to stderr as a
+    single ``atlas-parity: {...}`` line, or is appended to
+    ``ATLAS_PARALLEL_DIFF_LOG`` (JSON Lines) when that is set, leaving stderr
+    exactly Python's.
+    Click-version-specific usage-error punctuation is normalised in the
+    comparison, but not in the forwarded output.
+
+Parallel mode never lets both engines mutate the same tree. The command line is
+parsed with the Python CLI's own Click definitions (``resilient_parsing``) and
+classified:
+
+* read-only commands run both engines on the same tree;
+* mutating commands run Rust against a temporary copy of the isolation root
+  (the outermost of the target store, its ``atlas-mesh.json`` project and its
+  git work tree), with ``--root``/``--cwd`` rewritten into the copy, absolute
+  in-store paths (``mount --target``, ``migrate --into``) and
+  ``ATLAS_INDEX_ROOT`` rebased into it, git discovery stopped at it, git
+  hooks (``.git/hooks`` and any ``core.hooksPath``) and ``core.fsmonitor``
+  disabled for the Rust run, and output directories (``--out``,
+  ``--staging``) and the fleet-policy freshness state redirected; the
+  resulting file trees are compared as well as the outputs (a hook that
+  changes what Python commits therefore shows up as a divergence);
+* commands with effects outside any copyable tree (remote pushes, the user's
+  credential configuration, including ``auth status``, external admission
+  services) or whose isolation cannot be established (for example a symbolic
+  link, a repository-local git variable such as ``GIT_DIR``, a copied
+  repository's ``core.worktree``, an ``ATLAS_INDEX_ROOT`` or a ``--into``
+  that leads out of the copy) run Python only and report
+  ``"rust": "skipped (mutating command, store not isolatable)"``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from . import __version__
+from .rust_binary import BINARY_NAME, cache_dir, native_binary_name
+
+ENGINE_ENV = "ATLAS_CLI_ENGINE"
+EXPERIMENTAL_ENV = "ATLAS_EXPERIMENTAL_RUST"
+BIN_ENV = "ATLAS_RUST_BIN"
+DIFF_LOG_ENV = "ATLAS_PARALLEL_DIFF_LOG"
+SELECTOR_ENVS = (ENGINE_ENV, EXPERIMENTAL_ENV)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REPORT_PREFIX = "atlas-parity: "
+REPORT_VERSION = 1
+BUILD_HINT = "cargo build --manifest-path rust/Cargo.toml --release"
+INSTALL_HINT = f"python3 scripts/install_rust_binary.py --version {__version__}"
+
+SKIPPED_NOT_ISOLATABLE = "skipped (mutating command, store not isolatable)"
+
+# Copy budget for isolating a mutating command (files and bytes, .git included).
+MAX_COPY_FILES = 20000
+MAX_COPY_BYTES = 512 * 1024 * 1024
+MAX_REPORTED_PATHS = 50
+MAX_NORMALISED_FILE_BYTES = 8 * 1024 * 1024
+
+
+class EngineSelectionError(ValueError):
+    """An engine variable holds a value this launcher does not understand."""
+
+
+class BinaryVersionError(ValueError):
+    """The PATH binary did not report this package's version."""
+
+
+# ---------------------------------------------------------------------------
+# Engine selection and binary resolution
+# ---------------------------------------------------------------------------
+
+
+def selected_engine(environ: Mapping[str, str] | None = None) -> str:
+    """Return ``python``, ``rust`` or ``parallel``. ``ATLAS_CLI_ENGINE`` wins when set."""
+    env = os.environ if environ is None else environ
+    engine = env.get(ENGINE_ENV, "").strip().lower()
+    if engine:
+        if engine in ("python", "rust", "parallel"):
+            return engine
+        raise EngineSelectionError(
+            f"{ENGINE_ENV}={env.get(ENGINE_ENV)!r} is not one of python, rust, parallel"
+        )
+    flag = env.get(EXPERIMENTAL_ENV, "").strip().lower()
+    if flag in ("", "0", "false", "no", "off", "python"):
+        return "python"
+    if flag in ("1", "true", "yes", "on", "rust"):
+        return "rust"
+    if flag == "parallel":
+        return "parallel"
+    raise EngineSelectionError(
+        f"{EXPERIMENTAL_ENV}={env.get(EXPERIMENTAL_ENV)!r} is not one of 1, true, rust, parallel"
+    )
+
+
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _check_path_version(binary: Path, env: Mapping[str, str]) -> None:
+    expected = f"atlas, version {__version__}"
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"], env=child_env(env), stdin=subprocess.DEVNULL,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        detail = f"could not run --version: {exc}"
+    else:
+        if result.returncode == 0 and result.stdout.strip() == expected:
+            return
+        detail = (f"--version exited {result.returncode}" if result.returncode else
+                  f"--version reported {result.stdout.strip()[:200]!r}")
+    raise BinaryVersionError(
+        f"{binary} on PATH does not match Atlas package version {__version__} ({detail}).\n"
+        f"Install the matching binary with `{INSTALL_HINT}` or set {BIN_ENV} to override the check."
+    )
+
+
+def resolve_binary(environ: Mapping[str, str] | None = None, repo: Path = REPO_ROOT) -> Path | None:
+    """Resolve the override, local builds, versioned cache, then a version-checked PATH binary."""
+    env = os.environ if environ is None else environ
+    override = env.get(BIN_ENV, "").strip()
+    if override:
+        binary = Path(override).expanduser()
+        return binary if _is_executable(binary) else None
+    exe = native_binary_name()
+    target = repo / "rust" / "target"
+    for candidate in (target / "release" / exe, target / "debug" / exe):
+        if _is_executable(candidate):
+            return candidate
+    cached = cache_dir(__version__, env) / exe
+    if _is_executable(cached):
+        return cached
+    found = shutil.which(exe, path=env.get("PATH", os.defpath))
+    if found:
+        binary = Path(found).absolute()
+        _check_path_version(binary, env)
+        return binary
+    return None
+
+
+def missing_binary_message(environ: Mapping[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    override = env.get(BIN_ENV, "").strip()
+    if override:
+        head = f"atlas: {BIN_ENV}={override} is not an executable file"
+    else:
+        head = f"atlas: the native {BINARY_NAME} binary was not found"
+    return (
+        f"{head} (experimental engine selected via {ENGINE_ENV} / {EXPERIMENTAL_ENV}).\n"
+        f"Install it with `{INSTALL_HINT}` or build from source with `{BUILD_HINT}`.\n"
+        f"Point {BIN_ENV} at an installed binary, put a matching {BINARY_NAME} on PATH, "
+        f"or unset {ENGINE_ENV} and {EXPERIMENTAL_ENV} to use the Python CLI."
+    )
+
+
+def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for engine children: the selector variables removed (no recursion)."""
+    env = dict(os.environ if environ is None else environ)
+    for key in SELECTOR_ENVS:
+        env.pop(key, None)
+    return env
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def dispatch(argv: Sequence[str], *, prog: str, python_cmd: Sequence[str], python_env: Mapping[str, str] | None = None) -> int | None:
+    """Run the selected engine. ``None`` means "python": the caller runs the Click CLI itself.
+
+    ``prog`` is the program name Click shows in usage text (``atlas.py`` or
+    ``python -m atlas_cli``); the binary receives it as ``argv[0]`` so usage
+    text reads the same. ``python_cmd`` re-runs the Python CLI as a child in
+    parallel mode, with ``python_env`` merged into its environment.
+    """
+    try:
+        engine = selected_engine()
+        if engine == "python":
+            return None
+        binary = resolve_binary()
+    except (EngineSelectionError, BinaryVersionError) as e:
+        print(f"atlas: {e}", file=sys.stderr)
+        return 2
+    if engine == "rust":
+        if binary is None:
+            print(missing_binary_message(), file=sys.stderr)
+            return 2
+        return exec_rust(binary, argv, prog)
+    return run_parallel(argv, binary=binary, prog=prog, python_cmd=python_cmd, python_env=python_env)
+
+
+def exec_rust(binary: Path, argv: Sequence[str], prog: str) -> int:
+    """Hand the process to the binary (POSIX ``execve``); elsewhere wait and forward the exit code."""
+    args = [prog, *argv]
+    env = child_env()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name == "posix":
+        try:
+            os.execve(str(binary), args, env)
+        except OSError as e:
+            print(f"atlas: cannot execute {binary}: {e}", file=sys.stderr)
+            return 2
+    try:
+        return subprocess.run(args, executable=str(binary), env=env).returncode
+    except OSError as e:
+        print(f"atlas: cannot execute {binary}: {e}", file=sys.stderr)
+        return 2
+
+
+# ---------------------------------------------------------------------------
+# Command classification (parallel mode)
+# ---------------------------------------------------------------------------
+
+READ_ONLY = "read-only"
+MUTATING = "mutating"
+NOT_ISOLATABLE = "not-isolatable"
+
+# Commands whose directory option is ``--cwd`` (Click dest ``start``), not ``--root``.
+_START_COMMANDS = frozenset({"mount", "resolve", "store init", "store rehost"})
+# Directories written outside the store: redirected to a temporary directory for Rust.
+_OUT_PARAMS: dict[str, tuple[str, ...]] = {
+    "graph export": ("out",),
+    "jdex migrate": ("out", "staging"),
+}
+# Paths that must stay inside the isolation root (rewritten when absolute).
+_IN_TREE_PARAMS: dict[str, tuple[str, ...]] = {
+    "mount": ("target",),
+}
+# Paths both engines join to the store root (``root / value``; an absolute value replaces it).
+_ROOT_RELATIVE_PARAMS: dict[str, tuple[str, ...]] = {
+    "migrate": ("into",),
+}
+
+
+def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
+    """``(kind, reason)`` for a resolved command path and its parsed Click params."""
+    if command in ("validate", "compile"):
+        if p.get("dry_run"):
+            return READ_ONLY, "--dry-run"
+        return MUTATING, "writes mesh.json and publishes the recall index"
+    if command in ("init", "migrate", "promote", "schema new", "schema install", "schema uninstall", "schema memory-rung"):
+        return MUTATING, "writes the store"
+    if command == "memory-migrate":
+        if p.get("operation") == "apply":
+            return MUTATING, "--operation apply rewrites the contract"
+        return READ_ONLY, f"--operation {p.get('operation')}"
+    if command == "schema upgrade":
+        return (MUTATING, "--apply writes the contract") if p.get("apply_upgrade") else (READ_ONLY, "dry run")
+    if command in ("recall activate", "recall disable", "recall index build", "index set", "index unset", "index build"):
+        return MUTATING, "writes recall/index configuration or derived indexes"
+    if command == "recall run":
+        return MUTATING, "may build and publish the project-owned recall index"
+    if command == "graph export":
+        return MUTATING, "writes --out"
+    if command == "mv":
+        return (READ_ONLY, "--dry-run") if p.get("dry_run") else (MUTATING, "moves pages and commits")
+    if command == "jdex archive":
+        return (READ_ONLY, "--dry-run") if p.get("dry_run") else (MUTATING, "archives pages and commits")
+    if command == "jdex migrate":
+        if p.get("apply_plan") or p.get("publish") or p.get("rollback"):
+            return NOT_ISOLATABLE, "migration plans and receipts may reference the live store or push to origin"
+        return MUTATING, "--dry-run writes the plan directory (--out)"
+    if command == "evidence show":
+        return (MUTATING, "--fetch downloads into .git/lfs") if p.get("fetch") else (READ_ONLY, "")
+    if command == "ingest":
+        if p.get("audit_log") or not p.get("bundle"):
+            return NOT_ISOLATABLE, "the admission service keeps its own state outside the store"
+        return MUTATING, "writes the envelope and commits"
+    if command == "mount":
+        return MUTATING, "registers a submodule and writes atlas-mesh.json"
+    if command in ("store init", "store rehost"):
+        return NOT_ISOLATABLE, "pushes to git remotes"
+    if command == "auth":
+        # ``status`` records the host like ``login``; only ``list`` reads alone.
+        if p.get("action") == "list":
+            return READ_ONLY, ""
+        return NOT_ISOLATABLE, "writes the user's credential configuration"
+    return READ_ONLY, ""
+
+
+@dataclass
+class Invocation:
+    """A command line resolved with the Python CLI's own Click tree."""
+
+    command: str
+    params: dict[str, Any]
+    options: dict[str, list[str]]  # Click dest -> option strings (e.g. root -> ["--root"])
+    kind: str
+    reason: str
+
+
+def parse_invocation(argv: Sequence[str]) -> Invocation:
+    """Resolve the subcommand path and parameters without running anything."""
+    import click
+
+    from .cli import main
+
+    params: dict[str, Any] = {}
+    options: dict[str, list[str]] = {}
+    path: list[str] = []
+    cmd: click.Command = main
+    ctx = main.make_context("atlas", list(argv), resilient_parsing=True)
+    while True:
+        for param in cmd.params:
+            if isinstance(param, click.Option) and param.name:
+                options[param.name] = [*param.opts, *param.secondary_opts]
+        params.update({k: v for k, v in ctx.params.items()})
+        if not isinstance(cmd, click.Group):
+            break
+        protected = getattr(ctx, "_protected_args", None)
+        if protected is None:
+            protected = getattr(ctx, "protected_args", [])
+        rest = [*protected, *ctx.args]
+        if not rest:
+            break
+        name, sub, rest = cmd.resolve_command(ctx, rest)
+        if sub is None or name is None:
+            break
+        path.append(name)
+        cmd = sub
+        ctx = sub.make_context(name, list(rest), parent=ctx, resilient_parsing=True)
+    command = " ".join(path)
+    kind, reason = _mutation(command, params)
+    return Invocation(command, params, options, kind, reason)
+
+
+# ---------------------------------------------------------------------------
+# Isolation
+# ---------------------------------------------------------------------------
+
+
+def _git_toplevel(path: Path) -> Path | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return Path(proc.stdout.strip()).resolve()
+
+
+def isolation_root(target: Path) -> Path | None:
+    """Outermost of: the target (or its nearest existing ancestor), its mesh project, their git work trees."""
+    t = target
+    while not t.exists():
+        if t.parent == t:
+            return None
+        t = t.parent
+    t = t.resolve()
+    if not t.is_dir():
+        t = t.parent
+    candidates = [t]
+    for d in (t, *t.parents):
+        if (d / "atlas-mesh.json").is_file():
+            candidates.append(d)
+            break
+    for c in list(candidates):
+        top = _git_toplevel(c)
+        if top is not None and (top == t or top in t.parents):
+            candidates.append(top)
+    root = min(candidates, key=lambda p: len(p.parts))
+    home = Path.home().resolve()
+    if root.parent == root or root == home or root in home.parents:
+        return None
+    return root
+
+
+def _tree_size(root: Path) -> tuple[int, int] | None:
+    files = 0
+    size = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        files += len(filenames) + len(dirnames)
+        for name in filenames:
+            try:
+                size += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+        if files > MAX_COPY_FILES or size > MAX_COPY_BYTES:
+            return None
+    return files, size
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+@dataclass
+class Isolation:
+    workdir: Path  # temporary parent; removed afterwards
+    source: Path  # isolation root in the user's tree
+    copy: Path  # its copy
+    argv: list[str]  # Rust argv (paths rewritten)
+    cwd: Path  # Rust working directory
+    outs: dict[str, tuple[Path, Path]] = field(default_factory=dict)  # dest -> (python path, rust path)
+    env: dict[str, str] | None = None  # Rust environment (git paths contained); None: unchanged
+
+    def replacements(self) -> list[tuple[str, str]]:
+        """Rust-side -> user-side path strings, longest first."""
+        pairs = [(str(self.copy), str(self.source))]
+        pairs += [(str(r), str(p)) for p, r in self.outs.values()]
+        return sorted(pairs, key=lambda kv: len(kv[0]), reverse=True)
+
+
+class NotIsolatable(Exception):
+    pass
+
+
+def _rebase(value: str, source: Path, copy: Path) -> Path | None:
+    """An absolute path inside ``source`` (spelled lexically or through links), mapped into ``copy``."""
+    for candidate in (Path(os.path.normpath(value)), Path(os.path.realpath(value))):
+        if _within(candidate, source):
+            return copy / candidate.relative_to(source)
+    return None
+
+
+# Inside a git directory: subdirectories that never hold another git directory.
+_GIT_DIR_SKIP = frozenset({"objects", "refs", "logs", "lfs", "hooks", "info"})
+
+
+def _scrubbed_git_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"}
+
+
+def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> None:
+    """Every repository in the copy must keep its git directory and its work tree inside the copy.
+
+    A ``.git`` file (linked worktree, submodule) must point inside the copy.
+    Each git directory (``.git`` and the ``modules/``/``worktrees/``
+    directories in it) is asked for its effective ``core.worktree`` (on-disk,
+    included and user-level configuration), which git resolves relative to that
+    directory: a value leading out of the copy would let git-root discovery
+    return, and the Rust run write, the live project.
+    """
+    gitdirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(copy):
+        if ".git" in Path(dirpath).relative_to(copy).parts:
+            if "HEAD" in filenames:
+                gitdirs.append(Path(dirpath))
+            dirnames[:] = [d for d in dirnames if d not in _GIT_DIR_SKIP]
+            continue
+        if ".git" not in filenames:
+            continue
+        line = (Path(dirpath) / ".git").read_text(encoding="utf-8", errors="replace").strip()
+        gitdir = Path(dirpath, line[len("gitdir:"):].strip()) if line.startswith("gitdir:") else None
+        if gitdir is None or not _within(Path(os.path.abspath(gitdir)), copy):
+            raise NotIsolatable("git directory outside the isolation root (linked worktree or external submodule)")
+    git_env = _scrubbed_git_env(env)
+    for gitdir in gitdirs:
+        label = gitdir.relative_to(copy).as_posix()
+        try:
+            proc = subprocess.run(
+                ["git", "--git-dir", str(gitdir), "config", "--get-all", "core.worktree"],
+                cwd=str(copy), capture_output=True, text=True, env=git_env, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise NotIsolatable(f"cannot read the git configuration of {label} ({type(e).__name__})") from e
+        if proc.returncode not in (0, 1):
+            raise NotIsolatable(f"cannot read the git configuration of {label}")
+        for value in proc.stdout.splitlines() if proc.returncode == 0 else ():
+            worktree = Path(os.path.realpath(gitdir / os.path.expanduser(value)))
+            if not _within(worktree, copy):
+                raise NotIsolatable(f"core.worktree of {label} points outside the isolation root")
+
+
+def _contain_links(sources: Sequence[Path], copy: Path) -> None:
+    """Re-point absolute links into the copied tree at the copy; refuse links that still leave it.
+
+    ``shutil.copytree(symlinks=True)`` keeps link targets verbatim, so an
+    absolute link (or a relative one that climbs out) would let the Rust run
+    write the live tree. ``sources`` are the spellings of the copied root.
+    """
+    links = []
+    for dirpath, dirnames, filenames in os.walk(copy):
+        links += [Path(dirpath, name) for name in (*dirnames, *filenames) if os.path.islink(os.path.join(dirpath, name))]
+    for link in links:
+        target = os.readlink(link)
+        if not os.path.isabs(target):
+            continue
+        lexical = Path(os.path.normpath(target))
+        for source in sources:
+            if _within(lexical, source):
+                is_dir = os.path.isdir(link)
+                os.unlink(link)
+                os.symlink(copy / lexical.relative_to(source), link, target_is_directory=is_dir)
+                break
+    for link in links:
+        if not _within(Path(os.path.realpath(link)), copy):
+            raise NotIsolatable(f"symbolic link {link.relative_to(copy).as_posix()} leads outside the isolation root")
+
+
+# Repository-local git variables (``git rev-parse --local-env-vars``) that name paths.
+_GIT_PATH_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_CONFIG",
+)
+_GIT_PATH_LIST_VARS = ("GIT_ALTERNATE_OBJECT_DIRECTORIES",)
+# Snapshots describe each repository by its own ``.git``, whatever the caller's environment says.
+_GIT_LOCATION_VARS = frozenset(_GIT_PATH_VARS + _GIT_PATH_LIST_VARS)
+
+
+def _git_config_keys(env: Mapping[str, str]) -> list[str] | None:
+    """Lower-cased keys set through ``git -c`` / ``GIT_CONFIG_COUNT``; ``None`` when unparseable."""
+    keys: list[str] = []
+    params = env.get("GIT_CONFIG_PARAMETERS", "")
+    if params.strip():
+        try:
+            keys += [item.split("=", 1)[0] for item in shlex.split(params)]
+        except ValueError:
+            return None
+    count = env.get("GIT_CONFIG_COUNT", "").strip()
+    if count:
+        try:
+            keys += [env.get(f"GIT_CONFIG_KEY_{i}", "") for i in range(int(count))]
+        except ValueError:
+            return None
+    return [k.lower() for k in keys]
+
+
+def contain_git_env(env: Mapping[str, str], source: Path, copy: Path) -> dict[str, str]:
+    """The isolated Rust run's environment, with repository-local git paths rebased into the copy.
+
+    Inherited unchanged, an absolute ``GIT_DIR``, ``GIT_WORK_TREE`` or
+    ``GIT_INDEX_FILE`` would point the copy's git operations at the live
+    repository. Absolute values inside ``source`` are rebased; relative values
+    without ``..`` resolve under the directory git runs in, which is in the
+    copy, and stay. Anything else, or ``core.worktree`` set through the
+    environment, raises :class:`NotIsolatable`. Python's environment is never
+    changed.
+    """
+    out = dict(env)
+
+    def rebase(name: str, value: str) -> str:
+        if not os.path.isabs(value):
+            if ".." in Path(value).parts:
+                raise NotIsolatable(f"relative {name} leads outside the working directory")
+            return value
+        rebased = _rebase(value, source, copy)
+        if rebased is None:
+            raise NotIsolatable(f"{name} points outside the isolation root")
+        return str(rebased)
+
+    keys = _git_config_keys(env)
+    if keys is None or "core.worktree" in keys:
+        raise NotIsolatable("git configuration in the environment may move the work tree")
+    for name in _GIT_PATH_VARS:
+        if env.get(name):
+            out[name] = rebase(name, env[name])
+    for name in _GIT_PATH_LIST_VARS:
+        if env.get(name):
+            out[name] = os.pathsep.join(rebase(name, part) for part in env[name].split(os.pathsep) if part)
+    # Repository discovery stops at the copy, as it stops at the isolation root in the live tree.
+    ceilings = [str(_rebase(c, source, copy) or c) for c in env.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep) if c]
+    out["GIT_CEILING_DIRECTORIES"] = os.pathsep.join([*ceilings, str(copy.parent)])
+    return out
+
+
+def _sq_quote(value: str) -> str:
+    """Single-quote ``value`` the way git's ``sq_dequote`` reads ``GIT_CONFIG_PARAMETERS``."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def contain_git_programs(env: Mapping[str, str], workdir: Path) -> dict[str, str]:
+    """The Rust run's environment, with repository-configured git programs switched off.
+
+    The copy keeps executable hooks, and ``core.hooksPath`` (repository, user or
+    environment configuration) may name live or absolute hook directories, so a
+    ``git commit`` in the copy would run them a second time. ``core.hooksPath``
+    is pointed at an empty directory and ``core.fsmonitor`` is disabled by
+    entries appended to ``GIT_CONFIG_PARAMETERS``: command-scope configuration
+    outranks every configuration file, and git reads ``GIT_CONFIG_PARAMETERS``
+    after ``GIT_CONFIG_COUNT``, so the appended entries win over inherited ones,
+    which are kept as they are. Python's environment is never changed.
+    """
+    hooks = workdir / "no-hooks"
+    hooks.mkdir(exist_ok=True)
+    ours = " ".join(_sq_quote(f"{key}={value}") for key, value in (("core.hooksPath", str(hooks)), ("core.fsmonitor", "false")))
+    inherited = env.get("GIT_CONFIG_PARAMETERS", "").strip()
+    return {**env, "GIT_CONFIG_PARAMETERS": f"{inherited} {ours}" if inherited else ours}
+
+
+INDEX_ROOT_ENV = "ATLAS_INDEX_ROOT"
+
+
+def contain_user_env(env: Mapping[str, str], source: Path, copy: Path, workdir: Path) -> dict[str, str]:
+    """The isolated Rust run's environment, with Atlas paths outside the store kept away from live data.
+
+    * ``ATLAS_INDEX_ROOT`` (absolute after ``~`` expansion; both engines ignore
+      relative values) replaces the project root for derived indexes: a value
+      inside ``source`` is rebased into the copy, anything else raises
+      :class:`NotIsolatable`.
+    * The fleet-policy freshness record goes under ``XDG_STATE_HOME`` (default
+      ``~/.local/state``), keyed by the project path, so the copy's record never
+      matches the user's: an absolute state home outside ``source`` is
+      replaced by a private directory in ``workdir``.
+    """
+    out = dict(env)
+    index_root = env.get(INDEX_ROOT_ENV, "").strip()
+    if index_root and os.path.isabs(os.path.expanduser(index_root)):
+        rebased = _rebase(os.path.expanduser(index_root), source, copy)
+        if rebased is None:
+            raise NotIsolatable(f"{INDEX_ROOT_ENV} points outside the isolation root")
+        out[INDEX_ROOT_ENV] = str(rebased)
+    home = env.get("HOME") or env.get("USERPROFILE") or ""
+    state = env.get("XDG_STATE_HOME") or (os.path.join(home, ".local", "state") if home else "")
+    if os.path.isabs(state):
+        out["XDG_STATE_HOME"] = str(_rebase(state, source, copy) or workdir / "state")
+    return out
+
+
+def _rewrite(argv: list[str], opts: Sequence[str], value: str) -> list[str]:
+    out = list(argv)
+    i = 0
+    while i < len(out):
+        tok = out[i]
+        if tok == "--":
+            break
+        if tok in opts and i + 1 < len(out):
+            out[i + 1] = value
+            i += 2
+            continue
+        for opt in opts:
+            if opt.startswith("--") and tok.startswith(opt + "="):
+                out[i] = f"{opt}={value}"
+        i += 1
+    return out
+
+
+def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None) -> Isolation:
+    """Copy the isolation root and rewrite argv (and git paths in ``env``) for the Rust run, or raise :class:`NotIsolatable`."""
+    if "--" in argv:
+        raise NotIsolatable("'--' in argv")
+    p = inv.params
+    target_dest = "start" if inv.command in _START_COMMANDS else "root"
+    out_dests = _OUT_PARAMS.get(inv.command, ())
+    in_tree = _IN_TREE_PARAMS.get(inv.command, ())
+    # Mutating commands that only write an output directory leave the store alone.
+    out_only = inv.command == "graph export" or (inv.command == "jdex migrate" and not (p.get("apply_plan") or p.get("publish") or p.get("rollback")))
+    workdir = Path(tempfile.mkdtemp(prefix="atlas-parity-")).resolve()
+    try:
+        new_argv = list(argv)
+        expected: dict[str, Any] = dict(p)
+        rust_cwd = cwd
+        source = copy = cwd
+        rust_env = None if env is None else dict(env)
+        if not out_only:
+            raw_target = p.get(target_dest)
+            target = (cwd / raw_target) if raw_target else cwd
+            root = isolation_root(Path(os.path.abspath(target)))
+            if root is None:
+                raise NotIsolatable("no isolation root")
+            if _tree_size(root) is None:
+                raise NotIsolatable("tree too large to copy")
+            source = root
+            copy = workdir / "tree" / root.name
+            shutil.copytree(root, copy, symlinks=True)
+            _check_gitdirs(copy, env)
+            _contain_links([source], copy)
+            if env is not None:
+                rust_env = contain_user_env(contain_git_env(env, source, copy), source, copy, workdir)
+
+            def mapped(path: Path) -> Path:
+                return copy / path.relative_to(source)
+
+            real_cwd = cwd.resolve()
+            live_root = real_cwd
+            if raw_target:
+                resolved = Path(os.path.abspath(target)).resolve()
+                if not _within(resolved, source):
+                    raise NotIsolatable("target outside the isolation root")
+                live_root = resolved
+                value = str(mapped(resolved))
+                new_argv = _rewrite(new_argv, inv.options.get(target_dest, []), value)
+                expected[target_dest] = value
+            if _within(real_cwd, source):
+                rust_cwd = mapped(real_cwd)
+            elif not raw_target:
+                raise NotIsolatable("working directory outside the isolation root")
+            for dest in in_tree:
+                raw = p.get(dest)
+                if not raw:
+                    continue
+                if Path(raw).is_absolute():
+                    absolute = Path(os.path.abspath(raw))
+                    if not _within(absolute, source):
+                        raise NotIsolatable(f"--{dest} outside the isolation root")
+                    value = str(mapped(absolute))
+                    new_argv = _rewrite(new_argv, inv.options.get(dest, []), value)
+                    expected[dest] = value
+                elif not _within(real_cwd, source):
+                    raise NotIsolatable(f"relative --{dest} with the working directory outside the isolation root")
+            for dest in _ROOT_RELATIVE_PARAMS.get(inv.command, ()):
+                raw = p.get(dest)
+                if not raw:
+                    continue
+                live = Path(os.path.realpath(live_root / raw))
+                if not _within(live, source):
+                    raise NotIsolatable(f"--{dest} outside the isolation root")
+                value = raw
+                if os.path.isabs(raw):
+                    value = str(mapped(live))
+                    new_argv = _rewrite(new_argv, inv.options.get(dest, []), value)
+                    expected[dest] = value
+                if not _within(Path(os.path.realpath(mapped(live_root) / value)), copy):
+                    raise NotIsolatable(f"--{dest} outside the isolation root")
+        outs: dict[str, tuple[Path, Path]] = {}
+        for dest in out_dests:
+            raw = p.get(dest)
+            if not raw:
+                continue
+            py_path = Path(os.path.abspath(cwd / raw))
+            rust_path = workdir / "out" / dest / (py_path.name or dest)
+            rust_path.parent.mkdir(parents=True, exist_ok=True)
+            if py_path.exists():
+                if py_path.is_dir():
+                    if _tree_size(py_path) is None:
+                        raise NotIsolatable(f"--{dest} too large to copy")
+                    shutil.copytree(py_path, rust_path, symlinks=True)
+                    _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path)
+                else:
+                    shutil.copy2(py_path, rust_path)
+            new_argv = _rewrite(new_argv, inv.options.get(dest, []), str(rust_path))
+            expected[dest] = str(rust_path)
+            outs[dest] = (py_path, rust_path)
+        check = parse_invocation(new_argv)
+        if check.command != inv.command or check.params != expected:
+            raise NotIsolatable("argv rewrite could not be verified")
+        if rust_env is not None:
+            rust_env = contain_git_programs(rust_env, workdir)
+        return Isolation(workdir, source, copy, new_argv, rust_cwd, outs, rust_env)
+    except NotIsolatable:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except (OSError, shutil.Error, ValueError) as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise NotIsolatable(str(e)) from e
+
+
+# ---------------------------------------------------------------------------
+# Comparison helpers (also used by scripts/test_rust_parity.py)
+# ---------------------------------------------------------------------------
+
+_PROG_RE = re.compile(r"(?<![\w.-])atlas-rs(?:\.exe)?(?![\w.-])")
+_ISO_TS = re.compile(r"\b(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?\b")
+TIMESTAMP_WINDOW_SECONDS = 15 * 60
+
+
+def normalise_prog(text: str, prog: str) -> str:
+    """``atlas-rs`` (the binary's own name) reads as the Python program name."""
+    return _PROG_RE.sub(lambda _m: prog, text)
+
+
+def normalise_click_usage_error(text: str) -> str:
+    """Normalise Click 8.1 and 8.2+ usage-error spelling."""
+    if not text.startswith("Usage: "):
+        return text
+    text = re.sub(r"(?m)^(Try '[^'\n]+) --help(' for help\.)$", r"\1 -h\2", text)
+    return re.sub(r"(?m)^Error: No such option '(-{1,2}[\w-]+)'\.$", r"Error: No such option: \1", text)
+
+
+def normalise_paths(text: str, replacements: Sequence[tuple[str, str]]) -> str:
+    """Replace each path (also in its JSON-escaped form) by its counterpart."""
+    for old, new in replacements:
+        if not old:
+            continue
+        text = text.replace(old, new)
+        old_json = json.dumps(old)[1:-1]
+        if old_json != old:
+            text = text.replace(old_json, json.dumps(new)[1:-1])
+    return text
+
+
+def normalise_recent_timestamps(text: str, now: float | None = None, window: float = TIMESTAMP_WINDOW_SECONDS) -> str:
+    """Replace ISO-8601 date-times within ``window`` seconds of ``now`` (wall clock) by ``<NOW>``.
+
+    Fixed timestamps (fixtures, ``--now``) are left alone; only values the
+    engines took from the clock while running collapse.
+    """
+    import datetime as dt
+
+    ref = time.time() if now is None else now
+
+    def sub(m: re.Match[str]) -> str:
+        try:
+            stamp = dt.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}")
+        except ValueError:
+            return m.group(0)
+        tz = m.group(3)
+        if tz:
+            offset = dt.timezone.utc if tz == "Z" else dt.datetime.strptime(tz.replace(":", ""), "%z").tzinfo
+            stamp = stamp.replace(tzinfo=offset)
+        else:
+            stamp = stamp.astimezone()
+        return "<NOW>" if abs(stamp.timestamp() - ref) <= window else m.group(0)
+
+    return _ISO_TS.sub(sub, text)
+
+
+def json_diff(a: Any, b: Any, path: str = "$", out: list[str] | None = None, limit: int = MAX_REPORTED_PATHS) -> list[str]:
+    """Key paths where two JSON values differ (``python`` vs ``rust``), key order included."""
+    out = [] if out is None else out
+    if len(out) >= limit:
+        return out
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in a:
+            if k not in b:
+                out.append(f"{path}.{k} (missing in rust)")
+        for k in b:
+            if k not in a:
+                out.append(f"{path}.{k} (only in rust)")
+        common_a = [k for k in a if k in b]
+        common_b = [k for k in b if k in a]
+        for k in common_a:
+            json_diff(a[k], b[k], f"{path}.{k}", out, limit)
+        if common_a != common_b and len(out) < limit:
+            out.append(f"{path} (key order)")
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            out.append(f"{path} (length {len(a)} != {len(b)})")
+        for i, (x, y) in enumerate(zip(a, b)):
+            json_diff(x, y, f"{path}[{i}]", out, limit)
+    elif type(a) is not type(b) and not (isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool)):
+        out.append(f"{path} (type {type(a).__name__} != {type(b).__name__})")
+    elif a != b:
+        out.append(f"{path} (value)")
+    return out[:limit]
+
+
+def loads_json(text: str) -> tuple[bool, Any]:
+    try:
+        return True, json.loads(text)
+    except ValueError:
+        return False, None
+
+
+INDEX_DIRS = (".atlas/indexes/", ".atlas-index/")
+
+
+def _git(repo: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"},
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "<git unavailable>"
+    return proc.stdout.strip() if proc.returncode == 0 else "<none>"
+
+
+def _digest(path: Path, normalise: Callable[[str], str] | None) -> str:
+    data = path.read_bytes()
+    if normalise is not None and len(data) <= MAX_NORMALISED_FILE_BYTES:
+        try:
+            data = normalise(data.decode("utf-8")).encode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def snapshot_tree(root: Path, *, normalise: Callable[[str], str] | None = None, git_detail: str = "tree") -> dict[str, str]:
+    """Map relative paths to content digests for comparing two engines' resulting trees.
+
+    Exclusions (volatile or engine-internal), each compared in a reduced form:
+
+    * ``.git/`` internals are not walked: commit objects embed timestamps. Each
+      repository is summarised as ``<repo>/.git#…`` facts instead: branch,
+      ``HEAD^{tree}``, commit count, recent subjects (``git_detail="full"``
+      adds commit ids, meaningful when commit dates are pinned), porcelain
+      status, and the ``info/exclude`` file that Atlas maintains.
+    * Derived index directories (``.atlas/indexes/<type>/``, legacy
+      ``.atlas-index/``) hold SQLite generations named after random
+      generation ids; only the per-driver-type directory is recorded.
+    * ``__pycache__/`` is ignored, and so is the GitHub CLI's own state
+      directory (``.local/state/gh/``: ``gh`` writes a random device id there
+      whenever it runs).
+    """
+    root = Path(root)
+    out: dict[str, str] = {}
+    if not root.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        d = Path(dirpath)
+        rel_dir = d.relative_to(root).as_posix()
+        prefix = "" if rel_dir == "." else rel_dir + "/"
+        if ".git" in dirnames or ".git" in filenames:
+            key = f"{prefix}.git#"
+            out[key + "branch"] = _git(d, "symbolic-ref", "-q", "--short", "HEAD")
+            out[key + "head-tree"] = _git(d, "rev-parse", "-q", "--verify", "HEAD^{tree}")
+            out[key + "commit-count"] = _git(d, "rev-list", "--count", "HEAD")
+            out[key + "log"] = _git(d, "log", "-n", "20", "--format=%H %s" if git_detail == "full" else "%s")
+            out[key + "status"] = _git(d, "status", "--porcelain=v1", "--untracked-files=all")
+            exclude = _git(d, "rev-parse", "--git-path", "info/exclude")
+            exclude_path = Path(exclude) if Path(exclude).is_absolute() else d / exclude
+            out[key + "info-exclude"] = _digest(exclude_path, None) if exclude_path.is_file() else "<absent>"
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+        dirnames[:] = sorted(n for n in dirnames if n != "__pycache__")
+        if rel_dir == ".local/state" or rel_dir.endswith("/.local/state"):
+            dirnames[:] = [n for n in dirnames if n != "gh"]
+        if rel_dir == ".atlas/indexes" or rel_dir.endswith("/.atlas/indexes"):
+            for n in dirnames:
+                out[f"{prefix}{n}/"] = "index-dir"
+            dirnames[:] = []
+            continue
+        if ".atlas-index" in dirnames:
+            out[f"{prefix}.atlas-index/"] = "index-dir"
+            dirnames.remove(".atlas-index")
+        if prefix and not dirnames and not filenames:
+            out[prefix] = "dir"
+        for name in sorted(filenames):
+            p = d / name
+            rel = prefix + name
+            if p.is_symlink():
+                out[rel] = "symlink:" + os.readlink(p)
+            elif p.is_file():
+                out[rel] = _digest(p, normalise)
+            else:
+                out[rel] = "special"
+    return out
+
+
+def diff_snapshots(py: Mapping[str, str], rust: Mapping[str, str], limit: int = MAX_REPORTED_PATHS) -> dict[str, Any]:
+    only_py = sorted(k for k in py if k not in rust)
+    only_rust = sorted(k for k in rust if k not in py)
+    differs = sorted(k for k in py if k in rust and py[k] != rust[k])
+    return {
+        "equal": not (only_py or only_rust or differs),
+        "only_python": only_py[:limit],
+        "only_rust": only_rust[:limit],
+        "content_differs": differs[:limit],
+        "truncated": max(len(only_py), len(only_rust), len(differs)) > limit,
+    }
+
+
+def _normalise_link_targets(snapshot: Mapping[str, str], normalise: Callable[[str], str]) -> dict[str, str]:
+    """Read link targets in a Rust-side snapshot as their user-side paths (links re-pointed at the copy)."""
+    prefix = "symlink:"
+    return {k: prefix + normalise(v[len(prefix):]) if v.startswith(prefix) else v for k, v in snapshot.items()}
+
+
+def _change_count(before: Mapping[str, str], after: Mapping[str, str]) -> int:
+    return sum(1 for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+
+_URL_USERINFO = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
+
+
+def redact_argv(argv: Sequence[str]) -> list[str]:
+    return [_URL_USERINFO.sub(r"\1***@", a) for a in argv]
+
+
+# ---------------------------------------------------------------------------
+# Parallel mode
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Run:
+    code: int | None = None
+    out: bytes = b""
+    err: bytes = b""
+    ms: float = 0.0
+    error: str | None = None
+
+
+def _run_child(args: list[str], *, executable: str | None, cwd: Path, env: dict[str, str], stdin: Any, capture: bool, result: _Run) -> None:
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            args,
+            executable=executable,
+            cwd=str(cwd),
+            env=env,
+            stdin=stdin,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+        )
+        out, err = proc.communicate()
+        result.code = proc.returncode
+        result.out = out or b""
+        result.err = err or b""
+    except OSError as e:
+        result.error = str(e)
+    result.ms = round((time.monotonic() - start) * 1000, 1)
+
+
+def _exit_code(code: int | None) -> int:
+    if code is None:
+        return 1
+    return 128 - code if code < 0 else code
+
+
+def _decode(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+def emit_report(report: dict[str, Any]) -> None:
+    line = json.dumps(report, ensure_ascii=False)
+    log = os.environ.get(DIFF_LOG_ENV, "").strip()
+    if log:
+        try:
+            path = Path(log).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+            return
+        except OSError as e:
+            report = {**report, "log_error": f"{DIFF_LOG_ENV}: {e}"}
+            line = json.dumps(report, ensure_ascii=False)
+    sys.stderr.write(REPORT_PREFIX + line + "\n")
+    sys.stderr.flush()
+
+
+def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_cmd: Sequence[str], python_env: Mapping[str, str] | None = None) -> int:
+    cwd = Path.cwd()
+    env = child_env()
+    py_env = {**env, **(python_env or {})}
+    report: dict[str, Any] = {
+        "atlas_parity": REPORT_VERSION,
+        "command": "",
+        "argv": redact_argv(argv),
+        "classification": READ_ONLY,
+        "reason": "",
+        "status": "skipped",
+    }
+    try:
+        inv = parse_invocation(argv)
+        report["command"] = inv.command
+        report["classification"] = inv.kind
+        report["reason"] = inv.reason
+    except Exception as e:  # noqa: BLE001 - classification must never break the Python run
+        inv = None
+        report["classification"] = NOT_ISOLATABLE
+        report["reason"] = f"could not classify the command line ({type(e).__name__})"
+
+    rust_skip: str | None = None
+    iso: Isolation | None = None
+    if binary is None:
+        rust_skip = f"unavailable ({BINARY_NAME} binary not found; set {BIN_ENV} or run `{INSTALL_HINT}` or `{BUILD_HINT}`)"
+    elif inv is None or inv.kind == NOT_ISOLATABLE:
+        rust_skip = SKIPPED_NOT_ISOLATABLE
+    elif inv.kind == MUTATING:
+        try:
+            iso = prepare_isolation(inv, argv, cwd, env)
+        except NotIsolatable as e:
+            rust_skip = SKIPPED_NOT_ISOLATABLE
+            report["reason"] = f"{inv.reason}; {e}"
+
+    py_args = [*python_cmd, *argv]
+    if rust_skip is not None:
+        py = _Run()
+        _run_child(py_args, executable=None, cwd=cwd, env=py_env, stdin=None, capture=False, result=py)
+        report["python"] = {"exit_code": _exit_code(py.code), "duration_ms": py.ms}
+        report["rust"] = rust_skip
+        emit_report(report)
+        return _exit_code(py.code) if py.error is None else 1
+
+    assert binary is not None
+    try:
+        before = snapshot_tree(iso.source, git_detail="tree") if iso is not None and iso.copy != iso.source else None
+        py, rs = _Run(), _Run()
+        rust_args = [prog, *(iso.argv if iso else argv)]
+        threads = [
+            threading.Thread(target=_run_child, args=(py_args,), kwargs=dict(executable=None, cwd=cwd, env=py_env, stdin=None, capture=True, result=py)),
+            threading.Thread(
+                target=_run_child,
+                args=(rust_args,),
+                kwargs=dict(
+                    executable=str(binary),
+                    cwd=iso.cwd if iso else cwd,
+                    env=iso.env if iso is not None and iso.env is not None else env,
+                    stdin=subprocess.DEVNULL,
+                    capture=True,
+                    result=rs,
+                ),
+            ),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if py.error is not None:
+            sys.stderr.write(f"atlas: cannot run the Python CLI: {py.error}\n")
+            return 1
+        sys.stdout.buffer.write(py.out)
+        sys.stdout.flush()
+        sys.stderr.buffer.write(py.err)
+        sys.stderr.flush()
+
+        replacements = iso.replacements() if iso else []
+
+        def norm_rust(text: str) -> str:
+            return normalise_prog(normalise_paths(text, replacements), prog)
+
+        py_out, py_err = _decode(py.out), _decode(py.err)
+        rs_out, rs_err = norm_rust(_decode(rs.out)), norm_rust(_decode(rs.err))
+        report["python"] = {"exit_code": _exit_code(py.code), "duration_ms": py.ms}
+        if rs.error is not None:
+            report["rust"] = f"failed to start ({rs.error})"
+            report["status"] = "error"
+            emit_report(report)
+            return _exit_code(py.code)
+        report["rust"] = {"exit_code": _exit_code(rs.code), "duration_ms": rs.ms, "binary": str(binary)}
+        report["mode"] = "isolated" if iso is not None else "shared-tree"
+        report["exit_code_equal"] = _exit_code(py.code) == _exit_code(rs.code)
+        report["stdout_equal"] = py_out == rs_out
+        if _exit_code(py.code) == _exit_code(rs.code) == 2:
+            report["stderr_equal"] = normalise_click_usage_error(py_err) == normalise_click_usage_error(rs_err)
+        else:
+            report["stderr_equal"] = py_err == rs_err
+        ok_py, j_py = loads_json(py_out)
+        ok_rs, j_rs = loads_json(rs_out)
+        if ok_py and ok_rs:
+            diffs = json_diff(j_py, j_rs)
+            report["json_diff"] = {"equal": not diffs, "paths": diffs}
+        elif ok_py or ok_rs:
+            report["json_diff"] = {"equal": False, "paths": ["$ (" + ("rust" if ok_py else "python") + " stdout is not JSON)"]}
+        else:
+            report["json_diff"] = None
+        fs: dict[str, Any] | None = None
+        if iso is not None:
+            fs = {}
+            path_norm: Callable[[str], str] = lambda s: normalise_paths(s, replacements)  # noqa: E731
+            if iso.copy != iso.source and before is not None:
+                after_py = snapshot_tree(iso.source, git_detail="tree")
+                after_rs = _normalise_link_targets(snapshot_tree(iso.copy, normalise=path_norm, git_detail="tree"), path_norm)
+                fs["store"] = diff_snapshots(after_py, after_rs)
+                fs["store"]["python_changes"] = _change_count(before, after_py)
+                fs["store"]["rust_changes"] = _change_count(before, after_rs)
+            for dest, (py_path, rust_path) in iso.outs.items():
+                fs[dest] = diff_snapshots(snapshot_tree(py_path), _normalise_link_targets(snapshot_tree(rust_path, normalise=path_norm), path_norm))
+            fs["equal"] = all(v["equal"] for k, v in fs.items() if isinstance(v, dict))
+        report["fs_diff"] = fs
+        equal = report["exit_code_equal"] and report["stdout_equal"] and report["stderr_equal"] and (fs is None or fs["equal"])
+        report["status"] = "match" if equal else "diverged"
+        emit_report(report)
+        return _exit_code(py.code)
+    finally:
+        if iso is not None:
+            shutil.rmtree(iso.workdir, ignore_errors=True)

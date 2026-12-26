@@ -1,0 +1,241 @@
+name: Release atlas-rs
+
+# Cross-platform release binaries for the experimental native CLI (rust/).
+#
+# - v* tags: the same tag as the Python/APM release. release.yml creates the
+#   GitHub Release after its guards; the publish job waits for it and attaches
+#   the binaries.
+# - rust-v* tags: binary-only pre-releases; the publish job creates the
+#   GitHub Release (marked pre-release) itself.
+# - workflow_dispatch: rebuild and (re)attach the binaries for an existing tag.
+#
+# musl targets are cross-compiled with cargo-zigbuild (zig cc as C compiler and
+# linker, installed from hash-pinned PyPI wheels in
+# scripts/requirements-rust-release.txt), so rusqlite's bundled SQLite C
+# sources build for x86_64/aarch64 musl on a stock Ubuntu runner.
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "rust-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build (vX.Y.Z or rust-vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: stable
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  prepare:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Validate tag name
+        run: |
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^(rust-)?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error title=Invalid tag::'$RELEASE_TAG' is not vX.Y.Z or rust-vX.Y.Z."
+            exit 1
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      - name: Check version surfaces (Cargo.toml included)
+        id: version
+        run: |
+          version="${RELEASE_TAG#rust-}"
+          version="${version#v}"
+          python3 scripts/release_readiness.py --commit "$(git rev-parse HEAD)"
+          cargo_version="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from release_readiness import PACKAGE_SURFACES, read_surface; print(next(read_surface(s) for s in PACKAGE_SURFACES if s.path == "rust/Cargo.toml"))')"
+          if [ "$cargo_version" != "$version" ]; then
+            echo "::error title=Version mismatch::rust/Cargo.toml is $cargo_version but the tag is $RELEASE_TAG."
+            exit 1
+          fi
+          if python3 scripts/release_readiness.py --is-prerelease-tag "${RELEASE_TAG#rust-}" || [ "${RELEASE_TAG#rust-}" != "$RELEASE_TAG" ]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG version=$version prerelease=$prerelease" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            zig: true
+            smoke: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            zig: true
+            smoke: false
+          - target: aarch64-apple-darwin
+            os: macos-15
+            zig: false
+            smoke: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            zig: false
+            smoke: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: matrix.zig
+        with:
+          python-version: "3.12"
+      - name: Install cargo-zigbuild (hash-pinned)
+        if: matrix.zig
+        run: python3 -m pip install --require-hashes --no-deps -r scripts/requirements-rust-release.txt
+      - name: Build
+        run: |
+          if [ "${{ matrix.zig }}" = true ]; then
+            cargo zigbuild --manifest-path rust/Cargo.toml --release --locked --target "$TARGET"
+          else
+            cargo build --manifest-path rust/Cargo.toml --release --locked --target "$TARGET"
+          fi
+      - name: Smoke test
+        if: matrix.smoke
+        run: |
+          exe=""
+          case "$TARGET" in *windows*) exe=".exe" ;; esac
+          actual="$("rust/target/$TARGET/release/atlas-rs$exe" --version | tr -d '\r')"
+          if [ "$actual" != "atlas, version $VERSION" ]; then
+            echo "::error title=atlas-rs --version::got '$actual', expected 'atlas, version $VERSION'."
+            exit 1
+          fi
+      - name: Package
+        run: |
+          name="atlas-rs-$VERSION-$TARGET"
+          exe=""
+          case "$TARGET" in *windows*) exe=".exe" ;; esac
+          mkdir -p "dist/$name"
+          cp "rust/target/$TARGET/release/atlas-rs$exe" LICENSE NOTICE "dist/$name/"
+          cd dist
+          if [ -n "$exe" ]; then
+            7z a -tzip -bd "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -rf "$name"
+          ls -l
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: atlas-rs-${{ matrix.target }}
+          path: dist/atlas-rs-*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Checksums, provenance and release upload
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: atlas-rs-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS and binary-manifest.json
+        working-directory: dist
+        run: |
+          expected=(
+            "atlas-rs-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+            "atlas-rs-$VERSION-aarch64-unknown-linux-musl.tar.gz"
+            "atlas-rs-$VERSION-aarch64-apple-darwin.tar.gz"
+            "atlas-rs-$VERSION-x86_64-pc-windows-msvc.zip"
+          )
+          for f in "${expected[@]}"; do
+            [ -f "$f" ] || { echo "::error title=Missing archive::$f was not built."; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS
+          python3 - <<'PY'
+          import json, os
+          version, tag = os.environ["VERSION"], os.environ["RELEASE_TAG"]
+          targets = {}
+          for line in open("SHA256SUMS", encoding="utf-8"):
+              digest, name = line.split(None, 1)
+              name = name.strip().lstrip("*")
+              target = name[len(f"atlas-rs-{version}-"):].removesuffix(".tar.gz").removesuffix(".zip")
+              targets[target] = {"file": name, "sha256": digest}
+          with open("binary-manifest.json", "w", encoding="utf-8") as fh:
+              json.dump({"version": version, "tag": tag, "targets": targets}, fh, indent=2)
+              fh.write("\n")
+          PY
+          cat SHA256SUMS binary-manifest.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/atlas-rs-*.tar.gz
+            dist/atlas-rs-*.zip
+            dist/binary-manifest.json
+      - name: Upload to the GitHub Release
+        run: |
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            case "$RELEASE_TAG" in
+              rust-v*)
+                gh release create "$RELEASE_TAG" --verify-tag --prerelease \
+                  --title "atlas-rs $RELEASE_TAG (experimental)" \
+                  --notes "Experimental native Atlas CLI binaries. The Python CLI remains the default; see rust/README.md."
+                ;;
+              *)
+                # release.yml creates v* releases after its own guards; wait for it.
+                for _ in $(seq 1 60); do
+                  gh release view "$RELEASE_TAG" > /dev/null 2>&1 && break
+                  sleep 30
+                done
+                if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+                  echo "::error title=Release not found::GitHub release $RELEASE_TAG was not created by release.yml within 30 minutes; re-run this workflow with workflow_dispatch once it exists."
+                  exit 1
+                fi
+                ;;
+            esac
+          fi
+          gh release upload "$RELEASE_TAG" dist/atlas-rs-* dist/SHA256SUMS dist/binary-manifest.json --clobber
+          echo "uploaded atlas-rs $VERSION assets to $RELEASE_TAG (prerelease=$PRERELEASE)" | tee -a "$GITHUB_STEP_SUMMARY"

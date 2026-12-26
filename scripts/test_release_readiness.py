@@ -39,6 +39,15 @@ class ReleaseReadinessTests(unittest.TestCase):
         self.assertEqual(1, len(errors))
         self.assertIn("!= checked-out revision", errors[0])
 
+    def test_literal_head_is_the_checked_out_commit(self) -> None:
+        def run(commit: str) -> tuple[int, str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--commit", commit])
+            return code, out.getvalue()
+
+        self.assertEqual(run(current_commit()), run("HEAD"))
+
     def test_malformed_candidate_commit_blocks_readiness(self) -> None:
         errors = validate_commit("main")
         self.assertEqual(
