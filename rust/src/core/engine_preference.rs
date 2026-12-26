@@ -315,9 +315,44 @@ fn fts5_freshness(store: &Path, schema: Option<&Obj>) -> Result<Obj, String> {
     Ok(out)
 }
 
+/// `nanograph_source(store, predicate)`: bind a recall generation to its exact
+/// subset, separate from graph queries.
+pub fn nanograph_source(
+    store: &Path,
+    predicate: Option<&dyn Fn(&crate::core::projection::ProjectedPage) -> bool>,
+) -> Result<crate::core::graph::Source, String> {
+    let mut source = crate::core::graph::load_source(store, false, None).map_err(|e| e.0)?;
+    let pages: Vec<crate::core::projection::ProjectedPage> = match predicate {
+        None => {
+            let manifest =
+                crate::core::eligibility::compute(store, Some(&source.schema), None, false, false).map_err(|e| e.0)?;
+            let allowed: std::collections::BTreeSet<String> = manifest
+                .get("default")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(pyval::str_).collect())
+                .unwrap_or_default();
+            source
+                .pages
+                .iter()
+                .filter(|p| allowed.contains(&p.path))
+                .cloned()
+                .collect()
+        }
+        Some(pred) => source.pages.iter().filter(|p| pred(p)).cloned().collect(),
+    };
+    if pages.len() == source.pages.len() {
+        return Ok(source);
+    }
+    let ids: Vec<String> = pages.iter().map(|p| p.page_id.clone()).collect();
+    let key = json!([source.corpus_digest, ids]);
+    source.corpus_digest = crate::util::sha256_hex(crate::pyjson::dumps(&key).as_bytes());
+    source.pages = pages;
+    Ok(source)
+}
+
 fn nanograph_freshness(store: &Path) -> Result<Obj, String> {
     let mut driver = NanographDriver::new();
-    let source = crate::core::graph::load_source(store, false, None).map_err(|e| e.0)?;
+    let source = nanograph_source(store, None)?;
     let digest = source.corpus_digest.clone();
     let mut out = Obj::new();
     out.insert("corpus_digest".into(), short(Some(&json!(digest))));
@@ -420,7 +455,7 @@ pub fn refresh_index(store: &Path, schema: Option<&Obj>, engine: &str, force: bo
         )
     } else {
         let mut driver = NanographDriver::new();
-        let source = crate::core::graph::load_source(store, false, None).map_err(|e| e.0)?;
+        let source = nanograph_source(store, None)?;
         driver
             .ensure_index(store, &source, None, false, force)
             .map_err(|e| e.0)?;

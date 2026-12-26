@@ -9,10 +9,11 @@ use crate::core::drivers::{fts5, scan, tgrep};
 use crate::core::ignore_guard::is_warning;
 use crate::core::index_location;
 use crate::core::overlay::merge_overlays;
-use crate::core::projection::{ProjectedPage, Projection, project_store};
+use crate::core::projection::{ProjectedPage, Projection, project_store_gated};
 use crate::core::pyval;
 use crate::core::recall_config::{recall_enabled, resolve_profile, schema_version};
 use crate::core::recall_filters::{Filters, split_filters};
+use crate::core::recall_gate::{RecallGate, cut_snippet};
 use crate::core::recall_index;
 use crate::core::retrieve::neighbourhood;
 use crate::core::schema::load_schema;
@@ -165,7 +166,8 @@ pub fn run_recall(
     include_exits: bool,
     limit: Option<i64>,
     withhold: Option<Withhold>,
-    gate: Option<Gate>,
+    gate: Option<&RecallGate>,
+    omitted_in: Option<Vec<Obj>>,
 ) -> (Obj, i32) {
     let (schema, err, effective) = effective_schema(root);
     let Some(schema) = schema else {
@@ -194,6 +196,38 @@ pub fn run_recall(
     };
 
     let (filters, rest) = split_filters(query);
+    let owned_gate;
+    let mut omitted_in = omitted_in;
+    let gate: &RecallGate = match gate {
+        Some(g) => g,
+        None => {
+            // A direct profile probe must use the same eligibility as recall run.
+            let mut omitted_rows: Option<Vec<Obj>> = allow_partial.then(Vec::new);
+            let mut known = BTreeSet::new();
+            let manifest = match crate::core::eligibility::for_recall_with(
+                root,
+                Some(&schema),
+                None,
+                omitted_rows.as_mut(),
+                Some(&mut known),
+            ) {
+                Ok((m, _)) => m,
+                Err(e) => {
+                    let mut o = fail(e.0);
+                    o.insert("complete".into(), json!(false));
+                    return (o, 2);
+                }
+            };
+            let asked_exit = ["kva", "status"]
+                .iter()
+                .any(|k| is_exit_state(filters.get(k).unwrap_or_default()));
+            let (allowed, _) = crate::core::eligibility::allowed_paths(&manifest, false, include_exits || asked_exit);
+            omitted_in = omitted_rows;
+            owned_gate = RecallGate::new(root, allowed, known);
+            &owned_gate
+        }
+    };
+    let gate_fn = |p: &str| gate.allows(p);
     let empty = Obj::new();
     let policy = resolved.get("effective").and_then(Value::as_object).unwrap_or(&empty);
     let limits = policy.get("limits").and_then(Value::as_object).unwrap_or(&empty);
@@ -211,7 +245,7 @@ pub fn run_recall(
     let mut ephemeral = false;
     let mut generation_id: Value = Value::Null;
     let mut fast_path = false;
-    let mut omitted: Vec<Value> = Vec::new();
+    let mut omitted: Vec<Value> = omitted_in.unwrap_or_default().into_iter().map(Value::Object).collect();
     let projection_pages: Vec<ProjectedPage>;
     let corpus_digest: String;
     let mut complete = true;
@@ -220,7 +254,14 @@ pub fn run_recall(
     let mut index_note: Option<String> = None;
     let mut index_rebuilt: Option<bool> = None;
     let mut extra_warnings: Vec<Value> = Vec::new();
-    if let Some(fast_gen) = recall_index::find_generation(root, None, Some(&schema), true) {
+    // A full-tree freshness hash would itself read excluded bodies for scan.
+    let restricted = coarse == "scan" || coarse == "tgrep" || !omitted.is_empty();
+    let fast_gen = if restricted {
+        None
+    } else {
+        recall_index::find_generation(root, None, Some(&schema), true)
+    };
+    if let Some(fast_gen) = fast_gen {
         projection_pages = recall_index::pages_from_db(&fast_gen.db).unwrap_or_default();
         corpus_digest = pyval::str_or_empty(fast_gen.pointer.get("corpus_digest"));
         generation_id = fast_gen.pointer.get("generation").cloned().unwrap_or(Value::Null);
@@ -228,7 +269,14 @@ pub fn run_recall(
         legacy_used = fast_gen.legacy;
         fast_path = true;
     } else {
-        let projection = match project_store(root, Some(&schema), allow_partial) {
+        let gate_ref: &dyn Fn(&str) -> bool = &gate_fn;
+        let projection = match project_store_gated(
+            root,
+            Some(&schema),
+            allow_partial,
+            restricted.then_some(gate_ref),
+            if restricted { withhold } else { None },
+        ) {
             Ok(p) => p,
             Err(e) => {
                 let mut o = fail(e.to_string());
@@ -237,9 +285,9 @@ pub fn run_recall(
             }
         };
         corpus_digest = projection.corpus_digest.clone();
-        complete = projection.complete;
-        omitted = projection.omitted.clone();
-        if recall_enabled(Some(&effective)) && complete {
+        omitted.extend(projection.omitted.iter().cloned());
+        complete = omitted.is_empty();
+        if recall_enabled(Some(&effective)) && complete && !restricted {
             match recall_index::ensure_fresh(root, Some(&schema), Some(&projection), true, None, true, false) {
                 Err(e) => index_note = Some(format!("index not written ({e}); used a temporary index")),
                 Ok(fresh) => {
@@ -267,7 +315,7 @@ pub fn run_recall(
 
     let pages: Vec<ProjectedPage> = projection_pages
         .iter()
-        .filter(|p| eligible(p, &filters, include_exits, withhold, gate))
+        .filter(|p| eligible(p, &filters, include_exits, withhold, Some(&gate_fn)))
         .cloned()
         .collect();
     let mut hits: Vec<Value>;
@@ -419,23 +467,44 @@ pub fn run_recall(
         engine_used = "scan".into();
     }
 
-    let by_id: Vec<&ProjectedPage> = projection_pages
+    let mut by_id: Vec<ProjectedPage> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for p in projection_pages
         .iter()
-        .filter(|p| withhold.is_none_or(|w| !w(&p.meta)) && gate.is_none_or(|g| g(&p.path)))
-        .collect();
-    let mut index: HashMap<&str, &ProjectedPage> = HashMap::new();
-    let mut ordered: Vec<ProjectedPage> = Vec::new();
-    for p in &by_id {
-        if index.insert(p.page_id.as_str(), p).is_none() {
-            ordered.push((*p).clone());
+        .filter(|p| withhold.is_none_or(|w| !w(&p.meta)) && gate.allows(&p.path))
+    {
+        match index.get(&p.page_id) {
+            Some(&i) => by_id[i] = p.clone(),
+            None => {
+                index.insert(p.page_id.clone(), by_id.len());
+                by_id.push(p.clone());
+            }
         }
     }
-    for hit in hits.iter_mut() {
+    hits.retain(|h| index.contains_key(&pyval::str_(&h["path"])));
+    let retrieve_hops = block(policy, "retrieve")
+        .and_then(|r| r.get("max_hops"))
+        .filter(|v| pyval::truthy(v));
+    let max_hops = match retrieve_hops {
+        Some(v) => as_int(Some(v)),
+        None => as_int(limits.get("max_hops")),
+    };
+    if max_hops > 0 {
+        for page in by_id.iter_mut() {
+            page.edges = gate.edges(page);
+        }
+    }
+    let mut safe_hits: Vec<Value> = Vec::new();
+    for mut hit in hits.into_iter() {
         let key = pyval::str_(&hit["path"]);
-        let Some(page) = index.get(key.as_str()) else { continue };
+        let page = &by_id[index[&key]];
         let Some(obj) = hit.as_object_mut() else { continue };
-        let rel: Vec<Value> = page
-            .edges
+        let edges = if max_hops > 0 {
+            page.edges.clone()
+        } else {
+            gate.edges(page)
+        };
+        let rel: Vec<Value> = edges
             .iter()
             .take(5)
             .map(|e| json!({"path": e["target"], "kind": e["kind"]}))
@@ -449,26 +518,36 @@ pub fn run_recall(
                 obj.insert(key.into(), v.clone());
             }
         }
+        if let Some(sn) = obj.get("snippet").cloned() {
+            obj.insert("snippet".into(), cut_snippet(gate, page, &sn));
+        }
+        if gate.redact(obj) {
+            safe_hits.push(hit);
+        }
     }
+    let hits = safe_hits;
 
-    let retrieve_hops = block(policy, "retrieve")
-        .and_then(|r| r.get("max_hops"))
-        .filter(|v| pyval::truthy(v));
-    let max_hops = match retrieve_hops {
-        Some(v) => as_int(Some(v)),
-        None => as_int(limits.get("max_hops")),
-    };
     let mut neighbourhood_block = Value::Null;
     if max_hops > 0 {
         let seeds: Vec<String> = hits.iter().map(|h| pyval::str_(&h["path"])).collect();
         neighbourhood_block = neighbourhood(
-            &ordered,
+            &by_id,
             &seeds,
             max_hops,
             as_int(limits.get("max_nodes")),
             as_int(limits.get("max_edges")),
             include_exits,
         );
+        if let Some(Value::Array(nodes)) = neighbourhood_block.get_mut("nodes") {
+            let taken = std::mem::take(nodes);
+            for mut node in taken {
+                if let Some(o) = node.as_object_mut()
+                    && gate.redact(o)
+                {
+                    nodes.push(node);
+                }
+            }
+        }
     }
 
     let mut recall = Obj::new();

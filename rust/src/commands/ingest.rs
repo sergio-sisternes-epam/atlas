@@ -194,7 +194,7 @@ fn is_relative_to(path: &str, base: &str) -> bool {
 }
 
 fn find_duplicate(root: &Path, content_hash: &str, domain: Option<&Value>, staging: &str) -> Option<String> {
-    let (envelopes, _) = raw::iter_raw_files(root, true, "staging");
+    let (envelopes, _) = raw::iter_raw_files(root, true, "staging", false);
     for rel in envelopes {
         if is_relative_to(&rel, staging) {
             continue;
@@ -499,7 +499,7 @@ fn bundle_files(bundle: &Path) -> Result<BundleFiles, IngestError> {
     if has_symlink_component(bundle, &[raw::RECEIPTS_DIR]) {
         return fail(4, "ADM-RECEIPT-INVALID", "bundle receipts directory crosses a symlink");
     }
-    let (envs, ptrs) = raw::iter_raw_files(bundle, true, "staging");
+    let (envs, ptrs) = raw::iter_raw_files(bundle, true, "staging", false);
     let rdir = bundle.join(raw::RECEIPTS_DIR);
     let mut recs: Vec<String> = if rdir.is_dir() {
         raw::pyutil::rglob_all(&rdir)

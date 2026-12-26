@@ -201,9 +201,11 @@ pub fn fuse(lists: &[RankedList], k: i64, limit: i64) -> Result<Vec<Value>, Mesh
                     idx
                 }
                 None => {
+                    // An explicitly empty title may have been redacted by recall.
                     let title = match hit.get("title") {
+                        None => stem(&path),
                         Some(t) if pyval::truthy(t) => pyval::str_(t),
-                        _ => stem(&path),
+                        Some(_) => String::new(),
                     };
                     let uri = mesh_scope::node_id(&ranked.atlas_id, &path).map_err(|e| MeshRecallError(e.0))?;
                     let mut obj = Obj::new();
@@ -274,6 +276,7 @@ pub struct MemberAnswer {
     pub engine_used: Value,
     pub driver_note: Value,
     pub path_rejected: bool,
+    pub eligibility: Option<Obj>,
 }
 
 /// `(root, query, limit, engine_override, include_exits)` -> answer or `MemberError` text.
@@ -292,6 +295,7 @@ pub fn store_search(
     engine_override: Option<&str>,
     include_exits: bool,
     include_archived: bool,
+    fleet_policy: Option<&str>,
 ) -> Result<MemberAnswer, String> {
     use crate::commands::search as search_cmd;
     if let Err(e) = crate::core::schema::load_schema(root) {
@@ -308,6 +312,7 @@ pub fn store_search(
         false,
         Some(w),
         include_archived,
+        fleet_policy,
     );
     let payload = &outcome.payload;
     if ["critical", "fail", "partial"].contains(&outcome.render)
@@ -336,6 +341,11 @@ pub fn store_search(
         engine_used: get("engine_used"),
         driver_note: get("driver_note"),
         path_rejected: rejected,
+        eligibility: payload
+            .get("eligibility")
+            .filter(|e| pyval::truthy(e))
+            .and_then(Value::as_object)
+            .cloned(),
     })
 }
 
@@ -399,6 +409,7 @@ fn pinned<T>(member: &Member, mesh: &Mesh, f: impl FnOnce() -> T) -> T {
 }
 
 /// Ask every included member for `2 x limit` hits, fuse, and build the M12 payload.
+#[allow(clippy::too_many_arguments)]
 pub fn federate(
     settings: &Settings,
     query: &str,
@@ -407,6 +418,7 @@ pub fn federate(
     include_exits: bool,
     search: Option<MemberSearch>,
     include_archived: bool,
+    fleet_policy: Option<&str>,
 ) -> Result<(Obj, i32), MeshRecallError> {
     let mesh = match (&settings.mesh, settings.scope.as_str()) {
         (Some(m), "mesh") => m,
@@ -415,8 +427,9 @@ pub fn federate(
     if limit < 0 {
         return Err(MeshRecallError(LIMIT_ERROR.into()));
     }
-    let default_search =
-        |root: &Path, q: &str, l: i64, e: Option<&str>, x: bool| store_search(root, q, l, e, x, include_archived);
+    let default_search = |root: &Path, q: &str, l: i64, e: Option<&str>, x: bool| {
+        store_search(root, q, l, e, x, include_archived, fleet_policy)
+    };
     let run_member: MemberSearch = match search {
         Some(s) => s,
         None => &default_search,
@@ -424,8 +437,19 @@ pub fn federate(
     let per_member = limit * OVERFETCH;
     let mut records: Vec<Value> = Vec::new();
     let mut lists: Vec<RankedList> = Vec::new();
+    let mut digests: Vec<(String, Value)> = Vec::new();
+    let excluded_keys = ["raw", "staging", "closed_id", "archive", "exits", "log"];
+    let mut excluded: Vec<i64> = vec![0; excluded_keys.len()];
+    let mut warnings: Vec<String> = Vec::new();
     let mut complete = true;
-    for member in mesh_scope::members(mesh) {
+    let members = mesh_scope::members(mesh);
+    let ok_roots: Vec<PathBuf> = members
+        .iter()
+        .filter(|m| m.status == mesh_scope::STATUS_OK)
+        .map(|m| m.root.clone())
+        .collect();
+    let captures = std::rc::Rc::new(crate::core::xref::RawCaptures::of(ok_roots));
+    for member in members {
         if member.status != mesh_scope::STATUS_OK {
             records.push(Value::Object(member_record(&member, member.status)));
             continue;
@@ -433,7 +457,11 @@ pub fn federate(
         let mut record = member_record(&member, mesh_scope::STATUS_OK);
         let root: PathBuf = member.root.clone();
         let (answer, _) = pinned(&member, mesh, || {
-            paths::mesh_walks(|| run_member(&root, query, per_member, engine_override, include_exits))
+            let captures = captures.clone();
+            let check: paths::RawAliasCheck = std::rc::Rc::new(move |st| captures.aliased_by(st).unwrap_or(true));
+            paths::mesh_walks_with(Some(check), || {
+                run_member(&root, query, per_member, engine_override, include_exits)
+            })
         });
         let answer = match answer {
             Ok(a) => a,
@@ -441,6 +469,7 @@ pub fn federate(
                 complete = false;
                 record.insert("status".into(), json!(STATUS_ERROR));
                 record.insert("error".into(), json!(short(&e)));
+                warnings.push(format!("{}: {}", member.atlas_id, short(&e)));
                 records.push(Value::Object(record));
                 continue;
             }
@@ -451,6 +480,16 @@ pub fn federate(
         } else {
             member_hits
         };
+        if let Some(el) = &answer.eligibility {
+            digests.push((
+                member.atlas_id.clone(),
+                el.get("manifest_digest").cloned().unwrap_or(Value::Null),
+            ));
+            let counts = el.get("excluded_counts").and_then(Value::as_object);
+            for (i, key) in excluded_keys.iter().enumerate() {
+                excluded[i] += counts.and_then(|c| c.get(*key)).and_then(Value::as_i64).unwrap_or(0);
+            }
+        }
         record.insert("engine_requested".into(), answer.engine_requested.clone());
         record.insert("engine_used".into(), answer.engine_used.clone());
         record.insert("driver_note".into(), answer.driver_note.clone());
@@ -486,6 +525,23 @@ pub fn federate(
     payload.insert("count".into(), json!(fused.len()));
     payload.insert("hits".into(), Value::Array(fused));
     payload.insert("members".into(), Value::Array(records));
+    let pairs: Vec<Value> = digests.into_iter().map(|(a, d)| json!([a, d])).collect();
+    let digest = crate::util::sha256_hex(crate::pyjson::dumps(&Value::Array(pairs)).as_bytes());
+    let mut counts = Obj::new();
+    for (i, key) in excluded_keys.iter().enumerate() {
+        counts.insert((*key).into(), json!(excluded[i]));
+    }
+    payload.insert(
+        "eligibility".into(),
+        json!({
+            "mode": if include_archived { "historical" } else { "default" },
+            "manifest_digest": format!("sha256:{digest}"),
+            "excluded_counts": counts,
+        }),
+    );
+    if !warnings.is_empty() {
+        payload.insert("warnings".into(), json!(warnings));
+    }
     Ok((payload, if complete { 0 } else { 1 }))
 }
 

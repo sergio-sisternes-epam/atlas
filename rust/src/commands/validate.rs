@@ -406,6 +406,22 @@ pub fn run_args(a: &ValidateArgs) -> i32 {
     warnings.extend(v015.warnings.iter().cloned().map(Value::Object));
     info.extend(v015.info.iter().cloned().map(Value::Object));
 
+    let mut eligibility_info = Value::Null;
+    if !a.dry_run && critical.is_empty() {
+        let digest = v015.extras.get("_policy_digest").and_then(Value::as_str);
+        let published = crate::core::eligibility::guard_publication(&r)
+            .map_err(|e| e.0)
+            .and_then(|_| compile_v015::write_eligibility(&r, sch, digest));
+        match published {
+            Ok(v) => eligibility_info = v,
+            Err(e) => critical.push(crit(
+                "recall_index",
+                ".atlas/indexes/eligibility",
+                format!("failed to publish eligibility manifest: {e}"),
+            )),
+        }
+    }
+
     let mut index_info = Value::Null;
     if !focused && critical.is_empty() && recall_enabled(sch) {
         if a.dry_run {
@@ -428,25 +444,6 @@ pub fn run_args(a: &ValidateArgs) -> i32 {
                     ));
                 }
             }
-        }
-    }
-
-    let mut eligibility_info = Value::Null;
-    let mut v015_active = false;
-    if sch.is_some() {
-        v015_active = a.fleet_policy.as_deref().is_some_and(|f| !f.is_empty())
-            || crate::core::eligibility::is_active(&r, sch, None);
-    }
-    if v015_active && !a.dry_run && !focused && critical.is_empty() {
-        let digest = v015.extras.get("_policy_digest").and_then(Value::as_str);
-        match compile_v015::write_eligibility(&r, sch, digest) {
-            Ok(v) => eligibility_info = v,
-            Err(e) => info.push(json!({
-                "id": "eligibility_manifest",
-                "path": ".atlas/indexes/eligibility",
-                "msg": format!("eligibility manifest not written: {e}"),
-                "severity": "info",
-            })),
         }
     }
 
@@ -506,14 +503,12 @@ pub fn run_args(a: &ValidateArgs) -> i32 {
     result.insert("recall_index".into(), index_info);
     result.insert("dry_run".into(), json!(a.dry_run));
     result.insert("memory_rung".into(), json!(memory_rung_v));
-    if v015_active {
-        let ex = |k: &str| v015.extras.get(k).cloned().unwrap_or(Value::Null);
-        result.insert("capabilities".into(), ex("capabilities"));
-        result.insert("policy".into(), ex("policy"));
-        result.insert("jdex".into(), ex("jdex"));
-        result.insert("raw".into(), ex("raw"));
-        result.insert("eligibility".into(), eligibility_info);
-    }
+    let ex = |k: &str| v015.extras.get(k).cloned().unwrap_or(Value::Null);
+    result.insert("capabilities".into(), ex("capabilities"));
+    result.insert("policy".into(), ex("policy"));
+    result.insert("jdex".into(), ex("jdex"));
+    result.insert("raw".into(), ex("raw"));
+    result.insert("eligibility".into(), eligibility_info);
 
     if a.as_json {
         out::json2(&Value::Object(result));

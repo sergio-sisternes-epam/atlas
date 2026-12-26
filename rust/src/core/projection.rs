@@ -1,24 +1,25 @@
 //! Port of `scripts/atlas_cli/core/projection.py`: current-tree page
 //! projection for SMR, corpus digests and cheap fingerprints.
 
-use crate::core::frontmatter::{PageError, read_page};
+use crate::core::frontmatter::{CLASSIFYING_KEYS, PageError, is_raw_type, read_header, split_fm, split_fm_v2};
 use crate::core::overlay::overlay_files;
 use crate::core::paths::{
-    CONTRACT_NAME, SCHEMA_NAME, is_symlink_entry, note_skipped_symlink, rel, resolve, skipping_symlinks, store_root,
+    CONTRACT_NAME, SCHEMA_NAME, is_symlink_entry, note_skipped_symlink, raw_alias, rel, resolve, skipping_symlinks,
+    store_raw_captures, store_root,
 };
 use crate::core::pyval::{self, strip};
 use crate::core::recall_config::schema_version;
 use crate::core::schema::staging_dir_name;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub type Obj = Map<String, Value>;
 
 pub const SKIP_TOP: [&str; 6] = ["templates", ".atlas-index", ".atlas", "mesh", "schema.d", ".git"];
 pub const OVERLAY_DIR: &str = "schema.d";
-pub const PROJECTION_VERSION: u32 = 3;
+pub const PROJECTION_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectionError(pub String);
@@ -109,15 +110,32 @@ pub fn os_walk(root: &Path, visit: &mut WalkVisitor<'_>) {
 }
 
 pub fn eligible_paths(root: &Path, schema: Option<&Obj>) -> Vec<PathBuf> {
+    eligible_paths_preview(root, schema, None)
+}
+
+/// `eligible_paths(root, schema, preview_paths=...)`: with `preview_paths`,
+/// also remember excluded directory and alias spellings for one query.
+pub fn eligible_paths_preview(
+    root: &Path,
+    schema: Option<&Obj>,
+    mut preview_paths: Option<&mut BTreeSet<String>>,
+) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
     if skipping_symlinks() && is_symlink_entry(root) {
         return Vec::new();
     }
     let staging = staging_dir_name(schema);
-    let skip = |s: &str| SKIP_TOP.contains(&s) || s == staging;
+    let skip = |s: &str| SKIP_TOP.contains(&s) || s == "staging" || s == staging;
     let mut out = Vec::new();
     let root_r = resolve(root);
     let staging_r = resolve(&root.join(&staging));
     let mesh = skipping_symlinks();
+    let captures = store_raw_captures(root, true);
+    let lexical = |p: &Path| -> String {
+        p.strip_prefix(root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
+    };
     os_walk(root, &mut |here, dirnames, filenames| {
         let here_r = resolve(here);
         let Ok(parts) = here_r.strip_prefix(&root_r) else {
@@ -130,11 +148,32 @@ pub fn eligible_paths(root: &Path, schema: Option<&Obj>) -> Vec<PathBuf> {
             dirnames.clear();
             return;
         }
+        if let Some(preview) = preview_paths.as_deref_mut() {
+            for d in dirnames.iter() {
+                if skip(d) || is_symlink_entry(&here.join(d)) {
+                    preview.insert(format!("{}/", lexical(&here.join(d))));
+                }
+            }
+        }
         dirnames.retain(|d| !skip(d));
         if mesh {
             dirnames.retain(|d| !is_symlink_entry(&here.join(d)));
         }
         for name in filenames {
+            if let Some(preview) = preview_paths.as_deref_mut() {
+                let entry = here.join(name);
+                let remember = if name.ends_with(".md") || name.ends_with(".raw.blob") {
+                    true
+                } else {
+                    match std::fs::symlink_metadata(&entry) {
+                        Ok(info) => info.file_type().is_symlink() || info.nlink() > 1,
+                        Err(_) => false,
+                    }
+                };
+                if remember {
+                    preview.insert(lexical(&entry));
+                }
+            }
             if !name.ends_with(".md") || name.ends_with(".raw.md") {
                 continue;
             }
@@ -143,8 +182,7 @@ pub fn eligible_paths(root: &Path, schema: Option<&Obj>) -> Vec<PathBuf> {
                 continue;
             }
             let target = resolve(&path);
-            let tname = file_name(&target);
-            if tname.ends_with(".raw.md") || tname.ends_with(".raw.blob") || target.starts_with(&staging_r) {
+            if target.starts_with(&staging_r) {
                 continue;
             }
             if let Ok(tparts) = target.strip_prefix(&root_r) {
@@ -156,7 +194,9 @@ pub fn eligible_paths(root: &Path, schema: Option<&Obj>) -> Vec<PathBuf> {
                     continue;
                 }
             }
-            if path.is_file() {
+            if path.is_file()
+                && (!target.starts_with(&root_r) || matches!(raw_alias(root, &path, Some(&captures)), Ok(false)))
+            {
                 out.push(path);
             }
         }
@@ -298,6 +338,8 @@ pub fn content_digest(root: &Path, schema: Option<&Obj>, paths: Option<&[PathBuf
         Some(p) => p.to_vec(),
         None => eligible_paths(root, schema),
     };
+    let version = schema_version(schema);
+    let mut seen_page_ids: HashSet<String> = HashSet::new();
     for path in page_paths {
         if skipping_symlinks() && is_symlink_entry(&path) {
             note_skipped_symlink(&path, "page");
@@ -306,8 +348,19 @@ pub fn content_digest(root: &Path, schema: Option<&Obj>, paths: Option<&[PathBuf
         if !contained(root, &path) {
             return None;
         }
+        let name = file_name(&path);
+        if name.ends_with(".raw.md") || name.ends_with(".raw.blob") {
+            continue;
+        }
+        if is_raw_type(&read_header(&path, &version).ok()?) {
+            continue;
+        }
         let raw = std::fs::read(&path).ok()?;
-        entries.push((rel(root, &path), sha256_bytes(&raw)));
+        let page_id = rel(root, &path);
+        if !seen_page_ids.insert(page_id.clone()) {
+            continue;
+        }
+        entries.push((page_id, sha256_bytes(&raw)));
     }
     Some(corpus_digest(entries))
 }
@@ -358,11 +411,28 @@ pub fn edges_from_meta(meta: &Obj) -> Vec<Value> {
 }
 
 pub fn project_store(root: &Path, schema: Option<&Obj>, allow_partial: bool) -> Result<Projection, ProjectionError> {
+    project_store_gated(root, schema, allow_partial, None, None)
+}
+
+/// Page-id admission gate for [`project_store_gated`].
+pub type Gate<'a> = &'a dyn Fn(&str) -> bool;
+/// Header-based withholding predicate for [`project_store_gated`].
+pub type Withhold<'a> = &'a dyn Fn(&Obj) -> bool;
+
+/// `project_store(root, schema, allow_partial, gate=, withhold=)`.
+pub fn project_store_gated(
+    root: &Path,
+    schema: Option<&Obj>,
+    allow_partial: bool,
+    gate: Option<Gate<'_>>,
+    withhold: Option<Withhold<'_>>,
+) -> Result<Projection, ProjectionError> {
     let version = schema_version(schema);
     let mut pages = Vec::new();
     let mut omitted: Vec<Value> = Vec::new();
     let mut entries = input_entries(root);
     let paths = eligible_paths(root, schema);
+    let mut seen_page_ids: HashSet<String> = HashSet::new();
     let omit = |omitted: &mut Vec<Value>, path: &Path, reason: String| {
         omitted.push(json!({"path": rel(root, path), "reason": reason}));
     };
@@ -373,6 +443,25 @@ pub fn project_store(root: &Path, schema: Option<&Obj>, allow_partial: bool) -> 
         }
         if !contained(root, path) {
             omit(&mut omitted, path, "root_escape".into());
+            continue;
+        }
+        if let Some(gate) = gate
+            && !gate(&rel(root, path))
+        {
+            continue;
+        }
+        let header = match read_header(path, &version) {
+            Ok(h) => h,
+            Err(PageError::Frontmatter(e)) => {
+                omit(&mut omitted, path, format!("parse:{}", e.0));
+                continue;
+            }
+            Err(PageError::Os(e)) => {
+                omit(&mut omitted, path, format!("unreadable:{e}"));
+                continue;
+            }
+        };
+        if is_raw_type(&header) || withhold.is_some_and(|w| w(&header)) {
             continue;
         }
         let raw = match std::fs::read(path) {
@@ -386,8 +475,33 @@ pub fn project_store(root: &Path, schema: Option<&Obj>, allow_partial: bool) -> 
                 continue;
             }
         };
+        let text = String::from_utf8_lossy(&raw).replace("\r\n", "\n").replace('\r', "\n");
+        let parsed = if version == "2.0" {
+            split_fm_v2(&text)
+        } else {
+            Ok(split_fm(&text))
+        };
+        let (mut meta, body) = match parsed {
+            Ok(x) => x,
+            Err(e) => {
+                omit(&mut omitted, path, format!("parse:{}", e.0));
+                continue;
+            }
+        };
+        if is_raw_type(&meta) {
+            continue;
+        }
+        for k in CLASSIFYING_KEYS {
+            if let Some(v) = header.get(k) {
+                meta.insert(k.to_string(), v.clone());
+            }
+        }
+        let page_id = rel(root, path);
+        if !seen_page_ids.insert(page_id.clone()) {
+            continue;
+        }
         let digest = sha256_bytes(&raw);
-        entries.push((rel(root, path), digest.clone()));
+        entries.push((page_id.clone(), digest.clone()));
         let name = file_name(path);
         let role = if name == "log.md" {
             "log"
@@ -396,23 +510,14 @@ pub fn project_store(root: &Path, schema: Option<&Obj>, allow_partial: bool) -> 
         } else {
             "concept"
         };
-        let (meta, body) = match read_page(path, &version) {
-            Ok(x) => x,
-            Err(PageError::Frontmatter(e)) => {
-                omit(&mut omitted, path, format!("parse:{}", e.0));
-                continue;
-            }
-            Err(PageError::Os(e)) => {
-                omit(&mut omitted, path, format!("unreadable:{e}"));
-                continue;
-            }
-        };
-        let page_id = rel(root, path);
         let title = match meta.get("title") {
             Some(t) if pyval::truthy(t) => pyval::str_(t),
             _ => stem(path),
         };
-        let description = pyval::str_or_empty(meta.get("description"));
+        let description = match meta.get("description") {
+            Some(d) if pyval::truthy(d) => pyval::str_(d),
+            _ => String::new(),
+        };
         let edges = edges_from_meta(&meta);
         pages.push(ProjectedPage {
             page_id: page_id.clone(),

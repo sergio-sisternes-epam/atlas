@@ -359,54 +359,46 @@ pub fn ignores_in(text: &str) -> BTreeSet<String> {
     IGNORE_RE.captures_iter(text).map(|c| c[1].to_lowercase()).collect()
 }
 
+/// `_inline_destinations(text)`: decoded inline link destinations.
+pub fn inline_link_destinations(text: &str) -> Vec<String> {
+    use crate::core::markdown_links as ml;
+    ml::inline_destinations(text)
+        .into_iter()
+        .map(|(_, _, d)| ml::decode_reference_destination(&d))
+        .collect()
+}
+
 /// `_check_internal_links(root, path, body)`.
 pub fn check_internal_links(root: &Path, path: &Path, body: &str) -> Vec<Value> {
+    use crate::core::markdown_links as ml;
     let mut issues = Vec::new();
     let parent = path.parent().unwrap_or(Path::new(""));
-    let mut targets: Vec<String> = MD_LINK
-        .captures_iter(body)
-        .map(|c| pyval::strip(&c[2]).to_string())
-        .collect();
+    let mut targets = inline_link_destinations(body);
     targets.extend(
-        crate::core::markdown_links::reference_destinations(body)
+        ml::reference_destinations(body)
             .into_iter()
-            .map(|(_, _, d)| d),
+            .map(|(_, _, d)| ml::decode_reference_destination(&d)),
     );
-    let skip = ["http://", "https://", "mailto:", "atlas://", "#"];
-    for target in targets {
-        if starts_with_any(&target, &skip) {
+    for destination in targets {
+        if starts_with_any(&destination, &["http://", "https://", "mailto:", "atlas://"]) {
             continue;
         }
-        let target: String = if target.starts_with('<') && target.contains('>') {
-            let inner = &target[1..target.find('>').unwrap_or(1)];
-            let t = inner.split('#').next().unwrap_or("").to_string();
-            if t.is_empty() {
-                continue;
-            }
-            t
-        } else {
-            // Python raises IndexError on a whitespace-only destination; skip it.
-            let Some(w) = first_word(&target) else { continue };
-            let t = strip_quotes(w).split('#').next().unwrap_or("").to_string();
-            if t.is_empty() {
-                continue;
-            }
-            t
-        };
-        if starts_with_any(&target, &skip) {
+        let (target, _) = ml::split_local_destination(&destination);
+        if target.is_empty() {
             continue;
         }
-        let cand = paths::resolve(&parent.join(&target));
-        if !cand.exists() {
-            let cand2 = paths::resolve(&root.join(target.trim_start_matches('/')));
-            if !cand2.exists() {
-                issues.push(issue(
-                    "internal_links",
-                    &rel(root, path),
-                    format!("broken link: {target}"),
-                ));
-            }
+        let invalid = target.contains('\0');
+        if !invalid
+            && (paths::resolve(&parent.join(&target)).exists()
+                || paths::resolve(&root.join(target.trim_start_matches('/'))).exists())
+        {
+            continue;
         }
+        issues.push(issue(
+            "internal_links",
+            &rel(root, path),
+            format!("broken link: {}", if invalid { &destination } else { &target }),
+        ));
     }
     issues
 }
@@ -780,14 +772,35 @@ pub fn finding_in_focus(
 
 // ------------------------------------------------------------------ atlas:// ids
 
+/// `_raw_evidence_page(root, path, version, captures)`: raw evidence or an
+/// alias of it; anything that cannot be classified counts as evidence.
+pub fn raw_evidence_page(root: &Path, path: &Path, version: &str, captures: &crate::core::xref::RawCaptures) -> bool {
+    if !path.is_file() {
+        return true;
+    }
+    match paths::raw_alias(root, path, Some(captures)) {
+        Ok(false) => {}
+        _ => return true,
+    }
+    match crate::core::frontmatter::read_header(path, version) {
+        Ok(meta) => crate::core::frontmatter::is_raw_type(&meta),
+        Err(_) => true,
+    }
+}
+
 /// `_unknown_atlas_uri_warnings(root)`.
 pub fn unknown_atlas_uri_warnings(root: &Path) -> Vec<Value> {
     let mut issues = Vec::new();
     let ids =
         crate::core::meshfile::known_ids(&crate::core::meshfile::find_project_root(Some(root))).unwrap_or_default();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let version = match crate::core::schema::load_schema(root) {
+        Ok(s) if !s.is_empty() => crate::core::recall_config::schema_version(Some(&s)),
+        _ => "1.0".to_string(),
+    };
+    let captures = paths::store_raw_captures(root, true);
     for path in py_rglob(root, &|n| n.ends_with(".md")) {
-        if file_name(&path).ends_with(".raw.md") {
+        if file_name(&path).ends_with(".raw.md") || raw_evidence_page(root, &path, &version, &captures) {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -1164,16 +1177,9 @@ pub fn memory_findings(root: &Path, schema: Option<&Obj>, staging_name: &str, ru
     findings
 }
 
-/// The local link targets of `text` (`MD_LINK` destinations then wikilinks).
+/// The local link targets of `text` (inline destinations then wikilinks).
 fn link_targets(text: &str) -> Vec<String> {
-    let mut targets: Vec<String> = Vec::new();
-    for c in MD_LINK.captures_iter(text) {
-        let d = pyval::strip(&c[2]);
-        // Python raises IndexError on a whitespace-only destination; skip it.
-        if let Some(w) = first_word(d) {
-            targets.push(strip_quotes(w).to_string());
-        }
-    }
+    let mut targets = inline_link_destinations(text);
     targets.extend(WIKILINK.captures_iter(text).map(|c| pyval::strip(&c[1]).to_string()));
     targets
 }
@@ -1359,13 +1365,10 @@ pub fn schema_cue_findings(root: &Path, schema: Option<&Obj>, staging_name: &str
         let text = crate::util::read_text_lossy(&index).unwrap_or_default();
         let parent = index.parent().unwrap_or(Path::new(""));
         for (number, line) in visible_cue_items(&text) {
-            let mut targets: Vec<String> = Vec::new();
-            for c in MD_LINK.captures_iter(&line) {
-                let d = pyval::strip(&c[2]);
-                if let Some(w) = first_word(d) {
-                    targets.push(strip_quotes(w).to_string());
-                }
-            }
+            let mut targets: Vec<String> = inline_link_destinations(&line)
+                .into_iter()
+                .filter(|t| !pyval::strip(t).is_empty())
+                .collect();
             targets.extend(WIKILINK.captures_iter(&line).map(|c| pyval::strip(&c[1]).to_string()));
             for target in targets {
                 if starts_with_any(&target, &["http://", "https://", "mailto:", "atlas://", "#"]) {

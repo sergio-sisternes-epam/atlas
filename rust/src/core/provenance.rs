@@ -66,18 +66,44 @@ fn clean_target(target: &str) -> String {
     pyval::strip(target).replace('\\', "/")
 }
 
-pub fn resolve_target(root: &Path, page_rel: &str, target: &str) -> Option<String> {
-    let mut t = clean_target(target);
+/// `local_targets(page_rel, target, markdown=)`: provenance tries the root
+/// first; Markdown tries the page's directory first.
+pub fn local_targets(page_rel: &str, target: &str, markdown: bool) -> Vec<String> {
+    let mut t = pyval::strip(target).replace('\\', "/");
     while let Some(rest) = t.strip_prefix("./") {
         t = rest.to_string();
     }
     if t.starts_with('/') || t.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let dir = match page_rel.rfind('/') {
+        Some(i) => {
+            let head = &page_rel[..=i];
+            if head.chars().all(|c| c == '/') {
+                head.to_string()
+            } else {
+                head.trim_end_matches('/').to_string()
+            }
+        }
+        None => String::new(),
+    };
+    let local = if dir.is_empty() {
+        t.clone()
+    } else if dir.ends_with('/') {
+        format!("{dir}{t}")
+    } else {
+        format!("{dir}/{t}")
+    };
+    if local == t {
+        return vec![t];
+    }
+    if markdown { vec![local, t] } else { vec![t, local] }
+}
+
+pub fn resolve_target(root: &Path, page_rel: &str, target: &str) -> Option<String> {
     let root_r = resolve(root);
-    let page_parent = root.join(page_rel).parent().map(Path::to_path_buf).unwrap_or_default();
-    for cand in [root.join(&t), page_parent.join(&t)] {
-        let Some(r) = relative_to(&resolve(&cand), &root_r) else {
+    for candidate in local_targets(page_rel, target, false) {
+        let Some(r) = relative_to(&resolve(&root.join(&candidate)), &root_r) else {
             continue;
         };
         if root.join(&r).is_file() {

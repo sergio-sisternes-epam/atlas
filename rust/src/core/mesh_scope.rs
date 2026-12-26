@@ -502,7 +502,7 @@ fn parent_chain(start: &Path) -> Vec<PathBuf> {
 }
 
 /// Only a missing listing can be skipped during strict lexical discovery.
-fn strict_listing(path: &Path) -> Result<bool, MeshScopeError> {
+pub(crate) fn strict_listing(path: &Path) -> Result<bool, MeshScopeError> {
     let mode = match std::fs::symlink_metadata(path) {
         Ok(m) => m.file_type(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),

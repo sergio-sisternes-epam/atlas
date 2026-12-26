@@ -1,19 +1,19 @@
 //! Port of `scripts/atlas_cli/core/eligibility.py`: one function decides
 //! which pages any recall backend may read.
 
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeSet, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use crate::core::capabilities::{RULES_VERSION, effective, file_digest};
-use crate::core::frontmatter::{MAX_FRONTMATTER_BYTES, read_page, split_fm, split_fm_v2};
+use crate::core::frontmatter::{PageError, is_raw_type, read_header};
 use crate::core::index_location::{self, IndexLocationError};
 use crate::core::paths;
 use crate::core::pyval;
 use crate::core::recall_config::schema_version;
-use crate::core::schema::{find_contract_path, staging_dir_name};
+use crate::core::schema::{find_contract_path, load_schema, staging_dir_name};
 use crate::core::{fleet_policy, jdex, raw};
 use crate::pyjson::{self, Opts};
 
@@ -21,7 +21,7 @@ type Obj = Map<String, Value>;
 
 pub const EXIT_STATES: [&str; 3] = ["terminated", "deprecated", "superseded"];
 pub const MANIFEST_VERSION: i64 = 1;
-pub const PAGE_CACHE_VERSION: i64 = 1;
+pub const PAGE_CACHE_VERSION: i64 = 2;
 pub const PAGE_CACHE_NAME: &str = "page-cache.json";
 pub const RACY_WINDOW_NS: i128 = 2_000_000_000;
 
@@ -50,6 +50,17 @@ fn historical_prefixes(root: &Path, schema: Option<&Obj>) -> Result<(Vec<String>
     if !pyval::truthy_opt(eff.jdex.get("enabled")) {
         return Ok((Vec::new(), None));
     }
+    let path = jdex::registry_path(root, &jdex::registry_rel(schema)).map_err(|e| EligibilityError(e.to_string()))?;
+    if path.is_file() {
+        let alias = paths::raw_alias(root, &path, None).map_err(|e| EligibilityError(e.to_string()))?;
+        let typed = || -> Result<bool, EligibilityError> {
+            let meta = read_header(&path, &schema_version(schema)).map_err(page_error)?;
+            Ok(is_raw_type(&meta))
+        };
+        if alias || typed()? {
+            return Err(EligibilityError("JDex registry cannot be raw evidence".into()));
+        }
+    }
     let (reg, err) = jdex::load_registry(root, schema);
     let Some(reg) = reg else {
         return Err(EligibilityError(format!(
@@ -57,8 +68,14 @@ fn historical_prefixes(root: &Path, schema: Option<&Obj>) -> Result<(Vec<String>
             err.unwrap_or_else(|| "None".into())
         )));
     };
-    let registry = pyval::str_or_empty(eff.jdex.get("registry"));
-    Ok((jdex::closed_folders(root, &reg), file_digest(&root.join(registry))))
+    Ok((jdex::closed_folders(root, &reg), file_digest(&path)))
+}
+
+fn page_error(e: PageError) -> EligibilityError {
+    match e {
+        PageError::Frontmatter(f) => EligibilityError(f.0),
+        PageError::Os(o) => EligibilityError(o),
+    }
 }
 
 fn freshness_key(path: &Path) -> std::io::Result<Value> {
@@ -77,7 +94,7 @@ fn cache_header(schema: Option<&Obj>, version: &str) -> Value {
     })
 }
 
-fn cache_path(root: &Path) -> Result<PathBuf, IndexLocationError> {
+fn cache_path(root: &Path) -> Result<PathBuf, EligibilityError> {
     Ok(manifest_path(root)?.with_file_name(PAGE_CACHE_NAME))
 }
 
@@ -152,81 +169,18 @@ fn save_page_cache(root: &Path, header: &Value, entries: &Obj) {
     let _ = write_replace(parent, ".page-cache-", &path, &text);
 }
 
-fn classify(path: &Path, version: &str) -> &'static str {
-    let meta = read_page(path, version).map(|(m, _)| m).unwrap_or_default();
-    if pyval::strip(&or_str(meta.get("type"))).to_lowercase() == "raw" {
-        return "raw";
+fn classify(path: &Path, version: &str) -> Result<&'static str, PageError> {
+    let meta = read_header(path, version)?;
+    if is_raw_type(&meta) {
+        return Ok("raw");
     }
     if is_exit(&meta) {
-        return "exit";
+        return Ok("exit");
     }
-    "page"
+    Ok("page")
 }
 
-/// `stream.readline(limit)` on a binary stream.
-fn readline(r: &mut impl BufRead, limit: usize) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while out.len() < limit {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            break;
-        }
-        let want = limit - out.len();
-        match buf.iter().take(want).position(|b| *b == b'\n') {
-            Some(i) => {
-                out.extend_from_slice(&buf[..=i]);
-                r.consume(i + 1);
-                break;
-            }
-            None => {
-                let n = buf.len().min(want);
-                out.extend_from_slice(&buf[..n]);
-                r.consume(n);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn rstrip_crlf(b: &[u8]) -> &[u8] {
-    let mut end = b.len();
-    while end > 0 && (b[end - 1] == b'\r' || b[end - 1] == b'\n') {
-        end -= 1;
-    }
-    &b[..end]
-}
-
-fn cached_page_is_raw(path: &Path, version: &str) -> Option<bool> {
-    let mut stream = BufReader::new(std::fs::File::open(path).ok()?);
-    let limit = MAX_FRONTMATTER_BYTES + 5;
-    let first = readline(&mut stream, limit).ok()?;
-    if rstrip_crlf(&first) != b"---" {
-        if first.starts_with(b"---") {
-            return None;
-        }
-        return Some(false);
-    }
-    let mut data = first;
-    while data.len() <= MAX_FRONTMATTER_BYTES {
-        let line = readline(&mut stream, limit - data.len()).ok()?;
-        if line.is_empty() {
-            return Some(false);
-        }
-        data.extend_from_slice(&line);
-        if rstrip_crlf(&line) == b"---" {
-            let text = String::from_utf8_lossy(&data).into_owned();
-            let meta = if pyval::strip(version) == "2.0" {
-                split_fm_v2(&text).ok()?.0
-            } else {
-                split_fm(&text).0
-            };
-            return Some(pyval::strip(&or_str(meta.get("type"))).to_lowercase() == "raw");
-        }
-    }
-    None
-}
-
-/// Count files under `dir` (`rglob("*")` + `is_file()`; symlinked dirs are not walked).
+/// `rglob("*")` file count, skipping symlinks (symlinked dirs are not walked).
 fn count_files(dir: &Path) -> usize {
     let mut n = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -234,6 +188,9 @@ fn count_files(dir: &Path) -> usize {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let p = e.path();
+            if p.is_symlink() {
+                continue;
+            }
             if p.is_file() {
                 n += 1;
             }
@@ -260,10 +217,23 @@ pub fn compute(
     cache: bool,
     save_cache: bool,
 ) -> Result<Obj, EligibilityError> {
-    let jdex_on = pyval::truthy_opt(effective(schema).jdex.get("enabled"));
+    compute_with(root, schema, policy_digest, cache, save_cache, None, None)
+}
+
+/// `compute(..., omitted=, preview_paths=)`: `omitted` is supplied only for an
+/// explicitly requested partial projection.
+pub fn compute_with(
+    root: &Path,
+    schema: Option<&Obj>,
+    policy_digest: Option<&str>,
+    cache: bool,
+    save_cache: bool,
+    mut omitted: Option<&mut Vec<Obj>>,
+    preview_paths: Option<&mut BTreeSet<String>>,
+) -> Result<Obj, EligibilityError> {
     let (closed, registry_digest) = historical_prefixes(root, schema)?;
-    let paths_ = crate::core::projection::eligible_paths(root, schema);
-    let (envelopes, payloads) = raw::iter_raw_files(root, true, "staging");
+    let paths_ = crate::core::projection::eligible_paths_preview(root, schema, preview_paths);
+    let (envelopes, payloads) = raw::iter_raw_files(root, true, "staging", false);
     let version = match schema {
         Some(s) if !s.is_empty() => schema_version(Some(s)),
         _ => "1.0".to_string(),
@@ -272,7 +242,7 @@ pub fn compute(
     let staging_dir = root.join(&staging);
     let root_resolved = paths::resolve(root);
     let staging_resolved = paths::resolve(&staging_dir);
-    let staging_count = if staging_dir.is_dir() {
+    let staging_count = if !staging_dir.is_symlink() && staging_dir.is_dir() {
         count_files(&staging_dir)
     } else {
         0
@@ -282,6 +252,20 @@ pub fn compute(
     let mut exits: Vec<(String, bool)> = Vec::new();
     let mut c_raw = envelopes.len() + payloads.len();
     let (mut c_closed, mut c_archive, mut c_exits, mut c_log) = (0usize, 0usize, 0usize, 0usize);
+    let historical_path =
+        |p: &str| closed.iter().any(|c| p == c || p.starts_with(&format!("{c}/"))) || jdex::is_archive_path(p);
+    let historical_ids: HashSet<String> = paths_
+        .iter()
+        .filter(|path| {
+            let lexical = path
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            historical_path(&lexical) || historical_path(&paths::rel(root, path))
+        })
+        .map(|path| paths::rel(root, path))
+        .collect();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     let header = cache_header(schema, &version);
     let cached = if cache {
         load_page_cache(root, &header)
@@ -292,6 +276,9 @@ pub fn compute(
     let racy_after = now_ns() - RACY_WINDOW_NS;
     for path in &paths_ {
         let r = paths::rel(root, path);
+        if !seen_paths.insert(r.clone()) {
+            continue;
+        }
         let target = paths::resolve(path);
         if !target.starts_with(&root_resolved) || target.starts_with(&staging_resolved) {
             continue;
@@ -303,34 +290,40 @@ pub fn compute(
             c_log += 1;
             continue;
         }
-        let mut is_hist = false;
+        let is_hist = historical_ids.contains(&r);
         if closed.iter().any(|c| r == *c || r.starts_with(&format!("{c}/"))) {
             c_closed += 1;
-            is_hist = true;
-        } else if jdex_on && jdex::is_archive_path(&r) {
+        } else if jdex::is_archive_path(&r) || is_hist {
             c_archive += 1;
-            is_hist = true;
         }
         let key = if cache { freshness_key(path).ok() } else { None };
-        let hit_class = key
+        let hit_raw = key
             .as_ref()
             .and_then(|_| cached.get(&r))
             .and_then(Value::as_object)
             .filter(|h| h.get("key") == key.as_ref())
             .and_then(|h| h.get("class"))
-            .and_then(Value::as_str)
-            .filter(|c| ["raw", "exit", "page"].contains(c));
-        let kind: &str = match hit_class {
-            Some("page") => match cached_page_is_raw(path, &version) {
-                None => classify(path, &version),
-                Some(true) => "raw",
-                Some(false) => "page",
-            },
-            Some("raw") => "raw",
-            Some(_) => "exit",
-            None => classify(path, &version),
+            .is_some_and(|c| c.as_str() == Some("raw"));
+        let kind: &str = if hit_raw {
+            "raw"
+        } else {
+            match classify(path, &version) {
+                Ok(k) => k,
+                Err(_) => match omitted.as_deref_mut() {
+                    None => return Err(EligibilityError(format!("cannot classify {r}"))),
+                    Some(o) => {
+                        let mut row = Obj::new();
+                        row.insert("path".into(), json!(r));
+                        row.insert("reason".into(), json!("unclassified frontmatter"));
+                        o.push(row);
+                        continue;
+                    }
+                },
+            }
         };
-        if let Some(k) = &key {
+        if kind == "raw"
+            && let Some(k) = &key
+        {
             let mt = k[3].as_i64().unwrap_or(0) as i128;
             let ct = k[4].as_i64().unwrap_or(0) as i128;
             if mt.max(ct) < racy_after {
@@ -356,7 +349,7 @@ pub fn compute(
     exits.sort_by(|a, b| a.0.cmp(&b.0));
     let mut manifest = Obj::new();
     manifest.insert("version".into(), json!(MANIFEST_VERSION));
-    manifest.insert("atlas_id".into(), json!(or_str(schema.and_then(|s| s.get("atlas_id")))));
+    manifest.insert("atlas_id".into(), json!(atlas_id(root, schema)?));
     manifest.insert("store_revision".into(), json!(crate::core::gitcmd::head_tree(root)));
     manifest.insert(
         "contract_digest".into(),
@@ -439,26 +432,59 @@ pub fn allowed_paths(manifest: &Obj, include_archived: bool, include_exits: bool
     (allowed, historical)
 }
 
+fn atlas_id(root: &Path, schema: Option<&Obj>) -> Result<String, EligibilityError> {
+    let declared = or_str(schema.and_then(|s| s.get("atlas_id")));
+    if !declared.is_empty() {
+        return Ok(declared);
+    }
+    index_location::resolve(root)
+        .map(|loc| loc.atlas_id)
+        .map_err(|e| EligibilityError(e.to_string()))
+}
+
+fn loc_err(e: IndexLocationError) -> EligibilityError {
+    EligibilityError(e.to_string())
+}
+
 /// `manifest_path(root)`.
-pub fn manifest_path(root: &Path) -> Result<PathBuf, IndexLocationError> {
-    let loc = index_location::resolve(root)?;
-    let base = loc.project_root.join(index_location::INDEXES_REL);
+pub fn manifest_path(root: &Path) -> Result<PathBuf, EligibilityError> {
+    let schema = load_schema(root).map_err(EligibilityError)?;
+    let base = index_location::external_project_root(root)
+        .map_err(loc_err)?
+        .join(index_location::INDEXES_REL);
     let parent = base.parent().map(Path::to_path_buf).unwrap_or_else(|| base.clone());
     for guarded in [&parent, &base] {
         if guarded.is_symlink() {
-            return Err(IndexLocationError::new(format!(
-                "{} must not be a symlink",
-                paths::s(guarded)
-            )));
+            return Err(EligibilityError(format!("{} must not be a symlink", paths::s(guarded))));
         }
     }
     let mut path = base.join("eligibility");
-    for part in index_location::safe_id_path(&loc.atlas_id)? {
+    for part in index_location::safe_id_path(&atlas_id(root, Some(&schema))?).map_err(loc_err)? {
         path.push(part);
     }
     path.push("eligibility.json");
-    index_location::reject_symlink_escape(&base, &path)?;
+    index_location::reject_symlink_escape(&base, &path).map_err(loc_err)?;
     Ok(path)
+}
+
+/// `guard_publication(root)`.
+pub fn guard_publication(root: &Path) -> Result<(), EligibilityError> {
+    let path = manifest_path(root)?;
+    let project = index_location::external_project_root(root).map_err(loc_err)?;
+    if project != index_location::resolve(root).map_err(loc_err)?.project_root {
+        let guard = crate::core::ignore_guard::guard_project_indexes(&project);
+        if guard.status == crate::core::ignore_guard::FAILED {
+            return Err(EligibilityError("cannot keep eligibility manifest out of Git".into()));
+        }
+    }
+    if project.is_dir() {
+        let parent = path.parent().map(paths::s).unwrap_or_default();
+        let listed = crate::core::gitcmd::out(&project, &["ls-files", "--", &parent], false).unwrap_or_default();
+        if !listed.is_empty() {
+            return Err(EligibilityError("eligibility index directory is tracked by Git".into()));
+        }
+    }
+    Ok(())
 }
 
 /// `write(root, manifest)`; `Err` is `str(e)`.
@@ -483,68 +509,49 @@ pub fn read(root: &Path) -> Option<Obj> {
 
 /// `for_recall(root, schema)` -> `(manifest, "manifest" | "computed")`.
 pub fn for_recall(root: &Path, schema: Option<&Obj>) -> Result<(Obj, &'static str), EligibilityError> {
-    let fresh = compute(root, schema, None, true, false)?;
-    if let Some(stored) = read(root) {
-        let same = |k: &str| {
-            pyval::eq(
-                stored.get(k).unwrap_or(&Value::Null),
-                fresh.get(k).unwrap_or(&Value::Null),
-            )
-        };
-        if [
-            "store_revision",
-            "contract_digest",
-            "registry_digest",
-            "rules_version",
-            "default",
-            "historical_extra",
-            "exits_extra",
-        ]
-        .iter()
-        .all(|k| same(k))
-        {
-            return Ok((stored, "manifest"));
-        }
-    }
-    Ok((fresh, "computed"))
+    for_recall_with(root, schema, None, None, None)
 }
 
-/// `is_active(root, schema, manifest=None)`.
-pub fn is_active(root: &Path, schema: Option<&Obj>, manifest: Option<&Obj>) -> bool {
-    if crate::core::capabilities::has_capabilities(schema)
-        || root.join(crate::core::redirects::REDIRECTS_FILE).is_file()
+/// `for_recall(root, schema, fleet_policy, omitted=, preview_paths=)`: the
+/// compile manifest when its digest equals a fresh computation, else the fresh
+/// computation.
+pub fn for_recall_with(
+    root: &Path,
+    schema: Option<&Obj>,
+    fleet_policy_src: Option<&str>,
+    omitted: Option<&mut Vec<Obj>>,
+    preview_paths: Option<&mut BTreeSet<String>>,
+) -> Result<(Obj, &'static str), EligibilityError> {
+    let policy_digest = index_location::resolve(root).ok().and_then(|loc| {
+        let now = chrono::Utc::now().fixed_offset();
+        let key = or_str(schema.and_then(|s| s.get("atlas_id")));
+        fleet_policy::load_state(&key, fleet_policy_src, &loc.project_root, &now, true, false).digest
+    });
+    let mut omitted = omitted;
+    let fresh = compute_with(
+        root,
+        schema,
+        policy_digest.as_deref(),
+        true,
+        false,
+        omitted.as_deref_mut(),
+        preview_paths,
+    )?;
+    let any_omitted = omitted.as_ref().is_some_and(|o| !o.is_empty());
+    if let Some(stored) = read(root)
+        && !any_omitted
+        && stored.get("digest").is_some_and(|d| {
+            pyval::eq(d, fresh.get("digest").unwrap_or(&Value::Null)) && pyval::eq(d, &json!(digest(&stored)))
+        })
     {
-        return true;
+        return Ok((stored, "manifest"));
     }
-    if let Some(m) = manifest {
-        let raw = m
-            .get("excluded_counts")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("raw"));
-        if pyval::truthy_opt(raw) || pyval::truthy_opt(m.get("historical_extra")) {
-            return true;
-        }
-    } else {
-        let (e, p) = raw::iter_raw_files(root, true, "staging");
-        if !e.is_empty() || !p.is_empty() {
-            return true;
-        }
-    }
-    fleet_policy::resolve_binding(None, root).is_some()
+    Ok((fresh, "computed"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn readline_honours_limit_and_newline() {
-        let mut r = std::io::Cursor::new(b"ab\ncdef".to_vec());
-        assert_eq!(readline(&mut r, 10).unwrap(), b"ab\n");
-        assert_eq!(readline(&mut r, 2).unwrap(), b"cd");
-        assert_eq!(readline(&mut r, 10).unwrap(), b"ef");
-        assert!(readline(&mut r, 10).unwrap().is_empty());
-    }
 
     #[test]
     fn digest_ignores_generated_at() {

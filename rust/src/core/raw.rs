@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 pub type Obj = Map<String, Value>;
@@ -388,23 +388,56 @@ pub fn credential_in_uri(uri: &str) -> Option<String> {
     None
 }
 
-/// `(envelopes, payloads)` store-relative POSIX paths, sorted.
-pub fn iter_raw_files(root: &Path, include_staging: bool, staging_dir: &str) -> (Vec<String>, Vec<String>) {
+/// `(envelopes, payloads)` store-relative POSIX paths, sorted. With
+/// `check_type`, a non-alias regular `*.md` file whose bounded header is
+/// `type: raw` is also an envelope.
+pub fn iter_raw_files(
+    root: &Path,
+    include_staging: bool,
+    staging_dir: &str,
+    check_type: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut envelopes = Vec::new();
     let mut payloads = Vec::new();
-    let files = crate::core::paths::walk_files(root, &mut |_, name, top| {
-        !(top && (SKIP_WALK.contains(&name) || (!include_staging && name == staging_dir)))
-    });
-    for f in files {
-        let Ok(rel) = f.strip_prefix(root) else { continue };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        let name = rel.rsplit('/').next().unwrap_or("");
-        if name.ends_with(".raw.md") {
-            envelopes.push(rel.clone());
-        } else if name.ends_with(".raw.blob") {
-            payloads.push(rel.clone());
+    let captures = check_type.then(|| crate::core::paths::store_raw_captures(root, false));
+    let staging = Path::new(staging_dir).components().collect::<PathBuf>();
+    crate::core::projection::os_walk(root, &mut |here, dirnames, filenames| {
+        let rel_dir = here.strip_prefix(root).map(Path::to_path_buf).unwrap_or_default();
+        if rel_dir.as_os_str().is_empty() {
+            dirnames.retain(|d| !SKIP_WALK.contains(&d.as_str()));
         }
-    }
+        dirnames.retain(|d| (include_staging || rel_dir.join(d) != staging) && !here.join(d).is_symlink());
+        for name in filenames {
+            let rel = if rel_dir.as_os_str().is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{name}", rel_dir.to_string_lossy().replace('\\', "/"))
+            };
+            if name.ends_with(".raw.md") {
+                envelopes.push(rel);
+            } else if name.ends_with(".raw.blob") {
+                payloads.push(rel);
+            } else if let Some(captures) = &captures
+                && name.ends_with(".md")
+            {
+                let path = here.join(name);
+                let Ok(st) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !st.file_type().is_file() {
+                    continue;
+                }
+                if !matches!(captures.aliased_by(&st), Ok(false)) {
+                    continue;
+                }
+                if let Ok(meta) = crate::core::frontmatter::read_header(&path, "1.0")
+                    && crate::core::frontmatter::is_raw_type(&meta)
+                {
+                    envelopes.push(rel);
+                }
+            }
+        }
+    });
     envelopes.sort();
     payloads.sort();
     (envelopes, payloads)
@@ -1481,7 +1514,7 @@ pub fn validate_store(
     let mut report = RawReport::default();
     let caps = effective(Some(schema)).raw;
     let enabled = caps.get("enabled") == Some(&Value::Bool(true));
-    let (envelopes, payloads) = iter_raw_files(root, true, "staging");
+    let (envelopes, payloads) = iter_raw_files(root, true, "staging", true);
     if envelopes.is_empty() && payloads.is_empty() && !enabled {
         for (path, msg) in mutation_problems(root) {
             report.add(finding(

@@ -270,7 +270,7 @@ pub fn run(root: &Path, schema: Option<&Obj>, contract: Option<&Obj>, contract_n
     res.extras.insert("raw".into(), report.summary());
 
     // Provenance selectors (step 4) + orphans
-    if !report.envelopes.is_empty() || pyval::truthy_opt(eff.raw.get("enabled")) {
+    {
         let pages = iter_concept_md(root, &staging);
         let (crit, warn, referenced) =
             provenance::check_store(root, &pages, &report.envelopes, store_key, o.verify_payloads);
@@ -309,7 +309,16 @@ pub fn run(root: &Path, schema: Option<&Obj>, contract: Option<&Obj>, contract_n
         }
         res.extras.insert("jdex".into(), Value::Object(info));
     } else {
-        res.extras.insert("jdex".into(), json!({"enabled": false}));
+        res.extras.insert(
+            "jdex".into(),
+            json!({
+                "enabled": false,
+                "registry": eff.jdex.get("registry").cloned().unwrap_or(Value::Null),
+                "ids": 0,
+                "closed_ids": 0,
+                "inbox_stale": 0,
+            }),
+        );
     }
 
     // Fleet policy (step 7)

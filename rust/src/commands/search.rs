@@ -14,17 +14,17 @@ use crate::core::drivers::nanograph::NanographDriver;
 use crate::core::drivers::{fts5, scan};
 use crate::core::eligibility;
 use crate::core::engine_preference::{EnginePreference, effective_engine, ignored_notice, resolve_engine};
-use crate::core::frontmatter::{PageError, read_page};
-use crate::core::graph;
+use crate::core::frontmatter::{PageError, is_raw_type, read_header, read_page};
 use crate::core::index_location::{self, warning_text};
 use crate::core::mesh_recall;
 use crate::core::overlay::merge_overlays;
-use crate::core::paths::{self, is_symlink_entry, leading_symlink, note_skipped_symlink, rel, skipping_symlinks};
+use crate::core::paths::{self, leading_symlink, note_skipped_symlink, rel, skipping_symlinks};
 use crate::core::projection::{ProjectedPage, Projection, project_store};
 use crate::core::pyval;
 use crate::core::recall::run_recall;
 use crate::core::recall_config::{default_weights, fts5_available, recall_enabled, schema_version};
 use crate::core::recall_filters::{Filters, split_filters};
+use crate::core::recall_gate::RecallGate;
 use crate::core::recall_index;
 use crate::core::schema::{load_schema, staging_dir_name};
 use crate::out;
@@ -88,7 +88,22 @@ fn chars_slice(s: &str, start: usize, len: usize) -> String {
 }
 
 fn snippet(text: &str, tokens: &[String]) -> String {
+    snippet_with(text, tokens, None)
+}
+
+/// `_snippet(text, tokens, excerpt=)`: `excerpt(source, start, width)`
+/// redacts before the window is cut (character offsets).
+/// `excerpt(source, start, width)` (see [`RecallGate::excerpt`]).
+type Excerpt<'a> = &'a dyn Fn(&str, usize, usize) -> String;
+
+fn snippet_with(text: &str, tokens: &[String], excerpt: Option<Excerpt>) -> String {
     let width = 120;
+    let cut = |source: &str, start: usize, size: usize| -> String {
+        match excerpt {
+            Some(f) => f(source, start, size),
+            None => chars_slice(source, start, size),
+        }
+    };
     let low = text.to_lowercase();
     let mut pos: Option<usize> = None;
     for t in tokens {
@@ -100,11 +115,11 @@ fn snippet(text: &str, tokens: &[String]) -> String {
     match pos {
         None => {
             let collapsed = WS.replace_all(text, " ");
-            pyval::strip(&chars_slice(&collapsed, 0, width)).to_string()
+            pyval::strip(&cut(&collapsed, 0, width)).to_string()
         }
         Some(p) => {
             let start = p.saturating_sub(40);
-            let frag = chars_slice(text, start, width);
+            let frag = cut(text, start, width);
             pyval::strip(&WS.replace_all(&frag, " ")).to_string()
         }
     }
@@ -122,18 +137,22 @@ fn is_exit(meta: &Obj) -> bool {
     ["kva", "status"].iter().any(|k| is_exit_state(&meta_text(meta, k)))
 }
 
-fn relates_preview(meta: &Obj) -> Vec<Value> {
+fn relates_preview(meta: &Obj, page: &str, gate: &RecallGate) -> Vec<Value> {
     let mut out = Vec::new();
     let Some(Value::Array(raw)) = meta.get("relates_to") else {
         return out;
     };
     for item in raw {
         let Some(item) = item.as_object() else { continue };
-        let path = pyval::strip(&pyval::str_or_empty(item.get("path"))).to_string();
-        if path.is_empty() {
+        let target = pyval::strip(&pyval::str_or_empty(item.get("path"))).to_string();
+        let path = gate.target(page, &target, false);
+        let kind = pyval::strip(&pyval::str_or_empty(item.get("kind"))).to_string();
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if gate.unsafe_str(page, &kind) {
             continue;
         }
-        let kind = pyval::strip(&pyval::str_or_empty(item.get("kind"))).to_string();
         let mut edge = Obj::new();
         edge.insert("path".into(), json!(path));
         if !kind.is_empty() {
@@ -238,7 +257,7 @@ fn grep_search(
     include_exits: bool,
     page_schema_version: &str,
     withhold: Option<Withhold>,
-    gate: Option<Gate>,
+    gate: &RecallGate,
 ) -> (Vec<Value>, Vec<String>) {
     let mut warnings: Vec<String> = Vec::new();
     let (filters, rest) = split_filters(query);
@@ -258,51 +277,45 @@ fn grep_search(
     }
 
     let mut results: Vec<(i64, String, Obj)> = Vec::new();
-    let mut page_paths = paths::iter_concept_md(root, staging_dir);
-    if let Some(g) = gate {
-        page_paths.retain(|p| g(&rel(root, p)));
-    }
-    if !matches!(prefix, Prefix::None) {
-        page_paths.retain(|p| under_prefix(p, &prefix));
-    }
-
-    let mut tops = paths::walk_tops(root, staging_dir);
-    if skipping_symlinks() {
-        tops.retain(|p| !is_symlink_entry(p));
-    }
-    let use_rg = crate::util::which("rg").is_some() && tokens.len() == 1 && !tops.is_empty();
-    if use_rg {
-        let mut cmd = Command::new("rg");
-        cmd.args(["-l", "-i", "--glob", "*.md", "--glob"])
-            .arg(format!("!{staging_dir}/**"))
-            .arg(&tokens[0])
-            .args(&tops);
-        if let Ok(out) = crate::core::gitcmd::run_capture(&mut cmd, None, Some(Duration::from_secs(30)), false) {
-            let mut rg_paths: Vec<PathBuf> = Vec::new();
-            for line in crate::util::splitlines(&crate::core::gitcmd::text(&out.stdout)) {
-                let p = PathBuf::from(pyval::strip(line));
-                if skipping_symlinks() && is_symlink_entry(&p) {
-                    note_skipped_symlink(&p, "page");
+    let mut page_paths: Vec<PathBuf> = Vec::new();
+    for path in paths::iter_concept_md(root, staging_dir) {
+        if path.file_name().is_some_and(|n| n == "log.md") || !gate.allows(&rel(root, &path)) {
+            continue;
+        }
+        if !matches!(prefix, Prefix::None) && !under_prefix(&path, &prefix) {
+            continue;
+        }
+        if let Some(w) = withhold {
+            let header = match read_header(&path, page_schema_version) {
+                Ok(h) => h,
+                Err(_) => {
+                    warnings.push(format!("frontmatter: {}: cannot classify", rel(root, &path)));
                     continue;
                 }
-                if p.is_file() {
-                    rg_paths.push(p);
-                }
+            };
+            if is_raw_type(&header) || w(&header) {
+                continue;
             }
-            if !rg_paths.is_empty() {
-                let allowed: BTreeSet<PathBuf> = page_paths.iter().map(|p| paths::resolve(p)).collect();
-                page_paths = rg_paths
-                    .into_iter()
-                    .filter(|p| allowed.contains(&paths::resolve(p)))
-                    .collect();
-            }
+        }
+        page_paths.push(path);
+    }
+
+    // Explicit files only. An empty list would make rg search cwd or stdin.
+    if !page_paths.is_empty() && tokens.len() == 1 && crate::util::which("rg").is_some() {
+        let mut cmd = Command::new("rg");
+        cmd.args(["--no-config", "-l", "-0", "-i", "--"])
+            .arg(&tokens[0])
+            .args(&page_paths);
+        if let Ok(out) = crate::core::gitcmd::run_capture(&mut cmd, None, Some(Duration::from_secs(30)), false)
+            && out.code == 0
+            && let Ok(stdout) = String::from_utf8(out.stdout.clone())
+        {
+            let matches: BTreeSet<&str> = stdout.split('\0').collect();
+            page_paths.retain(|p| matches.contains(paths::s(p).as_str()));
         }
     }
 
     for path in &page_paths {
-        if path.file_name().is_some_and(|n| n == "log.md") {
-            continue;
-        }
         let (meta, body) = match read_page(path, page_schema_version) {
             Ok(r) => r,
             Err(PageError::Os(_)) => continue,
@@ -383,10 +396,17 @@ fn grep_search(
         );
         hit.insert("type".into(), json!(pyval::str_or_empty(meta.get("type"))));
         hit.insert("terms".into(), json!(hit_terms));
-        hit.insert("snippet".into(), json!(snippet(&body, &snip_tokens)));
-        hit.insert("relates_to".into(), Value::Array(relates_preview(&meta)));
+        let page = r.clone();
+        let excerpt = |source: &str, start: usize, size: usize| gate.excerpt(&page, source, start, size);
+        hit.insert(
+            "snippet".into(),
+            json!(snippet_with(&body, &snip_tokens, Some(&excerpt))),
+        );
+        hit.insert("relates_to".into(), Value::Array(relates_preview(&meta, &r, gate)));
         add_signals(&mut hit, &meta);
-        results.push((score, r, hit));
+        if gate.redact(&mut hit) {
+            results.push((score, r, hit));
+        }
     }
     if filter_only {
         results.sort_by(|a, b| a.1.cmp(&b.1));
@@ -411,14 +431,12 @@ fn bm25_eligible(
     prefix: &Prefix,
     include_exits: bool,
     withhold: Option<Withhold>,
-    gate: Option<Gate>,
+    gate: &RecallGate,
 ) -> bool {
     if matches!(prefix, Prefix::Invalid) {
         return false;
     }
-    if let Some(g) = gate
-        && !g(&page.path)
-    {
+    if !gate.allows(&page.path) {
         return false;
     }
     if page.role == "log" {
@@ -455,38 +473,44 @@ fn fts5_rank(
     fts5::search_eligible(&conn, text, limit, Some(&w), Some(eligible))
 }
 
-fn enrich_hits(ranked: Vec<Value>, pages: &[ProjectedPage], text: &str) -> Vec<Value> {
+fn enrich_hits(ranked: Vec<Value>, pages: &[ProjectedPage], text: &str, gate: &RecallGate) -> Vec<Value> {
     let tokens = tokenise(text);
     let by_id: std::collections::HashMap<&str, &ProjectedPage> =
         pages.iter().map(|p| (p.page_id.as_str(), p)).collect();
-    ranked
-        .into_iter()
-        .map(|mut h| {
-            let key = pyval::str_(&h["path"]);
-            if let Some(obj) = h.as_object_mut() {
-                match by_id.get(key.as_str()) {
-                    Some(page) => {
-                        let title = if page.title.is_empty() {
-                            Path::new(&page.path)
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        } else {
-                            page.title.clone()
-                        };
-                        obj.insert("title".into(), json!(title));
-                        obj.insert("snippet".into(), json!(snippet(&page.body, &tokens)));
-                        obj.insert("relates_to".into(), Value::Array(relates_preview(&page.meta)));
-                        add_signals(obj, &page.meta);
-                    }
-                    None => {
-                        obj.insert("relates_to".into(), json!([]));
-                    }
-                }
-            }
-            h
-        })
-        .collect()
+    let mut hits = Vec::new();
+    for mut h in ranked {
+        let key = pyval::str_(&h["path"]);
+        let Some(page) = by_id.get(key.as_str()).copied() else {
+            continue;
+        };
+        if !gate.allows(&page.path) {
+            continue;
+        }
+        let Some(obj) = h.as_object_mut() else { continue };
+        let title = if page.title.is_empty() {
+            Path::new(&page.path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            page.title.clone()
+        };
+        obj.insert("title".into(), json!(title));
+        let excerpt = |source: &str, start: usize, size: usize| gate.excerpt(&page.path, source, start, size);
+        obj.insert(
+            "snippet".into(),
+            json!(snippet_with(&page.body, &tokens, Some(&excerpt))),
+        );
+        obj.insert(
+            "relates_to".into(),
+            Value::Array(relates_preview(&page.meta, &page.path, gate)),
+        );
+        add_signals(obj, &page.meta);
+        if gate.redact(obj) {
+            hits.push(h);
+        }
+    }
+    hits
 }
 
 fn ranked_slice(ranked: Vec<Value>, limit: i64) -> Vec<Value> {
@@ -509,7 +533,7 @@ fn bm25_search(
     include_exits: bool,
     persist: bool,
     withhold: Option<Withhold>,
-    gate: Option<Gate>,
+    gate: &RecallGate,
 ) -> EngineResult {
     let mut warnings: Vec<String> = Vec::new();
     if !fts5_available() {
@@ -647,7 +671,7 @@ fn bm25_search(
         }
     };
 
-    let hits = enrich_hits(ranked_slice(ranked, limit), &pages, &rest);
+    let hits = enrich_hits(ranked_slice(ranked, limit), &pages, &rest, gate);
     let mut meta_out = Obj::new();
     meta_out.insert("ephemeral".into(), json!(ephemeral));
     meta_out.insert("fast_path".into(), json!(!ephemeral));
@@ -679,7 +703,7 @@ fn nanograph_search(
     limit: i64,
     include_exits: bool,
     withhold: Option<Withhold>,
-    gate: Option<Gate>,
+    gate: &RecallGate,
 ) -> EngineResult {
     let mut driver = NanographDriver::new();
     let det = driver.detect();
@@ -707,21 +731,20 @@ fn nanograph_search(
         m.insert("error".into(), json!(e));
         (None, Vec::new(), m)
     };
-    let source = match graph::load_source(root, false, None) {
-        Ok(s) => s,
-        Err(e) => return failed(e.0),
-    };
     if let Prefix::Path(p) = &prefix
         && !p.exists()
     {
         return (Some(Vec::new()), warnings, no_index());
     }
-    let eligible: BTreeSet<String> = source
-        .pages
-        .iter()
-        .filter(|p| bm25_eligible(root, p, &filters, &prefix, include_exits, withhold, gate))
-        .map(|p| p.page_id.clone())
-        .collect();
+    let predicate = |p: &ProjectedPage| bm25_eligible(root, p, &filters, &prefix, include_exits, withhold, gate);
+    let source = match crate::core::engine_preference::nanograph_source(root, Some(&predicate)) {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    if source.pages.is_empty() {
+        return (Some(Vec::new()), warnings, no_index());
+    }
+    let eligible: BTreeSet<String> = source.pages.iter().map(|p| p.page_id.clone()).collect();
     let ranked = match driver.bm25_search(root, &rest, 0, Some(&source)) {
         Ok(r) => r,
         Err(e) => return failed(e.to_string()),
@@ -730,7 +753,7 @@ fn nanograph_search(
         .into_iter()
         .filter(|h| eligible.contains(&pyval::str_(&h["path"])))
         .collect();
-    let hits = enrich_hits(ranked_slice(ranked, limit), &source.pages, &rest);
+    let hits = enrich_hits(ranked_slice(ranked, limit), &source.pages, &rest, gate);
     let mut m = Obj::new();
     m.insert(
         "index".into(),
@@ -834,6 +857,7 @@ pub fn run_scoped(m: &Matches) -> i32 {
     let allow_partial = m.flag("allow_partial");
     let scope = m.str("scope");
     let rrf_k = m.str("rrf_k");
+    let fleet_policy = m.str("fleet_policy");
     let r = paths::store_root(root.as_deref());
     let settings = match mesh_recall::resolve_settings(&r, scope.as_deref(), rrf_k.as_deref()) {
         Ok(s) => s,
@@ -850,6 +874,7 @@ pub fn run_scoped(m: &Matches) -> i32 {
             allow_partial,
             None,
             include_archived,
+            fleet_policy.as_deref(),
         );
         return render(&outcome, as_json);
     }
@@ -870,6 +895,7 @@ pub fn run_scoped(m: &Matches) -> i32 {
         include_exits,
         None,
         include_archived,
+        fleet_policy.as_deref(),
     ) {
         Ok(r) => r,
         Err(e) => return fail(as_json, &err_payload(&e.0, &r, &query)),
@@ -896,24 +922,46 @@ pub fn search(
     allow_partial: bool,
     withhold: Option<Withhold>,
     include_archived: bool,
+    fleet_policy: Option<&str>,
 ) -> SearchOutcome {
     let engine_override = engine_override.filter(|e| !e.is_empty());
     let profile = profile.filter(|p| !p.is_empty());
-    let schema = load_schema(r).ok();
-    let mut effective = schema.clone();
-    if let Some(s) = &schema {
-        let (merged, crit, _) = merge_overlays(s, r);
-        if !crit.is_empty() {
-            let msg = crit
-                .iter()
-                .map(|i| pyval::str_or_empty(i.get("msg")))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return SearchOutcome::simple("critical", err_payload(&msg, r, query), 2, r, query);
+    let schema = match load_schema(r) {
+        Ok(s) => s,
+        Err(error) => {
+            let mut p = Obj::new();
+            p.insert("ok".into(), json!(false));
+            p.insert("code".into(), json!("eligibility_unavailable"));
+            p.insert(
+                "error".into(),
+                json!(format!("eligibility could not be established: {error}")),
+            );
+            p.insert("root".into(), json!(paths::s(r)));
+            p.insert("query".into(), json!(query));
+            return SearchOutcome::simple("fail", p, 2, r, query);
         }
-        effective = Some(merged);
+    };
+    let (merged, crit, _) = merge_overlays(&schema, r);
+    if !crit.is_empty() {
+        let msg = crit
+            .iter()
+            .map(|i| pyval::str_or_empty(i.get("msg")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return SearchOutcome::simple("critical", err_payload(&msg, r, query), 2, r, query);
     }
-    let (manifest, eligibility_source) = match eligibility::for_recall(r, effective.as_ref()) {
+    let effective = Some(merged);
+    let schema = Some(schema);
+    // Fail closed: recall never searches an unfiltered corpus (cli-contracts 2.5).
+    let mut omitted: Option<Vec<Obj>> = allow_partial.then(Vec::new);
+    let mut known: BTreeSet<String> = BTreeSet::new();
+    let (manifest, eligibility_source) = match eligibility::for_recall_with(
+        r,
+        effective.as_ref(),
+        fleet_policy.filter(|f| !f.is_empty()),
+        omitted.as_mut(),
+        Some(&mut known),
+    ) {
         Ok(x) => x,
         Err(e) => {
             let mut p = Obj::new();
@@ -928,11 +976,13 @@ pub fn search(
             return SearchOutcome::simple("fail", p, 2, r, query);
         }
     };
-    let (allowed_set, historical_set) = eligibility::allowed_paths(&manifest, include_archived, true);
-    let gate_fn = |path: &str| allowed_set.contains(path);
-    let gate: Gate = &gate_fn;
+    let (filters, _) = split_filters(query);
+    let asked = ["kva", "status"]
+        .iter()
+        .any(|k| is_exit_state(filters.get(k).unwrap_or_default()));
+    let (allowed_set, historical_set) = eligibility::allowed_paths(&manifest, include_archived, include_exits || asked);
+    let gate = RecallGate::new(r, allowed_set, known);
 
-    let eligibility_active = eligibility::is_active(r, effective.as_ref(), Some(&manifest));
     let eligibility_block = json!({
         "mode": if include_archived { "historical" } else { "default" },
         "manifest_digest": manifest.get("digest").cloned().unwrap_or(Value::Null),
@@ -977,14 +1027,13 @@ pub fn search(
             include_exits,
             Some(limit),
             withhold,
-            Some(gate),
+            Some(&gate),
+            omitted,
         );
         if !pyval::truthy_opt(payload.get("legacy")) {
             if pyval::truthy_opt(payload.get("ok")) {
                 mark(payload.get_mut("hits"));
-                if eligibility_active {
-                    payload.insert("eligibility".into(), eligibility_block.clone());
-                }
+                payload.insert("eligibility".into(), eligibility_block.clone());
                 payload.insert("engine_requested".into(), json!(pref.requested));
                 payload.insert("engine_source".into(), json!(pref.source));
                 let preset = payload
@@ -1012,7 +1061,7 @@ pub fn search(
         p.insert("root".into(), json!(paths::s(r)));
         return SearchOutcome::simple("partial", p, 2, r, query);
     }
-    let staging_name = staging_dir_name(schema.as_ref());
+    let staging_name = staging_dir_name(effective.as_ref());
     let requested = pref.requested.clone();
     let persist = pref.persist();
 
@@ -1050,7 +1099,7 @@ pub fn search(
     let (_, free_text) = split_filters(query);
     let has_terms = !fts5::query_tokens(&free_text).is_empty();
     if engine == "nanograph" && has_terms {
-        let (h, w, meta) = nanograph_search(r, query, limit, include_exits, withhold, Some(gate));
+        let (h, w, meta) = nanograph_search(r, query, limit, include_exits, withhold, &gate);
         extra_warnings = w;
         nano_meta = meta;
         if h.is_some() {
@@ -1072,13 +1121,13 @@ pub fn search(
     if hits.is_none() && engine == "bm25" && has_terms {
         let (bm25_hits, bm25_warnings, meta) = bm25_search(
             r,
-            schema.as_ref(),
+            effective.as_ref(),
             query,
             limit,
             include_exits,
             persist,
             withhold,
-            Some(gate),
+            &gate,
         );
         bm25_meta = meta;
         match bm25_hits {
@@ -1103,7 +1152,7 @@ pub fn search(
                     include_exits,
                     &page_ver,
                     withhold,
-                    Some(gate),
+                    &gate,
                 );
                 hits = Some(h);
                 for w in grep_warnings {
@@ -1128,7 +1177,7 @@ pub fn search(
             include_exits,
             &page_ver,
             withhold,
-            Some(gate),
+            &gate,
         );
         hits = Some(h);
         extra_warnings = w;
@@ -1211,9 +1260,7 @@ pub fn search(
         if grep { json!(AGENTIC_GUIDANCE) } else { Value::Null },
     );
     payload.insert("discipline".into(), if grep { discipline() } else { Value::Null });
-    if eligibility_active {
-        payload.insert("eligibility".into(), eligibility_block);
-    }
+    payload.insert("eligibility".into(), eligibility_block);
     if requested == "bm25" || requested == "nanograph" {
         payload.insert("driver_used".into(), json!(mode_used));
     }

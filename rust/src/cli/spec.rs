@@ -567,8 +567,7 @@ fn ingest_cmd() -> Cmd {
             opt("--source-uri", "source_uri"),
             opt("--bundle", "bundle").help("pre-admitted bundle directory (envelope, pointers, receipt)"),
             opt("--lfs-objects", "lfs_objects").help("LFS object directory for --bundle payloads"),
-            opt("--admission-cmd", "admission_cmd")
-                .help("must match the deployment-pinned raw admission command"),
+            opt("--admission-cmd", "admission_cmd").help("must match the deployment-pinned raw admission command"),
             opt("--policy", "policy").help("admission policy JSON"),
             opt("--signing-key", "signing_key").help("admission signing key (held by the admission service)"),
             opt("--public-key", "public_key"),
@@ -576,7 +575,8 @@ fn ingest_cmd() -> Cmd {
             opt("--quota-approvals", "quota_approvals"),
             opt("--policy-version", "policy_version"),
             opt("--large-object-approval-ref-id", "approval_ref"),
-            opt("--allowed-signers", "allowed_signers").help("must match the deployment's trusted SSH allowed-signers file"),
+            opt("--allowed-signers", "allowed_signers")
+                .help("must match the deployment's trusted SSH allowed-signers file"),
             opt("--link", "link").help("memory page to receive a derived_from edge"),
             flag("--no-commit", "no_commit").help("stage instead of committing"),
             json_bare(),

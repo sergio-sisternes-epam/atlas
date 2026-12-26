@@ -42,6 +42,7 @@ pub mod raw;
 pub mod recall;
 pub mod recall_config;
 pub mod recall_filters;
+pub mod recall_gate;
 pub mod recall_index;
 pub mod receipts;
 pub mod redirects;
