@@ -8,6 +8,7 @@ import {
 	rebaseHref,
 	rebaseLinksHastPlugin,
 	resolveDocsEnv,
+	resolveDraftRelease,
 	validateManifest,
 } from '../src/lib/versioning.mjs';
 
@@ -60,6 +61,15 @@ test('docs env defaults to the latest build at /atlas/ and guards snapshot bases
 	assert.throws(() => resolveDocsEnv({ DOCS_BASE: '/other/' }), /DOCS_BASE must be/);
 	assert.throws(() => resolveDocsEnv({ DOCS_VERSION: '0.15' }), /DOCS_VERSION/);
 	assert.throws(() => resolveDocsEnv({ DOCS_IS_LATEST: 'yes' }), /DOCS_IS_LATEST/);
+});
+
+test('draft notice shows only on the latest build and stays separate from snapshots', () => {
+	assert.equal(resolveDraftRelease({ DOCS_DRAFT_RELEASE: 'v0.15.0' }), 'v0.15.0');
+	assert.equal(resolveDraftRelease({ DOCS_DRAFT_RELEASE: '' }), null);
+	const snapshot = { DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' };
+	assert.equal(resolveDraftRelease({ ...snapshot, DOCS_DRAFT_RELEASE: 'v0.14.9' }), null);
+	assert.throws(() => resolveDraftRelease({ DOCS_DRAFT_RELEASE: 'v0.16.0' }), /does not belong to v0\.15/);
+	assert.throws(() => resolveDraftRelease({ DOCS_DRAFT_RELEASE: 'next' }), /DOCS_DRAFT_RELEASE/);
 });
 
 test('snapshot builds rebase /atlas/ links and skip other versions in link checks', () => {

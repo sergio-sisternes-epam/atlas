@@ -1,14 +1,16 @@
 ---
 title: Environment variables
-description: Every environment variable the Atlas CLI reads or sets, with its default and effect, plus the per-user files derived from XDG_CONFIG_HOME and XDG_STATE_HOME.
+description: Every environment variable the Atlas CLI reads or sets, with its default and effect, including the match-only trust guards, plus the per-user files derived from XDG_CONFIG_HOME and XDG_STATE_HOME.
 ---
 
-The Atlas CLI keeps most configuration in files: the store contract, `atlas-mesh.json`, and per-user files. A few behaviours can be switched with environment variables instead. These are mostly ones that must differ per machine or per CI job, such as an index location or an admission command, or that grant a capability you would not want committed, such as reading restricted evidence.
+The Atlas CLI keeps most configuration in files: the store contract, `atlas-mesh.json`, per-user files and the host's [`deployment.json`](/atlas/reference/deployment/). A few behaviours can be switched with environment variables instead, mostly ones that must differ per machine or per CI job, such as an index location or a recall engine.
+
+No environment variable grants trust. The admission executable, the JDex checker, the receipt signers and restricted-evidence access come only from `deployment.json`. The three trust variables below are match-only guards: they can make a command refuse, never select a different file.
 
 This page lists every variable that `scripts/atlas_cli/` reads. The list comes from a search for `os.environ` and `getenv` across the package. `scripts/atlas_optimise.py` reads no environment variables.
 
 :::caution
-Flags always win over environment variables. Where a variable and a file setting both exist, the variable wins, except where a table below says otherwise. Run `atlas index show` to see which level supplied the recall engine.
+Flags always win over environment variables. Where a variable and a file setting both exist, the variable wins, except where a table below says otherwise. The trust guards are the exception: `deployment.json` always wins, and a guard or flag that disagrees with it makes the command refuse. Run `atlas index show` to see which level supplied the recall engine.
 :::
 
 ## Atlas variables
@@ -16,14 +18,13 @@ Flags always win over environment variables. Where a variable and a file setting
 | Name | Used by | Default | Effect |
 |---|---|---|---|
 | `ATLAS_RECALL_ENGINE` | `atlas recall run`, `atlas compile`, `atlas index` | unset | Preferred recall engine: `grep`, `bm25` or `nanograph`. Overrides `atlas-mesh.json`; only `--engine` beats it. An invalid value is an error (`preferred_engine_invalid` during compile). `atlas index set/unset` reports `env_overrides` while it is set. |
-| `ATLAS_INDEX_ROOT` | every command that reads or writes indexes, and the eligibility manifest | unset (the project root) | Replaces the project root for index storage, so indexes live at `$ATLAS_INDEX_ROOT/.atlas/indexes/<type>/<atlas-id>/`. Must be absolute. A relative value is ignored, with one stderr line: `warning: ATLAS_INDEX_ROOT must be an absolute path; ignoring '…'`. |
+| `ATLAS_INDEX_ROOT` | every command that reads or writes indexes, and the eligibility manifest | unset (the project root) | Replaces the project root for index storage, so engine indexes live at `$ATLAS_INDEX_ROOT/.atlas/indexes/TYPE/ATLAS_ID/`. Must be absolute. A relative value is ignored, with one stderr line: `warning: ATLAS_INDEX_ROOT must be an absolute path; ignoring '…'`. A value inside the store makes eligibility fail (`project root must be outside the store`); a value equal to the store moves eligibility to the store's parent. See [index locations](/atlas/reference/files-and-layout/#index-locations). |
 | `ATLAS_NANOGRAPH_BIN` | nanograph driver (recall, graph, index) | unset (`nanograph` on `PATH`) | Path to the `nanograph` binary. A relative path resolves against the current directory. The file must exist and be executable; otherwise the driver counts as unavailable, and recall falls back to `bm25`, then `grep`. |
 | `ATLAS_FLEET_POLICY` | `atlas compile`, `atlas validate`, `atlas mv` (through its compile gate), `atlas jdex` | unset | Fleet policy source: a JSON or YAML file path, or an `atlas://` URI to a page in a mounted store. Precedence: `--fleet-policy`, then this variable, then the host binding file `$XDG_CONFIG_HOME/atlas/fleet-policy.binding.json`. `atlas recall run` accepts `--fleet-policy`, but policy never blocks recall. See [fleet policy](/atlas/concepts/fleet-policy/). |
-| `ATLAS_JDEX_CHECKER` | `atlas compile` (when JDex is enabled), `atlas jdex check`, `atlas jdex migrate` | unset | Path to the JDex checker script (`jdex.py`), run with the current Python interpreter and a 120-second timeout. If unset, Atlas looks in `<skill>/apm_modules/jdex/scripts/jdex.py`, then `<skill>/../jdex/scripts/jdex.py`, then under `<skill>/apm_modules/`. If none is found, it uses the built-in fallback rules. |
-| `ATLAS_RAW_ADMISSION_CMD` | `atlas ingest` | unset (`atlas-raw-admission` on `PATH`) | Admission command line, split with shell-style quoting. `--admission-cmd` wins. If neither is set and nothing is on `PATH`, ingest fails with `ADM-INTERNAL` (exit 5). |
-| `ATLAS_ADMISSION_ALLOWED_SIGNERS` | `atlas ingest`, `atlas evidence show`, `atlas evidence selector`, `atlas evidence inspect`, `atlas evidence verify` | unset | OpenSSH allowed-signers file used to verify receipt signatures when `--allowed-signers` is not given. When it is set, `evidence show` and `evidence selector` refuse (exit 4) to read a capture whose receipt signature does not verify. When neither is set, signatures are not checked. |
-| `ATLAS_EVIDENCE_HARD_MAX_TOKENS` | `atlas evidence show` | `8000` | Hard cap on `--max-tokens`. A value that is not an integer falls back to 8000. |
-| `ATLAS_EVIDENCE_AUTHORISED` | `atlas evidence show`, `atlas evidence selector` | unset | Must equal exactly `1` to read evidence from a raw capture with `sensitivity: restricted`. Any other value, including `true` or `yes`, is refused with exit 3. |
+| `ATLAS_JDEX_CHECKER` | `atlas compile` (when JDex is enabled), `atlas jdex` | unset | Match-only guard. It cannot select an executable and there is no discovery or built-in fallback: Atlas runs only the `jdex_checker` pinned in `deployment.json` (version `0.1.1`, matching SHA-256), with the current Python interpreter in isolated mode and a 120-second timeout. If the variable is set and differs from the pinned path, the checker counts as unavailable. |
+| `ATLAS_RAW_ADMISSION_CMD` | `atlas ingest` | unset | Match-only guard. It cannot select an executable: ingest runs only the `raw_admission` pinned in `deployment.json`, with no `PATH` lookup. If the variable is set and is not exactly the pinned path, ingest refuses with `ADM-INTERNAL` (exit 5). |
+| `ATLAS_ADMISSION_ALLOWED_SIGNERS` | `atlas ingest`, every `atlas evidence` verb | unset | Match-only guard. Receipt signatures are always verified against the deployment's `admission_allowed_signers`. If the variable is set and names another file, the signature check fails with `ADM-SIGNER-UNTRUSTED` (exit 4). |
+| `ATLAS_EVIDENCE_HARD_MAX_TOKENS` | `atlas evidence show` | `8000` | Cap on `--max-tokens`. A value that is not an integer falls back to 8000. The contract ceiling below still applies. |
 
 The evidence budget in tokens is:
 
@@ -33,9 +34,7 @@ max(0, min(--max-tokens, ATLAS_EVIDENCE_HARD_MAX_TOKENS, recall.ceilings.max_evi
 
 `max_evidence_bytes` defaults to 65536 when the contract has no `recall.ceilings` block.
 
-:::danger
-`ATLAS_EVIDENCE_AUTHORISED=1` is a store-level authorisation, not a convenience switch. Set it only in a session that is allowed to read restricted captures, and never export it globally.
-:::
+Reading a capture whose receipt says `restricted` needs a grant for your effective user ID under `restricted_evidence` in `deployment.json`. No variable or flag grants it. See [Host deployment and trust](/atlas/reference/deployment/).
 
 ## Recall engine precedence
 
@@ -77,14 +76,16 @@ The overall resolution order is:
 4. On an interactive terminal, `gh auth login --web`.
 5. Otherwise, the error `no credentials for <host>; run atlas auth login --host <host>`.
 
-When Atlas runs `gh` itself, it removes `ATLAS_PAT`, `GH_TOKEN`, `GITHUB_TOKEN`, `GITHUB_APM_PAT`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` from the child environment. This way `gh` can only use its own stored credential for the requested host. A resolved token is passed to `git` through a process-local URL rewrite, never through an `http.extraHeader`. See [atlas auth](/atlas/reference/cli/auth/).
+When Atlas asks `gh` for a token or a login, it removes `ATLAS_PAT`, `GH_TOKEN`, `GITHUB_TOKEN`, `GITHUB_APM_PAT`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` from the child environment, so `gh` can only use its own stored credential for the requested host. An environment token is passed to `git` through a process-local URL rewrite, never through an `http.extraHeader`.
+
+This order only selects a credential; it does not test access. Choosing SSH does not check connectivity, and the host decides whether a credential is accepted when Git or `gh` contacts it. When nothing is found, `atlas mount` still tries the clone without credentials, which works for public stores. The branch-protection calls made by `atlas store` run `gh api` with the normal environment. See [atlas auth](/atlas/reference/cli/auth/).
 
 ## XDG base directories
 
 | Name | Default | Derived paths |
 |---|---|---|
-| `XDG_CONFIG_HOME` | `~/.config` | `$XDG_CONFIG_HOME/atlas/auth.json` holds host, backend, SSH and org records. Token fields are refused. `$XDG_CONFIG_HOME/atlas/fleet-policy.binding.json` is the host fleet-policy binding, `{"source": "…", "digest": "…"}`. |
-| `XDG_STATE_HOME` | `~/.local/state` | `$XDG_STATE_HOME/atlas/fleet-policy-freshness/<sha256>.json` holds last-known-good timestamps for the fleet policy cache. The key is the sha256 of the project path, the policy source and the digest. The value must be absolute, and the path must lie outside the checkout; otherwise policy loading fails with `XDG_STATE_HOME must be absolute` or `policy freshness state must be outside the checkout`. |
+| `XDG_CONFIG_HOME` | `~/.config` | `$XDG_CONFIG_HOME/atlas/auth.json` holds host, backend, SSH and org records; token fields are refused. `$XDG_CONFIG_HOME/atlas/fleet-policy.binding.json` is the host fleet-policy binding, `{"source": "…", "digest": "…"}`. `$XDG_CONFIG_HOME/atlas/deployment.json` is the per-user [deployment configuration](/atlas/reference/deployment/), read only when `/etc/atlas-client/deployment.json` does not exist. The binding and deployment files must pass the deployment file safety rules. |
+| `XDG_STATE_HOME` | `~/.local/state` | `$XDG_STATE_HOME/atlas/fleet-policy-freshness/HASH.json` records when a live policy with a pinned digest was last cached. `HASH` is a SHA-256 of the project path, the policy source and the digest. A cached policy is used only when the live source is unavailable, the binding pins its digest, and this record is at most 14 days old; it never rescues a malformed or mismatched live policy. The value must be absolute, and the path must lie outside the checkout; otherwise policy loading fails with `XDG_STATE_HOME must be absolute` or `policy freshness state must be outside the checkout`. See [fleet policy](/atlas/concepts/fleet-policy/). |
 
 The full layout is on the [files and layout](/atlas/reference/files-and-layout/#user-side-files) page.
 
@@ -113,9 +114,14 @@ The token keys listed in the credentials section are also removed. The upshot is
 - `scripts/atlas_cli/core/drivers/nanograph.py`
 - `scripts/atlas_cli/core/drivers/subprocess_env.py`
 - `scripts/atlas_cli/core/fleet_policy.py`
+- `scripts/atlas_cli/core/deployment.py`
+- `scripts/atlas_cli/core/receipts.py`
+- `scripts/atlas_cli/core/eligibility.py`
 - `scripts/atlas_cli/core/jdex.py`
 - `scripts/atlas_cli/commands/ingest.py`
 - `scripts/atlas_cli/commands/evidence.py`
+- `scripts/atlas_cli/commands/mount.py`
+- `scripts/atlas_cli/core/github_driver.py`
 - `scripts/atlas_cli/commands/index.py`
 - `scripts/atlas_cli/core/auth.py`
 - `scripts/atlas_cli/core/authstore.py`

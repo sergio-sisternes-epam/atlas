@@ -9,7 +9,7 @@ Stores created by earlier Atlas releases, and the batches that upgrade them, are
 
 ## Synopsis
 
-```bash
+```text
 atlas memory-migrate --operation [assess|inventory|apply] [--batch contract-file|restamp] [--root <store>] [--json]
 ```
 
@@ -18,7 +18,7 @@ atlas memory-migrate --operation [assess|inventory|apply] [--batch contract-file
 | Option | Default | Meaning |
 |---|---|---|
 | `--root TEXT` | current directory | Atlas store root. |
-| `--operation [assess\|inventory\|apply]` | required | `assess` and `inventory` write nothing. `apply` runs the named batch. |
+| `--operation [assess\|inventory\|apply]` | required | `assess` and `inventory` are the same read-only report and write nothing. `apply` runs the named batch. |
 | `--batch TEXT` | — | Explicit batch token for `apply`: `contract-file` or `restamp`. Both are described in [Upgrade a store](/atlas/guides/upgrade-a-store/). |
 | `--json` | off | Machine-readable output. |
 | `--help` | — | Show help and exit. |
@@ -27,14 +27,15 @@ atlas memory-migrate --operation [assess|inventory|apply] [--batch contract-file
 
 **assess / inventory** run without the store lock and write nothing. Both report the lineage, `contract_file_eligible`, `atlas_release` and `restamp_eligible`.
 
-**apply** takes the store writer lock `.atlas-upgrade.lock` (exit `2` if it is held). It then works as follows:
+**apply** takes the store writer lock `.atlas-upgrade.lock` (exit `2` if it is held, tag `memory-migrate-apply`). It then works as follows:
 
-- Any batch other than `contract-file` or `restamp` (a typo such as `restmap`, for example) exits `2`.
-- On a store with a current `CONTRACT.json`, either batch, or no batch, is a no-op that exits `0`.
-- A store that needs an upgrade is refused with `batch_required` unless you name the batch.
+- Any batch other than `contract-file` or `restamp` (a typo such as `restmap`, for example) exits `2` before anything else is checked.
+- `--batch restamp` on a store stamped `0.13.0-beta.3`, `0.13.0-beta.4` or `0.13.0-beta.7` rewrites only the `atlas_release` value to `0.13.0`, inside the original bytes, and replaces the file atomically. It refuses with `restamp_not_byte_safe` when the replacement cannot be proven safe (for example a duplicate or escaped `atlas_release` key), and with `restamp_not_eligible` on any other store, including a store that is not current. On a store already stamped `0.13.0` or `0.14.0` it is a no-op that exits `0`.
+- On a current store, `--batch contract-file` or no batch is a no-op that exits `0`.
+- A store that needs a contract-file upgrade is refused with `batch_required` unless you name the batch. What that batch changes, and the stores it accepts, is in [Upgrade a store](/atlas/guides/upgrade-a-store/#step-2-migrate-the-contract-file).
 
 :::caution
-If `apply` fails partway, the lock is left for an operator to inspect.
+Exit `2` does not always mean nothing was written. A contract-file upgrade refused with `frame_description_not_round_trippable` writes `staging/memory-migrate-operator-steps.md` for the operator. A contract-file upgrade that fails in its first write stage removes what that stage wrote and exits `2`. A failure in a later stage is not rolled back and leaves the lock for an operator to inspect, so run `apply` on a clean Git working tree.
 :::
 
 ## Output
@@ -45,8 +46,8 @@ The text header is `atlas memory-migrate — ok|FAIL`, followed by the error if 
 
 - Every payload: `ok`, `root`, `operation`.
 - Mostly present: `contract_file`, `lineage`.
-- assess / inventory: `contract_file_eligible`, `atlas_release`, `restamp_eligible`, `notes`.
-- apply: `batch`, `notes`.
+- assess / inventory: `contract_file_eligible`, `atlas_release`, `restamp_eligible`, `notes`, and `beta_content_pages` for some older stores.
+- apply: `batch`, `notes`; `atlas_release` for `restamp`.
 - failure: `error` and `findings[]` (`id`, `path`, `msg`).
 
 ## Exit codes
@@ -54,31 +55,40 @@ The text header is `atlas memory-migrate — ok|FAIL`, followed by the error if 
 | Code | Meaning |
 |---|---|
 | `0` | Assessed, inventoried, upgraded, or a no-op. |
-| `2` | Missing or invalid contract, lock held, unsupported operation or batch, `batch_required`, a refused upgrade, `contract_symlink`, or a write error. |
+| `2` | Missing or invalid contract, lock held, unsupported operation or batch, `batch_required`, a refused upgrade or restamp, `contract_symlink`, or a write error. Some refusals still write; see the caution above. |
 
 ## Examples
 
-Output from a current store (the `atlas_release` line prints the store's stamp):
+Real output from a store fresh from `atlas init` (the `atlas_release` line prints the store's stamp):
 
 ```text
 $ atlas memory-migrate --operation assess
 atlas memory-migrate — ok
 lineage: current
 contract_file_eligible: false
-atlas_release: <base stamp>
+atlas_release: 0.13.0
 restamp_eligible: false
 note: write nothing
 note: already at current stamp
 
+$ atlas memory-migrate --operation apply --batch restamp
+atlas memory-migrate — ok
+lineage: current
+atlas_release: 0.13.0
+note: already at current stamp; no-op write
+
 $ atlas memory-migrate --operation apply --batch restmap
 atlas memory-migrate — FAIL
-unsupported --batch 'restmap'; supported batches are 'contract-file' (…) and 'restamp' (…)
+unsupported --batch 'restmap'; supported batches are 'contract-file' (pre-beta or empty beta.2 init -> 0.13.0) and 'restamp' (current store stamp -> 0.13.0)
 lineage: current
 ```
+
+The last command exits `2`. A restamp of an older accepted stamp is shown in [Upgrade a store](/atlas/guides/upgrade-a-store/#step-3-restamp-a-beta-store-optional).
 
 ## Sources
 
 - `scripts/atlas_cli/cli.py`
 - `scripts/atlas_cli/commands/memory_migrate.py`
 - `scripts/atlas_cli/core/schema.py`
+- `scripts/atlas_cli/core/schema_upgrade.py`
 - `references/paths/memory-migrate.md`

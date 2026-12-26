@@ -18,27 +18,36 @@ when to create that page, how to link it to the job and how to keep it up to
 date. You can reuse the same overlay and skill across independent stores.
 
 An overlay extends the [store contract](/atlas/concepts/store-contract/).
-It cannot redefine core types or change compile settings. It is distinct
-from a `*.schema.md` page, which helps readers find knowledge in the
+It can add page types, templates and claimed folders. It cannot redefine a
+core type such as `memory`, `gist`, `schema` or `decision`, and it cannot set
+core contract keys such as `atlas_id`, `compile`, `structure` or `recall`.
+Compile reports either as a critical finding (`overlay_core_type` or
+`overlay_core_clash`). An overlay is distinct from a `*.schema.md` page,
+which helps readers find knowledge in the
 [SGM(R) layers](/atlas/concepts/memory-layers/).
 
 ## Install an overlay
 
 Installing a package with APM makes its files available to the project.
 It does **not** change any store. For example, after adding the
-[Atlas marketplace](/atlas/getting-started/install/), install the task
-skill and apply its `task-list` type to one mounted store:
+[Atlas marketplace](/atlas/getting-started/install/#install-the-package), install the task
+skill and apply its `task-list` type to one mounted store. Run this from the
+project root with the [`atlas` shorthand](/atlas/getting-started/install/#a-shorter-command):
 
 ```bash
 apm install atlas-tasks@atlas
-store=$(atlas resolve github.com/example-org/example-atlas)
-atlas schema install apm_modules/sergio-sisternes-epam/atlas-tasks/contributions/atlas-tasks --root "$store"
-atlas compile --root "$store"
+store="$(atlas resolve github.com/example-org/example-atlas)" && test -n "$store" &&
+  atlas schema install apm_modules/sergio-sisternes-epam/atlas-tasks/contributions/atlas-tasks --root "$store" &&
+  atlas compile --root "$store"
 ```
 
-Replace the example ID with your store's ID. The CLI writes the overlay and
-its receipt under `schema.d/` and copies any new type templates. Compile
-checks the combined contract for clashes and validates the pages against it.
+Replace the example ID with your store's ID. The `&&` chain stops if
+`atlas resolve` fails or prints nothing. Without it, an empty `--root ""`
+would point `schema install` at the current directory instead of the store.
+
+The CLI writes the overlay and its receipt under `schema.d/` and copies any
+new type templates. Compile checks the combined contract for clashes and
+validates the pages against it.
 
 To define your own types, author `SCHEMA.overlay.json` **outside the store**
 and pass the file or its directory to `atlas schema install`. Never edit
@@ -73,5 +82,8 @@ to read its knowledge; install a package to get its tools.
 
 ## Sources
 
-`references/paths/schema.md`, `scripts/atlas_cli/commands/schema_cmd.py` and
-the public READMEs linked above.
+- `references/paths/schema.md`
+- `scripts/atlas_cli/commands/schema_cmd.py`
+- `scripts/atlas_cli/commands/resolve.py`
+- `scripts/atlas_cli/core/overlay.py`
+- The public READMEs linked above

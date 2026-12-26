@@ -7,29 +7,34 @@ Every Atlas store has exactly one **contract file** at its root. It is the
 store's constitution: it says how the store is laid out, which checks compile
 runs, which page types are recommended and what frontmatter each needs, which
 memory layers exist and how recall behaves. Because it is a versioned JSON
-file in git, changing the rules is itself a reviewable change.
+file in Git, changing the rules is itself a reviewable change.
 
 ## One contract file
 
 The contract file is `CONTRACT.json`. `atlas init` writes it, and its memory
 layers are `schema`, `gist` and `memory`. A missing contract file is the
 critical finding `schema_present`, and so is a contract file that is a
-symlink.
+symlink, unreadable or not valid JSON. Compile also reads a few legacy
+contract shapes; [Upgrade a store](/atlas/guides/upgrade-a-store/#accepted-contract-shapes)
+lists them and how to move a store to `CONTRACT.json`.
 
 ## Stamps and shapes
 
-The `atlas_release` field stamps which contract shape the file follows.
-Compile checks the stamp against the memory layers and the presence of a
-`capabilities` block, and fails with `stamp_shape` when they disagree.
+The `atlas_release` field stamps which contract shape the file follows. It is
+a version of the contract format, not the Atlas product version: a store
+written by `atlas, version 0.14.2` is stamped `0.13.0`. Compile checks the
+stamp against the memory layers and the presence of a `capabilities` block,
+and fails with the critical finding `stamp_shape` when they disagree.
 
 | Stamp | Shape | Written by |
 | --- | --- | --- |
-| Base stamp | `CONTRACT.json` without a `capabilities` block | `atlas init` |
-| Capability stamp | `CONTRACT.json` with a `capabilities` block | tooling that also writes a capabilities block, such as `atlas jdex migrate --apply` |
+| `0.13.0` | `CONTRACT.json` without a `capabilities` block, SCHEMA 1.0 or 2.0 | `atlas init`, `atlas memory-migrate apply` |
+| `0.14.0`, the capability stamp | `CONTRACT.json` with a `capabilities` block (also valid without one) | `atlas jdex migrate --apply`, or a steward enabling raw evidence |
 
-The exact stamp values are in the locked store contract under
-`references/contracts/` (`compatibility.stamp`). Nothing rewrites a stamp
-silently, and an unknown stamp never compiles under other rules.
+A few older stamps are still accepted on read; the
+[stamps reference](/atlas/reference/contract/#atlas_release-stamps) lists them.
+Only an explicit command or a reviewed edit rewrites a stamp, and an unknown
+stamp is a critical `stamp_shape` rather than being read under other rules.
 
 ## Schema versions 1.0 and 2.0
 
@@ -68,11 +73,13 @@ separate `schema install` on a store you name.
 
 ## The `capabilities` block
 
-The contract defines one optional block:
+The contract defines one optional block. A store that carries it must also
+carry the capability stamp `"0.14.0"`; like every stamp, that is a contract
+format version, not a product version:
 
 ```json
 {
-  "atlas_release": "<capability stamp>",
+  "atlas_release": "0.14.0",
   "capabilities": {
     "raw": {
       "enabled": true,
@@ -94,8 +101,10 @@ The contract defines one optional block:
 Rules that keep this safe:
 
 - **Absent means off.** No `capabilities` key means raw disabled and JDex
-  disabled; an absent sub-block means that capability is disabled. Every
-  other contract key is unchanged.
+  disabled; an absent sub-block means that capability is disabled. The
+  block changes no other contract key, but compile still runs its capability
+  checks and reports the disabled state (see
+  [when capability checks run](#when-capability-checks-run)).
 - **Stricter, never looser.** Store values may lower the contract limits
   (`inline_max_bytes` ≤ 262144, `frontmatter_max_bytes` ≤ 16384,
   `approval_threshold_bytes` ≤ 104857600) but never raise them. Enabling raw
@@ -105,29 +114,47 @@ Rules that keep this safe:
   `atlas_release` (otherwise `stamp_shape`); an invalid block is `schema_v2`.
 - **Readers first.** A store must not add a capabilities block or take the
   capability stamp until every reader and writer of that store understands
-  capabilities. A reader that does not rejects the store — a `capabilities`
-  key is a critical `schema_v2` and the capability stamp a critical
-  `stamp_shape`. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
+  capabilities. A reader that does not support capabilities rejects the
+  store: the capability stamp is a critical `stamp_shape` and, on a SCHEMA
+  2.0 store, the `capabilities` key is a critical `schema_v2`. A reader
+  supports capabilities when its `atlas compile --json` output has a
+  `capabilities` key. See
+  [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities).
 - **No silent downgrade.** A capability must not be disabled while the store
   still holds dependent content (raw envelopes, a JDex registry, redirects)
   unless a validated migration removes or converts it. Turning JDex off after
   a migration is the critical `JDEX-REGRESSION`.
 
 The two capabilities are independent: raw does not need JDex and JDex does not
-need raw. No CLI command switches raw on; it is an operator decision taken
-once the contract's activation prerequisites are in place (an admission
-service issuing signed receipts for the store's security domain, server-side
-upload and receipt verification, the two `.gitattributes` lines, and a
-coordinated Git and LFS backup). JDex is switched on by the migration itself.
+need raw. JDex is switched on by `atlas jdex migrate --apply`, which also sets
+the capability stamp. Raw is switched on only once the contract's activation
+prerequisites are in place: an admission service issuing signed receipts for
+the store's security domain, server-side upload and receipt verification, the
+two `.gitattributes` lines, and a coordinated Git and LFS backup.
+
+:::caution[Raw activation is a human steward action]
+No CLI command enables `capabilities.raw`. A human steward activates raw evidence by editing `CONTRACT.json` in a reviewed change and then running `atlas compile`. This is the one supported exception to the rule that a contract changes only through the CLI: agents never hand-edit `CONTRACT.json`, and an agent that needs raw evidence stops and asks the steward. A CLI writer for this step is a planned follow-up before general availability.
+:::
 
 ## When capability checks run
 
-A store "activates" the capability surfaces — the eligibility manifest,
-the extra JSON keys in compile output and the fleet-policy decision — when any
-of these is true: it has a `capabilities` block, it has
-`.atlas/redirects.yaml`, it contains raw files, or a fleet-policy binding
-resolves. A store with none of these produces plain compile output, with
-none of the extra keys.
+Capability checks are not opt-in. Every compile of a store with a loadable
+contract evaluates the `capabilities` block (absent means both off), the raw
+and JDex rules and the fleet-policy decision, so a store fresh from
+`atlas init` gets them too:
+
+- `atlas compile --json` always includes the keys `capabilities`, `policy`,
+  `jdex`, `raw` and `eligibility`. On a store without a `capabilities` block
+  they report raw and JDex as disabled. `policy` is `null` when no fleet-policy
+  binding resolves, and `eligibility` is `null` on a dry run or when there are
+  critical findings.
+- A compile that is not a dry run and has no critical findings publishes the
+  recall eligibility manifest for the whole store, even when `--type` or
+  `--path` narrows the run. Failing to publish it is the critical finding
+  `recall_index`.
+
+What compile writes, and when, is listed in the
+[compile reference](/atlas/reference/cli/compile/#what-is-written-and-when).
 
 ## Related pages
 
@@ -141,7 +168,8 @@ none of the extra keys.
 `scripts/atlas_cli/core/schema.py`, `scripts/atlas_cli/core/capabilities.py`,
 `scripts/atlas_cli/schemas/capabilities-v1.schema.json`,
 `scripts/atlas_cli/commands/init.py`, `scripts/atlas_cli/commands/jdex_cmd.py`,
-`scripts/atlas_cli/core/eligibility.py`,
+`scripts/atlas_cli/core/eligibility.py`, `scripts/atlas_cli/core/fleet_policy.py`,
+`scripts/atlas_cli/core/compile_v015.py`, `scripts/atlas_cli/commands/validate.py`,
 the locked store contract under `references/contracts/` (`compatibility`,
 `capabilities`),
 `references/help/getting-started.md`, `SKILL.md`

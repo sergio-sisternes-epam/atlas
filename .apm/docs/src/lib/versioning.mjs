@@ -12,6 +12,8 @@ export const DEFAULTS = Object.freeze({
 	DOCS_BASE: SITE_ROOT,
 	DOCS_VERSION: 'v0.15',
 	DOCS_IS_LATEST: 'true',
+	// Untagged release the latest docs describe; '' once that release is tagged.
+	DOCS_DRAFT_RELEASE: 'v0.15.0',
 });
 
 const VERSION_RE = /^v\d+\.\d+$/;
@@ -47,6 +49,26 @@ export function resolveDocsEnv(env) {
 		throw new Error(`${SITE_ROOT} always serves the latest docs; build older versions into ${versionPath(version)}`);
 	}
 	return { base, version, isLatest, siteRoot: SITE_ROOT };
+}
+
+/**
+ * The draft release named by the latest build's draft notice, or null when
+ * there is none. Independent of the older-version banner: snapshot builds
+ * never show it, and DOCS_DRAFT_RELEASE="" turns it off on the latest build.
+ * @param {Record<string, string | undefined>} env
+ * @returns {string | null}
+ */
+export function resolveDraftRelease(env) {
+	const docs = resolveDocsEnv(env);
+	if (!docs.isLatest) return null;
+	const release = (env.DOCS_DRAFT_RELEASE ?? DEFAULTS.DOCS_DRAFT_RELEASE).trim();
+	if (release === '') return null;
+	const tag = TAG_RE.exec(release);
+	if (!tag) throw new Error(`DOCS_DRAFT_RELEASE must look like v0.15.0 or be empty, got "${release}"`);
+	if (`v${tag[1]}.${tag[2]}` !== docs.version) {
+		throw new Error(`DOCS_DRAFT_RELEASE ${release} does not belong to ${docs.version}`);
+	}
+	return release;
 }
 
 /** @param {string} version */

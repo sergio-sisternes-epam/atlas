@@ -23,8 +23,8 @@ source. A page may skip the gist, and index membership never requires a schema.
 | Layer | `type` | Purpose | Lossy? |
 | --- | --- | --- | --- |
 | Schema | `schema` | The cue for a subject. It lists the gists of its folder with `kind: related` and is cued by the folder's `index.md`. | Yes, deliberately. |
-| Gist | `gist` | One short claim distilled from one or more same-folder parents, linked with `kind: derived_from`. Its `description` must be present in a parent. | Yes, deliberately. |
-| Memory | `memory`, or a gist-parent type: `experience`, `decision`, `lesson`, `recipe`, `protostar` (`document` is legacy) | The durable, human-readable record. | Yes; it is a written account. |
+| Gist | `gist` | One short claim distilled from one or more parents in its own folder, linked with `kind: derived_from`. Its `description` must be present in a `type: memory` parent. | Yes, deliberately. |
+| Memory | `memory`, or a gist-parent type: `experience`, `decision`, `lesson`, `recipe`, `protostar` (`document` and `page` are legacy) | The durable, human-readable record. | Yes; it is a written account. |
 | Raw (opt-in) | `raw` | An immutable, admitted capture of the source a memory derives from. | **No.** Every retained source is reconstructable byte for byte and verifiable against `content_hash`. |
 
 The reserved `index.md` of each folder is a **schema cue list**: it is not
@@ -57,13 +57,16 @@ Knowledge enters at the bottom and is distilled upwards:
    [`atlas ingest`](/atlas/reference/cli/ingest/). A memory cites the exact
    lines it relies on through a `derived_from` edge whose selector and
    `quote_hash` are computed by `atlas evidence selector` — never by a model.
-2. **Memory → gist.** A gist states one claim and lists its same-folder
-   parents with `kind: derived_from`. Its `description` must be found in one
-   of those parents after whitespace and common markdown normalisation, so a
-   gist cannot drift from its evidence.
+2. **Memory → gist.** A gist states one claim and lists its parents with
+   `kind: derived_from`. When any of those parents is a `type: memory` page,
+   the gist's `description` must be found in one of the `memory` parents after
+   whitespace and common Markdown normalisation, so a gist cannot drift from
+   its evidence.
 3. **Gist → schema.** A same-folder schema lists the gist with
    `kind: related`.
 4. **Schema → index.** The folder's `index.md` cues the schema.
+
+Keep a gist in the same folder as its parents. This is authoring policy from the store contract. Compile currently checks only that all of a gist's `derived_from` parents share one folder with each other, not that the gist sits beside them, so a misplaced gist can still compile green. Enforcing gist placement in compile is a planned follow-up.
 
 When a memory is added or contradicted, path `remember` cascades the change to
 the owning gist and schema. If a live branch changes subject, remember adds a
@@ -71,16 +74,16 @@ new suffixed schema linked to the prior one and cued by the index.
 
 ## The rules compile enforces
 
-On a `CONTRACT.json` store:
+On a store with a current contract (see [stamps](/atlas/reference/contract/#atlas_release-stamps)), compile enforces these rules. The first three are always critical, whatever the memory rung, and cannot be silenced with an inline ignore.
 
 | Finding | Severity | Rule |
 | --- | --- | --- |
-| `schema_folder` | critical | Every gist is referenced by a same-folder `type: schema` page through `relates_to` with `kind: related`. A second schema in a folder is legal; a schema-only folder is not a failure. |
+| `schema_folder` | critical | Every gist is referenced by at least one `type: schema` page in its own folder through `relates_to` with `kind: related`. Several schemas in a folder are legal; a schema-only folder is not a failure. |
 | `schema_missing_from_index` | critical | Every `type: schema` page is cued by its folder's `index.md`. |
-| `stale_upper_page` | critical | A gist's `description` must be a normalised substring of one of its `derived_from` memory parents. |
-| `schema_cue_claim` | only when `compile.structure.mode` is not `off` (the default): critical for `error`, warning for `warn` | Verbatim memory prose copied into schema link-list items. Can be silenced per page with an inline ignore when `compile.allow_inline_ignores` is true. |
-| `missing_gist` | memory rung | A memory-type page (`experience`, `decision`, `lesson`, `recipe`, `document`, `memory`) that no valid gist derives from. `protostar` is exempt. |
-| `gist_parent` | memory rung | A gist needs one or more same-folder parents, none of them a gist, all of a gist-parent type, no duplicates. |
+| `stale_upper_page` | critical | Checked only for a gist whose `description` is a non-empty string and that has at least one `derived_from` parent resolving to a page with `type: memory` exactly. The description, normalised or verbatim, must appear in the body or the `description` of at least one of those `memory` parents. Parents of other types are not checked. |
+| `schema_cue_claim` | only when `compile.structure.mode` is `warn` (warning) or `error` (critical); `atlas init` writes `off` | Verbatim memory prose copied into schema link-list items. Can be silenced per page with an inline ignore when `compile.allow_inline_ignores` is true. |
+| `missing_gist` | memory rung | A memory-type page (`experience`, `decision`, `lesson`, `recipe`, `memory`, or legacy `document` or `page`) that no valid gist derives from. `protostar` is exempt. |
+| `gist_parent` | memory rung | A gist needs one or more parents that resolve inside the store, none of them a gist, all of a gist-parent type (including legacy `page`), no duplicates, and all in one folder with each other. |
 | `legacy_document` | memory rung | `type: document` is a legacy durable object; migrate with path `memory-migrate`. Never rewritten automatically. |
 
 Gist normalisation strips blockquote prefixes, replaces inline links with
@@ -106,8 +109,10 @@ ladder falls back to `info`.
 A page can opt out of a memory-rung or `schema_cue_claim` finding with an
 HTML comment such as `<!-- atlas-ignore: missing_gist -->`, as long as
 `compile.allow_inline_ignores` is `true` (the value `atlas init` writes).
-Directory-scoped findings cannot be ignored this way, because there is no page
-to hold the comment.
+`schema_folder`, `schema_missing_from_index` and `stale_upper_page` can never
+be ignored, and directory-scoped findings cannot be ignored either, because
+there is no page to hold the comment. See
+[focus and inline ignores](/atlas/reference/cli/compile/#focus-and-inline-ignores).
 :::
 
 ## Provenance cardinality
@@ -116,8 +121,8 @@ The contract fixes how many links each layer has:
 
 | Edge | Cardinality |
 | --- | --- |
-| schema → gist | 1..N for populated coverage |
-| gist → memory | 1..N same-folder parents |
+| schema → gist | each gist is listed by 1..N schemas in its folder; a schema may list 0..N gists |
+| gist → memory | 1..N parents that share one folder (authoring policy: the gist's own folder) |
 | memory → raw | 0..N; cross-folder within the store is allowed |
 | raw backlinks | computed, never stored |
 

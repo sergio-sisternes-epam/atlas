@@ -25,7 +25,7 @@ export default defineConfig({
 		starlight({
 			title: 'Atlas',
 			description:
-				'Atlas is a distributed Semantic Knowledge Network built on git and markdown, with a schema and a deterministic CLI that keep agents inside pre-defined, extensible domains.',
+				'Atlas is a distributed Semantic Knowledge Network built on Git and Markdown, with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.',
 			logo: {
 				light: './src/assets/atlas-mark.svg',
 				dark: './src/assets/atlas-mark-on-dark.svg',
@@ -74,7 +74,7 @@ export default defineConfig({
 				}),
 				starlightLlmsTxt({
 					description:
-						'Atlas is a distributed Semantic Knowledge Network built from git repositories and markdown. A store contract (CONTRACT.json) and a deterministic Python CLI (compile, recall, ingest, evidence, mv, jdex) keep agents inside pre-defined, extensible domains.',
+						'Atlas is a distributed Semantic Knowledge Network built from Git repositories and Markdown. A store contract (CONTRACT.json) and a deterministic Python CLI (compile, recall, ingest, evidence, mv, jdex) keep agents inside pre-defined, extensible domains.',
 					customSets: [
 						{
 							label: 'Concepts',
@@ -168,6 +168,7 @@ export default defineConfig({
 						{ label: 'Diagnostics', slug: 'reference/diagnostics' },
 						{ label: 'Exit codes', slug: 'reference/exit-codes' },
 						{ label: 'Environment variables', slug: 'reference/environment' },
+						{ label: 'Host deployment and trust', slug: 'reference/deployment' },
 						{ label: 'CONTRACT.json', slug: 'reference/contract' },
 						{ label: 'atlas-mesh.json', slug: 'reference/atlas-mesh-json' },
 						{ label: 'Page types and frontmatter', slug: 'reference/page-types' },

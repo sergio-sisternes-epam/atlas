@@ -1,6 +1,6 @@
 ---
 title: Changelog
-description: What changed in recent Atlas releases, including the v0.15.0 draft that targets store contract 0.14.0.
+description: What changed in recent Atlas releases, including the untagged v0.15.0 draft that targets store contract 0.14.0.
 ---
 
 This page summarises recent releases. The authoritative, complete history is
@@ -13,33 +13,56 @@ changes.
 
 ## Unreleased — v0.15.0 draft (store contract 0.14.0)
 
-The package version on this line is still `0.14.2`; v0.15.0 is not yet
-tagged. Every addition is opt-in.
+v0.15.0 is a draft and is not tagged yet. On this line the CLI, the APM
+package and `SKILL.md` still report `0.14.2` (`atlas, version 0.14.2`), and
+the shipped CI caller still pins `v0.14.2`; pin a draft commit SHA only to test
+draft behaviour (see [CI compile gate](/atlas/guides/ci-compile-gate/)).
 
 - **SGM(R) raw primitive:** `*.raw.md` envelopes and `*.raw.blob` Git LFS
   pointers, `.gitattributes` validation, admission receipts under
   `.atlas/receipts/`, and `RAW-*` diagnostics in `atlas compile`
   (`--verify-payloads`). See [Raw evidence and provenance](/atlas/concepts/raw-evidence/).
-- **`atlas ingest`**, which runs an external admission CLI fail-closed and
-  verifies receipt schema, bindings and optional SSH signatures.
-- **`atlas evidence`** (`show`, `selector`, `inspect`, `verify`).
-- **Recall isolation:** a compile-generated eligibility manifest keeps raw
-  artefacts and receipts out of every recall backend (fts5/bm25, tgrep,
-  scan). See [Compile and recall](/atlas/concepts/compile-and-recall/).
-- **JDex capability:** `capabilities.jdex`, `JDEX-*` diagnostics, Wave 3
-  enforcement at `2027-06-01T00:00:00+02:00`, and the new-store rule from
-  `2027-02-12`. See [JDex numbering](/atlas/concepts/jdex/) and
+- **`atlas ingest` and `atlas evidence`** with deployment-pinned admission,
+  mandatory trusted receipt signatures, store-specific access for restricted
+  evidence and bounded passage reads. The host deployment configuration
+  (`deployment.json`) pins the admission command, the JDex checker, the
+  receipt host and the allowed signers; see
+  [Host deployment and trust](/atlas/reference/deployment/).
+- **Atomic local ingest:** `atlas ingest` prepares the complete raw, memory,
+  gist and schema chain in a private sibling checkout, swaps it in atomically
+  and hands it to a trusted publisher (`awaiting_trusted_publisher`,
+  `remote_published: false`). It never pushes.
+- **Recall isolation:** raw evidence and staging are excluded before indexing
+  or searching (FTS5, tgrep, scan and nanograph). Recall redacts raw paths in
+  titles, snippets and relation previews, recognises whole paths with spaces,
+  cuts snippets after redaction and exits `2` when eligibility cannot be
+  established. See [Compile and recall](/atlas/concepts/compile-and-recall/).
+- **SCHEMA 1.x pages** keep legacy frontmatter parsing, but a YAML spelling of
+  `type: raw` or `sensitivity: restricted` still classifies the page.
+- **JDex capability:** `capabilities.jdex`, `JDEX-*` diagnostics, the
+  deployment-pinned official JDex checker `0.1.1`, Wave 3 enforcement at
+  `2027-06-01T00:00:00+02:00`, and the new-store rule for managed stores
+  provisioned from `2027-02-12` (Europe/Madrid calendar). See
+  [JDex numbering](/atlas/concepts/jdex/) and
   [Fleet policy](/atlas/concepts/fleet-policy/).
-- **Transactional `atlas mv`** with `.atlas/redirects.yaml`.
-- **`atlas jdex migrate|compliance|check|verify|archive`.**
+- **Transactional `atlas mv`** with `.atlas/redirects.yaml`, and
+  **`atlas jdex migrate|compliance|check|verify|archive`.** Moves and
+  migration gates require compile exit `0`. Coordinated migrations reserve a
+  remote lock and baseline tag, publish to the `atlas` branch, verify the
+  published tip and its consumers, and reverse only migrated files during
+  rollback. See [Migrate to JDex](/atlas/guides/jdex-migration/).
 - **Vally eval specs** for Atlas skill routing and behaviour, including raw
   and JDex contracts, under `.apm/evals/` so they are not installed into
   consumers; CI fails if a consumer install contains them.
-- Store outputs are unchanged for stores that do not opt into
-  `capabilities.raw` or `capabilities.jdex`.
+- **Report shape:** compile JSON includes `capabilities`, `policy`, `jdex`,
+  `raw` and `eligibility` summaries, and recall JSON includes an
+  `eligibility` summary, even when the store has not opted into raw or JDex.
+  Non-dry compile also publishes the recall eligibility manifest for every
+  store when there are no prior critical findings.
 
 This documentation site is also new on this line; its sources live under
-`.apm/docs/` for the same reason as the eval specs. See
+`.apm/docs/` for the same reason as the eval specs. Until v0.15.0 is tagged,
+every page shows a small `v0.15.0 draft` notice. See
 [Contributing](/atlas/project/contributing/#the-documentation-site).
 
 ## 0.14.2 — 2026-12-14
@@ -59,7 +82,7 @@ Highlights (see the full changelog for every item):
 - Navigation lines are no longer evidence for gist descriptions, and combined
   gist/schema apply operations roll back partial filesystem changes.
 - Wrapped gist claims: compile and optimise match exactly after whitespace
-  and common markdown normalisation.
+  and common Markdown normalisation.
 - SGM (Schema, Gist, Memory) index-cue guidance and memory-page recall receipt
   rules. New stores default `compile.structure.mode` to `off`; opt-in `warn`
   or `error` checks copied memory prose in schema cues.
@@ -70,4 +93,5 @@ Highlights (see the full changelog for every item):
 
 ## Sources
 
-`CHANGELOG.md`, `CONTRIBUTING.md`, `apm.yml`
+`CHANGELOG.md`, `CONTRIBUTING.md`, `apm.yml`, `scripts/atlas_cli/__init__.py`,
+`references/ci/github-actions.caller.yml`, `references/raw-jdex.md`

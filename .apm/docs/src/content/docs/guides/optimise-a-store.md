@@ -5,64 +5,119 @@ description: Use the standalone atlas_optimise.py helper to plan, review and app
 
 `scripts/atlas_optimise.py` is an operator-run helper that fills and tidies a store's upper layers. It fills missing gists and schemas, but only from text already on disk, and it repairs index cues and schema coverage. It is **not** an `atlas` verb. Install, init, compile and memory-migrate never call it, and it never writes `CONTRACT.json`. Every run is a dry-run plan first, then an explicit apply of the tasks you selected.
 
-The outputs below come from a real run on a scratch store whose `retries/` folder had a memory page without a gist. For the layer model, read [Memory layers](/atlas/concepts/memory-layers/). The full option list is in [atlas_optimise.py](/atlas/reference/cli/atlas-optimise/).
+The outputs below come from a real run on a scratch store at `/work/example-atlas`. Its `retries/` folder had a memory page without a gist, a gist whose description no longer matched its parent, and an index line that cued a memory page directly. For the layer model, read [Memory layers](/atlas/concepts/memory-layers/). The full option list is in [atlas_optimise.py](/atlas/reference/cli/atlas-optimise/). The examples use `$ATLAS_SKILL` and the `atlas` shorthand from [A shorter command](/atlas/getting-started/install/#a-shorter-command).
 
 :::caution
 Optimise is never automatic. Run it only when an operator has chosen a target. Cost scales with scope. The default ceiling is 200 pages examined, and a plan over the ceiling is refused. A whole-store `full` run must be serial: never start a second `full` on any store until the first has finished.
 :::
 
+:::danger[Plans contain store text]
+`plan.json`, the task lists and the receipts quote page text: evidence extracts, source lines, proposed gist bodies and index lines. Only promotion tasks that the security scan blocks or hands off are redacted. Treat the out-dir as being as sensitive as the store itself: keep it out of every repository, do not attach it to tickets or pull requests, and delete it when you are done.
+:::
+
 ## Step 1: Start from a clean, committed store
 
-The plan records the Git tip and the sha256 of every file each task touches. Commit first so that the receipt has a tip and the dirty flag is false. Uncommitted parents are excluded from fill.
+The plan records the Git tip and the sha256 of every file each task touches. Commit first so that the receipt has a tip and the dirty flag is `False`.
+
+In `path` mode (the default), in `full` mode and in `custom` mode without `--since-hours`, uncommitted pages are **not** left out: an uncommitted edit to a parent page is used as evidence and can be quoted into a new gist. Only `incremental` mode, and `custom` mode with `--since-hours`, leave uncommitted parents out of fill. A clean tree is the only way to be sure that every fill quotes reviewed text.
+
+From the project root:
 
 ```bash
-git status --short          # nothing to commit
+set -euo pipefail
+store="$(atlas resolve github.com/example-org/example-atlas)"
+test -n "$store"
+cd "$store"
+test -z "$(git status --porcelain)"
 atlas compile --root . --dry-run
 ```
+
+The examples below run inside the store and write the plan to `../optimise-out`. `--out-dir` only has to be outside the store root. If the store is mounted inside a project, `../optimise-out` is inside that project's work tree; pick a directory outside every repository instead, and use the same path in the `apply` step.
 
 ## Step 2: Plan (dry run)
 
 ```bash
-python3 <atlas-skill>/scripts/atlas_optimise.py plan \
-  --root . --target retries --out-dir ../optimise-retries
+python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" plan \
+  --root . --target retries --out-dir ../optimise-out
 ```
 
-`--out-dir` must be outside the store. Otherwise the helper refuses: `atlas-optimise: refused: --out-dir must be outside the store root (plan never writes in the store)` (exit 2). The plan writes:
+An out-dir inside the store is refused: `atlas-optimise: refused: --out-dir must be outside the store root (plan never writes in the store)` (exit 2). Excerpt of the plan's standard output (the full `receipt` object is trimmed):
+
+```json
+{
+  "target": "retries",
+  "counts": { "tasks": 4, "confirm": 3, "auto": 1 },
+  "optimise_mode": "path",
+  "precondition": false,
+  "written": [
+    "/work/optimise-out/plan.json",
+    "/work/optimise-out/tasks/retries.md",
+    "/work/optimise-out/receipt.json"
+  ],
+  "per_folder": { "retries": 4 }
+}
+```
+
+The plan writes:
 
 | File | Contents |
 | --- | --- |
-| `plan.json` | `atlas-optimise-plan/v1`: the source (root, target, head, dirty, mode, contract file and sha256), tasks per folder, counts, security summary, residuals and cost. |
+| `plan.json` | `atlas-optimise-plan/v1`: the source (root, target, head, dirty, mode, contract file and sha256), tasks per folder, counts, `unreadable` pages, security summary, residuals and cost. |
 | `receipt.json` | `atlas-optimise-receipt/v1`: fetch OK, tip, counts, residuals, security scan and cost against the ceiling. `fleet_ready` is always `false`. |
-| `tasks/<folder>.md` | One checklist per top-level folder, plus `tasks/root.md` for root files. |
+| `tasks/<folder>.md` | One checklist per folder that has tasks; `tasks/root.md` for files at the store root. |
 
-The task list for `retries/`:
+The task list for `retries/`, verbatim:
 
 ```markdown
 # atlas-optimise tasks: retries/
 
-Source: `<store>` at `df5a194495a83d89ac063ee52109f60ff7ccdcab` (dirty: False); target `retries`; mode `path`; contract `CONTRACT.json` `<base stamp>`; helper 0.15.0.
+Source: `/work/example-atlas` at `ee5fcc1a5547550c31280263a191142c6c21b781` (dirty: False); target `retries`; mode `path`; contract `CONTRACT.json` `0.13.0`; helper 0.14.2.
 
 Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs --confirm <id>; handoff = another path does it; report = information; blocked = a gate failed.
 
+- [ ] **auto** `stale-gist-description:retries/backoff.gist.md`
+  - set gist description of retries/backoff.gist.md to the memory description of retries/backoff.memory.md verbatim (copy up; the memory page is not edited)
+- [ ] **confirm** `gist-body-enrich:retries/ceiling.gist.md`
+  - rewrite retries/ceiling.gist.md description from the evidence pack (plain parent description); parent text is not edited
 - [ ] **confirm** `layer-skip-cue:retries/index.md:jitter.memory.md`
   - remove line 4 of retries/index.md: index cues memory page retries/jitter.memory.md directly; recall reaches it through the folder schema
 - [ ] **confirm** `missing-gist-fill:retries/jitter.memory.md`
   - create gist for retries/jitter.memory.md from the evidence pack (plain parent description)
 ```
 
+`helper 0.14.2` is the helper's package version. `0.13.0` is the contract's base stamp, written by `atlas init`.
+
 Plan exits 0 when there are no tasks, 1 when tasks are listed, and 2 when refused.
 
-If the store is not on the current `CONTRACT.json` shape, the plan contains a `contract-precondition` task and every other task is blocked. Upgrade the store first (see [Upgrade a store](/atlas/guides/upgrade-a-store/)), then plan again.
+### What the plan reads
+
+The plan reads Markdown under the store root, and leaves out:
+
+- **Other stores.** Paths of mesh members that are excluded, invalid or not mounted are never read. If the store root itself is such a member, the plan is refused with `store root is not a permitted mesh member`.
+- **Raw evidence.** `*.raw.md` envelopes, hard-link aliases of raw envelopes or payloads, and `type: raw` pages.
+- **Unclassifiable pages.** A concept page whose front matter cannot be read is skipped and listed under `unreadable` in `plan.json`.
+
+If the project's mesh cannot be discovered (for example, `atlas-mesh.json` is malformed), the helper prints this on stderr and carries on:
+
+```text
+warning: consumer discovery failed; optimiser is skipping nested paths
+```
+
+It then reads only the files directly in the store root, so every folder is invisible. The task list shows `dirty: None`, and a plan for a folder can exit 0 with no tasks. A run that printed this warning is incomplete, not clean: fix the mesh and plan again.
+
+### Contract precondition
+
+The plan opens a `contract-precondition` handoff task when the contract is not `CONTRACT.json` with a current stamp and the current memory layers, **or** when any `type: frame` page remains, even under a current contract. Its paths name the contract file and every frame page. While it is open, every other task is blocked, and apply refuses with `contract precondition open: run path memory-migrate (operator-chosen) and re-plan`. Upgrade the store first (see [Upgrade a store](/atlas/guides/upgrade-a-store/)), then plan again.
 
 ## Step 3: Review every task
 
-Read each folder's list before any apply. Each task has a class:
+Read each folder's list, and the matching entries in `plan.json`, before any apply. Each task has a class:
 
 | Class | Applied by |
 | --- | --- |
-| `auto` | `apply` with no extra flags |
+| `auto` | Every `apply` of the plan, with no extra flags |
 | `opt-in` | `apply --include-opt-in` (suffix renames) |
-| `confirm` | `apply --confirm <task-id>` for each id |
+| `confirm` | `apply --confirm TASK_ID` for each id |
 | `handoff` | another path (`remember`, `memory-migrate`); never applied here |
 | `report` | information only |
 | `blocked` | a gate failed, such as security, restricted text or contract precondition |
@@ -72,8 +127,44 @@ Fill tasks are evidence-gated, and none are planned with `--tidy-only`:
 | Kind | What it does |
 | --- | --- |
 | `missing-gist-fill` | Creates a gist for a parent of type `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `page`. Same-folder peers that already relate or share a `work_id` share one gist, with up to five parents. The description is the parent's own description or its first complete claim sentence. |
-| `gist-body-enrich` | Fixes a gist description that is missing or no longer present in its parent. |
-| `schema-fill` | Writes a minimal schema for a folder that has gists but no schema, citing gist titles and descriptions. |
+| `gist-body-enrich` | For a gist whose description is missing or no longer found in any parent: sets the description from the evidence **and replaces the whole gist body** with a generated `## Content` section. Everything after the front matter is lost, including authored notes and `## Related` sections. |
+| `schema-fill` | Writes a minimal schema for a folder that has gists but no schema, citing gist titles and descriptions. Always `confirm`. |
+
+:::danger[gist-body-enrich replaces the authored body]
+The task's action text only mentions the description, but apply rewrites the entire body. `evidence.proposed.body` in `plan.json` is the complete new body. With `--auto-verbatim`, this task can become `auto` and is applied without `--confirm`. Before you apply it, read the proposed body, copy anything authored that must survive, and restore it afterwards in a reviewed edit.
+:::
+
+From the run above, `git diff` after confirming `gist-body-enrich:retries/ceiling.gist.md`:
+
+```diff
+@@ -2,7 +2,7 @@
+ type: gist
+ title: Retry ceiling
+ created: 2026-11-05
+-description: Our hand-written summary of the retry ceiling.
++description: We cap the sync worker retry delay at 60 seconds.
+ origin: derived
+ sensitivity: internal
+ relates_to:
+@@ -12,8 +12,4 @@ relates_to:
+ 
+ ## Content
+ 
+-Authored note: the March incident review explains why we chose 60 seconds.
+-
+-## Related
+-
+-- [Retries schema](retries.schema.md)
++We cap the sync worker retry delay at 60 seconds.
+```
+
+A `schema-fill` may list gists that the same plan creates. Apply refuses it unless those fill tasks are applied in the same run. Confirming the schema alone fails:
+
+```text
+atlas-optimise: refused: schema-fill:queues: schema member queues/depth.gist.md is not on disk and is not created by this apply
+```
+
+Confirm the gist fill and the schema fill together: `--confirm missing-gist-fill:queues/depth.memory.md --confirm schema-fill:queues`.
 
 Tidy repairs:
 
@@ -85,11 +176,11 @@ Tidy repairs:
 | `dead-schema-member` | auto | Drops a schema `relates_to` entry whose gist is gone. |
 | `stale-gist-description` | auto or handoff | Copies the memory's `description` verbatim into the gist. |
 | `layer-skip-cue` | confirm | Removes an index line that cues a gist or memory page directly. |
-| `layer-suffix` | opt-in | Renames an unsuffixed `type: gist`, `schema` or `memory` page and rewrites inbound links. |
+| `layer-suffix` | opt-in | Renames an unsuffixed `type: gist`, `schema` or `memory` page and rewrites inbound links anywhere in the readable store. |
 
-Subject clustering (`--subject-folder <folder>:<stem>`) plans confirm-class moves for same-stem pages. Layer pages hand off to path `remember`.
+Subject clustering (`--subject-folder FOLDER:STEM`) plans confirm-class moves for same-stem pages. Moves also rewrite links anywhere in the readable store. Layer pages hand off to path `remember`.
 
-`plan.json` shows the evidence behind each fill:
+Excerpt of `plan.json`: the evidence behind the gist fill (`hashes`, `sources` and the rest of `evidence` are trimmed):
 
 ```json
 {
@@ -112,15 +203,24 @@ Subject clustering (`--subject-folder <folder>:<stem>`) plans confirm-class move
 
 ## Step 4: Apply the selected tasks
 
+Apply applies every `auto` task in the plan, plus the tasks you name. In this run, confirming two tasks also applied the `auto` stale-description fix:
+
 ```bash
-python3 <atlas-skill>/scripts/atlas_optimise.py apply \
-  --root . --target retries --plan ../optimise-retries/plan.json \
-  --confirm missing-gist-fill:retries/jitter.memory.md
+python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" apply \
+  --root . --target retries --plan ../optimise-out/plan.json \
+  --confirm missing-gist-fill:retries/jitter.memory.md \
+  --confirm gist-body-enrich:retries/ceiling.gist.md
 ```
+
+Excerpt (the `receipt` object is trimmed):
 
 ```json
 {
-  "applied": ["missing-gist-fill:retries/jitter.memory.md"],
+  "applied": [
+    "missing-gist-fill:retries/jitter.memory.md",
+    "gist-body-enrich:retries/ceiling.gist.md",
+    "stale-gist-description:retries/backoff.gist.md"
+  ],
   "residual_counts": { "tasks": 2, "confirm": 1, "auto": 1 }
 }
 ```
@@ -147,13 +247,18 @@ Workers add up to 20 percent random jitter to each retry delay.
 
 Apply follows these rules:
 
-- **Stale plans.** It re-checks HEAD and the sha256 of every file the selected tasks touch, including evidence sources. Any change means a stale plan: exit 2, nothing written. For example: `atlas-optimise: refused: stale plan: retries/jitter.gist.md changed since plan; re-run plan`.
+- **Stale plans.** It re-checks HEAD and the sha256 of every file the selected tasks touch, including evidence sources. Any change means a stale plan, and nothing is written. For example: `atlas-optimise: refused: stale plan: retries/jitter.gist.md changed since plan; re-run plan`.
+- **Inventory.** A plan that names a path outside the permitted inventory is refused with `plan uses a path outside the permitted optimiser inventory`. A plan file kept inside another mesh member's path is refused too. Ids passed to `--confirm` must exist in the plan and be confirm-class.
 - **Security scan.** It scans again before writing and refuses to promote secret-class or `sensitivity: restricted` text.
-- **Parent pages.** It never edits parent claim text.
-- **Commits.** It never commits or pushes.
-- **Exit codes.** 0 means no residual tasks, 1 means residual tasks remain, and 2 means refused with nothing written.
+- **Parent pages and contract.** It never edits parent claim text and never writes the contract file. If either changes during apply, the run is refused and rolled back.
+- **Rollback.** Writes go through a journal, and any failure rolls them back. If the rollback itself fails, the refusal includes `rollback incomplete; failed paths: ...`, and those files are left in an unknown state: compare them with `git status` and `git diff` before doing anything else.
+- **Apply receipt.** When the plan sits outside the store, `receipt-apply.json` is written next to it after the edits are complete. A failure at that point leaves the edits in place without a receipt.
+- **Commits.** It never commits or pushes. Review the whole store diff, not only the target folder: renames and moves rewrite links in other folders too.
+- **Exit codes.** 0 means no residual tasks, 1 means residual tasks remain, and 2 means refused with nothing written, or rolled back.
 
 ## Step 5: Verify, then re-plan
+
+A successful apply does not mean the store compiles. Always finish with a compile:
 
 ```bash
 atlas compile --root . --dry-run
@@ -167,20 +272,20 @@ CRITICAL (1):
 FAIL — critical issues present
 ```
 
-Plan again into a fresh out-dir. The plan now lists an `auto` task:
+Plan again into a fresh out-dir (for example `../optimise-out-2`). This time the plan lists an `auto` task:
 
 ```markdown
 - [ ] **auto** `uncovered-gist:retries/jitter.gist.md`
   - add retries/jitter.gist.md to relates_to (kind related) of the only folder schema retries/retries.schema.md
 ```
 
-Apply it (no `--confirm` is needed for `auto`) and compile again:
+Apply that plan (no `--confirm` is needed for `auto`) and compile again:
 
 ```text
-ok — no issues
+ok — informational findings only
 ```
 
-Repeat plan → review → apply → compile until only `handoff`, `report` or `blocked` tasks remain. A residual `missing_gist` caused by insufficient evidence is expected, and it is not a failure. Commit the result under the store's normal remember rules.
+Repeat plan → review → apply → compile until compile exits 0 and only `handoff`, `report` or `blocked` tasks remain. A residual `missing_gist` caused by insufficient evidence is expected, and it is not a failure. Commit the result under the store's normal remember rules, then delete the out-dirs.
 
 ## Modes
 
@@ -188,10 +293,10 @@ Repeat plan → review → apply → compile until only `handoff`, `report` or `
 | --- | --- | --- | --- |
 | `--optimise-mode` | `path`, `full`, `custom`, `incremental` | `path` | `path` fills inside `--target`. `full` requires `--target .` and is serial only. `custom` needs at least one `--custom-tree`. `incremental` reads the committer-clock Git window. |
 | `--since-hours` | integer | 24 (incremental) | Incremental window. Also filters `custom`. Refused with `path` and `full`. |
-| `--custom-tree` | path prefix | — | Repeatable. Refused with `path` and `full`. |
+| `--custom-tree` | path prefix | — | Repeatable. Refused with `path` and `full`. With `incremental`, it narrows the Git window. |
 | `--tidy-only` | flag | off | Plan tidy repairs only. |
-| `--auto-verbatim` | flag | off | Lets a verbatim evidence fill be `auto` rather than `confirm`. |
-| `--fill-sensible` | flag | on (named default) | States the default posture. It does not force a gist on every page. |
+| `--auto-verbatim` | flag | off | Lets a verbatim evidence fill, including `gist-body-enrich`, be `auto` rather than `confirm`. |
+| `--fill-sensible` | flag | off | Names the default posture: fill is planned unless `--tidy-only` is given, with or without this flag. It does not force a gist on every page. |
 | `--cost-ceiling` | pages | 200 | Maximum pages examined in the resolved scope. |
 | `--pilot` | flag | off | Records the run as a pilot. It still does not authorise fleet use. |
 

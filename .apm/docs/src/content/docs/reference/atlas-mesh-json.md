@@ -3,9 +3,36 @@ title: atlas-mesh.json
 description: Reference for the project-side atlas-mesh.json file, covering store rows, the recall and graph blocks, validation rules, member statuses, and the canonical atlas:// URI grammar.
 ---
 
-`atlas-mesh.json` lives at the root of a project, the repository that uses one or more Atlas stores. It lists the stores the project mounts, where each one is checked out, and the project's recall preferences. Atlas finds it by walking up from the current directory to the first folder that holds either `.git` or `atlas-mesh.json`.
+`atlas-mesh.json` lives at the root of a project, the repository that uses one or more Atlas stores. It lists the stores the project mounts, where each one is checked out, and the project's recall preferences. Commands find it in different ways; see [How commands find the file](#how-commands-find-the-file).
 
-The file is created and maintained by `atlas mount`, `atlas store init`, `atlas store rehost` and `atlas index set/unset`. You can also edit it by hand. Every load validates the whole file. An invalid file makes the command that loaded it fail, and every error is listed in the message. The concepts are in [mesh and privacy](/atlas/concepts/mesh-and-privacy/).
+The file is created and maintained by `atlas mount`, `atlas store init`, `atlas store rehost` and `atlas index set/unset`. You can also edit it by hand. Every load validates the whole file, and every error is listed in the message. An invalid file makes the command that loaded it fail, with one exception: index location and `atlas index` targeting still read the store rows when only a `recall`, `graph` or `mesh_member` value is bad (see [Validation messages](#validation-messages)). The concepts are in [mesh and privacy](/atlas/concepts/mesh-and-privacy/).
+
+## How commands find the file
+
+| Command | Which `atlas-mesh.json` it uses |
+|---|---|
+| `atlas mount`, `atlas store init`, `atlas store rehost` | The one at the Git top level of the current directory (or of the project directory the command is given). |
+| `atlas resolve` | The one at the Git top level of the current directory; it must exist there. |
+| `atlas index` | The nearest one at or above `--root`, or the one whose row `path` is the store. |
+| `atlas recall run` and `atlas graph` index lookups, `atlas compile` index refresh | The first one, walking up from the store's parent, with a row whose `path` resolves to the store. Otherwise the store is standalone. |
+| `atlas recall run --scope mesh` | The one in `--root` if `--root` is a project; otherwise the first one above the store with a row that names the store. |
+| `atlas compile` (`atlas_uri_unmounted` check) | The first folder at or above `--root` that holds `.git` or `atlas-mesh.json`. |
+
+A row matches a store by its `path` (plus `subpath` for mesh scope) only. Because `atlas index` and store-scope index lookups compare the row's `path` alone, a pathless row or a row with `subpath` never matches there; use an explicit `path` to the store root for stores whose engine you manage with `atlas index`.
+
+## Discovery states
+
+What store-scope and mesh-scope recall do depends on what discovery finds. These were checked against a store with a plain-text page path in its body and an `atlas://` relation:
+
+| State | Example | `--scope store` | `--scope mesh` |
+|---|---|---|---|
+| No mesh | No `atlas-mesh.json` above the store, or only listings with `"stores": []` | Searches normally. `atlas://` relation previews are dropped because no member can be checked. | Exit `2`: `no atlas-mesh.json lists this store: …` |
+| Listing does not name the store | A non-empty listing above the store, but no row's root is the store | Searches, but the mesh boundary is unverified, so plain-text page paths in snippets are replaced by `[redacted]` and cross-store previews and aliases are withheld | Exit `2`: `no atlas-mesh.json lists this store: …` |
+| Unusable listing | Malformed JSON, invalid document, unreadable file, or a symlinked `atlas-mesh.json` (never followed; `warning: mesh scope skipped symlink atlas-mesh.json: …`) | As above: searches, with conservative withholding | Exit `2`. A symlinked listing gives `… is a symlink; mesh scope does not follow it`. A malformed listing gives the file error when `--root` is the project, and `no atlas-mesh.json lists this store: …` from a store below it. |
+| Listed | A row whose root is the store | Searches normally. A preview into another member is kept only after its destination is checked. | Federates over every row, each with a [member status](#member-statuses) |
+
+A listed mesh can still contain rows that are never read: `excluded` (`mesh_member: false`), `unmounted` (no contract file) and `invalid` rows are reported with their status in mesh scope and are not opened. Withholding a preview or alias in store scope is about what a hit may display. It does not change which pages are searched or returned, and it is not proof that a withheld target exists.
+
 
 ## A real example
 
@@ -48,7 +75,7 @@ This example shows every key. It has a shared store on the project's own `atlas`
 }
 ```
 
-This document passes validation unchanged. With `recall.scope: mesh`, `atlas recall run` in either store searches the mesh. Because the second row has `mesh_member: false`, mesh recall reports it as `excluded` and never reads it. It is still searched when you run `atlas recall run --scope store` inside it.
+This document passes validation unchanged. With `recall.scope: mesh`, `atlas recall run` in either store searches the mesh. Because the second row has `mesh_member: false`, mesh recall reports it as `excluded` and never reads it. It is still searched when you run `atlas recall run --scope store` inside it. Its row `recall.engine` applies only in mesh scope, which this row is excluded from: because the row has a `subpath`, store-scope recall and `atlas index` do not match it to the store (see [How commands find the file](#how-commands-find-the-file)).
 
 ## Top-level keys
 
@@ -59,7 +86,7 @@ The document is validated against `scripts/atlas_cli/schemas/atlas-mesh.schema.j
 | `version` | integer, const `1` | required | File format version. Any other value gives `version must be 1`. |
 | `stores` | array of store rows | required | The mounted stores, in order. Row order breaks ties in mesh recall. |
 | `recall` | object | none | Project-wide recall preferences. See [recall block](#recall-block). |
-| `graph` | object | none | Project-wide graph preferences. These are validated but have no effect yet. |
+| `graph` | object | none | Project-wide graph preferences. These are validated but have no effect. |
 
 A missing file counts as `{"version": 1, "stores": []}`.
 
@@ -69,7 +96,7 @@ A missing file counts as `{"version": 1, "stores": []}`.
 |---|---|---|---|
 | `id` | string, at least 3 characters | required | Canonical atlas id `host/org/repo`. It must already be in normalised form (see [identity](#atlas-ids)), and it must be unique, compared case-insensitively. |
 | `ref` | string | none | The branch or tag checked out at the mount. `atlas mount --ref` sets it; otherwise it is the ref that was actually checked out. |
-| `path` | string | `.atlas/<host>/<org>/<repo>` | Mount folder, relative to the project root. A row without `path` uses the default. |
+| `path` | string | `.atlas/<host>/<org>/<repo>` | Mount folder, relative to the project root. Mesh recall and `atlas resolve` use the default for a row without `path`. `atlas index` treats a pathless row as not mounted, and store-scope index lookups never match it. `atlas mount` always writes `path`. |
 | `subpath` | string | `""` | The store root within the mount. `atlas mount` picks `""`, `atlas` or `references/atlas`, whichever holds the contract file first. Empty values are not written. |
 | `strategy` | `shared` or `dedicated` | `dedicated` | `shared`: the store lives on the `atlas` branch of the consumer repository, and `ref` must be `atlas`. `dedicated`: a separate store repository. A missing strategy is never guessed from `id` and `ref`. |
 | `recall` | object `{"engine": …}` | none | Preferred recall engine for this store: `grep`, `bm25` or `nanograph`. `engine` is the only key allowed here. |
@@ -77,9 +104,9 @@ A missing file counts as `{"version": 1, "stores": []}`.
 
 The fields `token`, `pat`, `password`, `secret` and `credential` are always refused (`stores[i] forbids field '…'`). Credentials never go in this file. Any other unknown key is refused by the schema.
 
-Commands that write a row (`atlas mount`, `atlas store init`, `atlas store rehost`) replace it as a whole:
+Commands that write a row (`atlas mount`, `atlas store init`, `atlas store rehost`) replace it as a whole, even when `atlas mount` reports `noop` for the checkout:
 
-- the old row with the same `id` is removed and the new one is appended at the end of `stores`;
+- the old row with the same `id` is removed and the new one is appended at the end of `stores`, which changes member order and so mesh recall tie-breaks;
 - of the old row's keys, only `recall` and `mesh_member` are carried over;
 - empty values are not written;
 - the file is rewritten with two-space indentation.
@@ -110,7 +137,7 @@ atlas-mesh.json: store github.com/example-org/x: recall.scope is a mesh-level se
 | `driver` | `native`, `nanograph` | Intended mesh graph driver. |
 
 :::note
-The `graph` block is accepted and validated, but has no effect yet: `atlas graph` has no mesh mode on this branch. An invalid value is still an error.
+The `graph` block is accepted and validated, but has no effect: `atlas graph` has no mesh mode. An invalid value is still an error.
 :::
 
 ## Validation messages
@@ -178,7 +205,7 @@ Normalisation:
 
 - strips a leading `atlas://`;
 - lower-cases the host (ASCII only) and drops a leading `www.`;
-- keeps a port other than 80, 443 or 22;
+- in a URL with a scheme, drops port 80, 443 or 22 and keeps any other port; a scheme-free pointer keeps whatever port it spells (see [atlas id](/atlas/reference/cli/id-and-resolve/));
 - strips a trailing `.git` from the repository name;
 - keeps the case of the org and repository.
 
@@ -227,11 +254,11 @@ A page that reaches another store through a mesh-relative path (`../…`) resolv
 | `invalid` | `outside_project` | `path` or `subpath` is absolute, or uses `..` to leave the project. |
 | `invalid` | `symlinked_root` | The root, or any folder above it inside the project, is a symlink. This is checked with `lstat` before anything is read. |
 | `invalid` | `overlapping_root` | The root equals or contains another row's root, so reading it would also read the other store. The contained row keeps its own status. |
-| `error` | — | Mesh recall only: searching an `ok` member failed. Recall reports `complete: false` and exits 1. |
+| `error` | — | Mesh recall only: searching an `ok` member failed, for example because an explicit `--engine` conflicts with that member's enabled recall profile. The member's `error` holds the message (at most 200 characters), the other members still answer, and recall reports `complete: false` and exits `1`. |
 
 Overlap compares lexical paths only. A contained root does not count if the containing store's walks never reach it, for example because it lies below `.atlas/`, which every walk skips. So a store at the project root stays `ok` beside stores mounted under `.atlas/<host>/<org>/<repo>/`. A row that cannot contain others because its root escapes the project is still counted as a contained root.
 
-When a link is resolved across the mesh, an unresolved target gets one of these reasons: `unmounted`, `excluded_member`, `missing_page`, `withheld` (the target has `sensitivity: restricted`), `outside_mesh` or `noncanonical_atlas_uri`. The resolver and mesh view are library code on this branch; no command prints them yet. The full tables are in [diagnostics](/atlas/reference/diagnostics/#mesh-member-statuses-and-resolver-reasons).
+When a link is resolved across the mesh, an unresolved target gets one of these reasons: `unmounted`, `excluded_member`, `missing_page`, `withheld` (the target has `sensitivity: restricted`), `outside_mesh` or `noncanonical_atlas_uri`. No command prints these resolver reasons directly; compile's cross-store findings are described in [Mesh and privacy](/atlas/concepts/mesh-and-privacy/#cross-store-diagnostics). The full tables are in [diagnostics](/atlas/reference/diagnostics/#mesh-member-statuses-and-resolver-reasons).
 
 ## Sources
 

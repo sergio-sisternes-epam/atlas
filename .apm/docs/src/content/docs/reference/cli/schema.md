@@ -7,7 +7,7 @@ description: Create, install and uninstall schema.d/ overlays, set memory.rung, 
 
 ## Synopsis
 
-```bash
+```text
 atlas schema new CID [--root <store>] [--claim PREFIX ...] [--json]
 atlas schema install SOURCE [--root <store>] [--force] [--json]
 atlas schema uninstall CID [--root <store>] [--json]
@@ -29,7 +29,7 @@ atlas schema upgrade [--root <store>] [--to 2.0] [--apply | --dry-run] [--json]
 | `--root TEXT` | all | current directory | Atlas store root. |
 | `--claim TEXT` | `new` | — | Claimed folder prefix (repeatable). |
 | `--force` | `install` | off | Overwrite an existing overlay (required if its required keys changed). |
-| `--set [info\|warn\|error]` | `memory-rung` | required | `memory.rung` severity for `legacy_document`/`missing_gist`/`gist_parent`. |
+| `--set [info\|warn\|error]` | `memory-rung` | required | Severity of the memory-ladder findings `legacy_document`, `missing_gist` and `gist_parent`. The schema-folder findings (`schema_folder`, `schema_missing_from_index`, `stale_upper_page`) are always critical, whatever the rung. |
 | `--to TEXT` | `upgrade` | `2.0` | Target version; only `2.0` is accepted. |
 | `--apply / --dry-run` | `upgrade` | `--dry-run` | Write SCHEMA 2.0 and the compatibility overlay, or preview. |
 | `--json` | all | off | Machine-readable output. |
@@ -46,22 +46,33 @@ atlas schema upgrade [--root <store>] [--to 2.0] [--apply | --dry-run] [--json]
 3. Checks the `templates.by_type` names, which must be kebab-case.
 4. Refuses to replace an existing overlay whose required-keys fingerprint changed (or which is unreadable) unless `--force` is given.
 5. Copies `templates/<type>.md` for each type the overlay adds, but never over an existing template.
-6. Writes the receipt: `id`, `written[]` and `added_types[]`.
+6. Writes the receipt: `id`, `written[]` (sorted; the overlay, the receipt itself and each copied template) and, only when the overlay adds types, `added_types[]`.
 
 **uninstall** refuses while `recall.preset` still selects this overlay or one of its presets, or while the receipt is unreadable. It deletes only receipt-listed files under `schema.d/`, `templates/<added-type>.md`, the overlay and the receipt. Pages that still use overlay types are listed as orphans but never deleted.
 
 **memory-rung** rewrites the store's single contract file with `memory: {rung, layers, legacy_types: ["document"]}`. The `layers` value follows the store's existing lineage. If the contract shape cannot be classified, nothing is written.
 
-**upgrade** previews by default. The upgrade is blocked if the contract is already 2.0, has unknown root keys, or would fail 2.0 validation (including the installed overlays). `--apply` then:
+**upgrade** previews by default. The preview builds the target contract, which is the current one with `schema_version: "2.0"` and a disabled `recall` block, every other key unchanged, and reports `ok=False` (exit `2`) when:
 
-1. Takes the lock and re-runs the preview.
-2. Writes `schema.d/atlas-compat-v1.json` (page-contract and required-frontmatter bindings carried over from 1.0) and its receipt.
-3. Atomically replaces the contract with `schema_version: "2.0"` and `recall.enabled: false`.
+- the contract is already 2.0;
+- it has a root key that SCHEMA 2.0 does not know (`unknown_keys`);
+- the target would fail the 2.0 store schema or the capabilities check, for example invalid `capabilities` limits or a `capabilities` block without the `"0.14.0"` stamp (`target_errors`);
+- the installed overlays, merged into the target, would fail validation (`target_errors` prefixed `installed overlays:`).
+
+`capabilities` is a known root key: an empty block or configured `raw` and `jdex` limits pass through unchanged. The text preview prints only `ok=False` and any `unknown keys`; use `--json` to see `target_errors`. A real run and the full matrix of capability cases are in [Upgrade a store](/atlas/guides/upgrade-a-store/#step-4-move-to-schema-20-and-turn-on-ranked-recall).
+
+`--apply` runs the preview first and, if it fails, prints `atlas schema — FAIL` with the reason and writes nothing. Otherwise it:
+
+1. Takes the lock and re-runs the preview, releasing the lock if that second preview fails.
+2. Re-reads the contract file as strict JSON (no duplicate keys, `NaN` or `Infinity`).
+3. Writes `schema.d/atlas-compat-v1.json` (page-contract and required-frontmatter bindings carried over from 1.0) and its receipt.
+4. Writes the target to `CONTRACT.json.upgrade` and renames it over `CONTRACT.json`.
+5. Releases the lock.
 
 Upgrading does not enable recall. To enable it, use [`atlas recall activate`](/atlas/reference/cli/recall/).
 
 :::caution
-If `--apply` (or any locked writer) fails partway, the lock file is deliberately left in place. Remove `.atlas-upgrade.lock` only after you have confirmed that no Atlas command is running and you have checked the contract file and `schema.d/`.
+If `--apply` fails after it takes the lock, including when the contract is not strict JSON, the lock file is deliberately left in place. The other `atlas schema` verbs behave the same way. These locks are never reclaimed automatically: remove `.atlas-upgrade.lock` only after you have confirmed that no Atlas command is running and you have checked the contract file and `schema.d/`. See [the writer lock](/atlas/guides/upgrade-a-store/#the-writer-lock) for the commands that share it.
 :::
 
 ## Output
