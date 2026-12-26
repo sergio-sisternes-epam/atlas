@@ -22,6 +22,12 @@ mod sys {
     }
 }
 
+/// `os.geteuid()`.
+#[cfg(unix)]
+pub fn current_euid() -> u32 {
+    sys::euid()
+}
+
 /// `path` and its ancestors, nearest first (`(path, *path.parents)`).
 fn self_and_parents(path: &Path) -> Vec<PathBuf> {
     let mut out = vec![path.to_path_buf()];

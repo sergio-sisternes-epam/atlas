@@ -257,7 +257,7 @@ pub fn run(root: &Path, schema: Option<&Obj>, contract: Option<&Obj>, contract_n
     let staging = staging_dir_name(Some(schema));
 
     // Raw (step 3)
-    let report = raw::validate_store(root, schema, o.verify_payloads, store_key, &staging);
+    let report = raw::validate_store(root, schema, o.verify_payloads, store_key, &staging, true);
     for f in report
         .critical
         .iter()
@@ -272,8 +272,14 @@ pub fn run(root: &Path, schema: Option<&Obj>, contract: Option<&Obj>, contract_n
     // Provenance selectors (step 4) + orphans
     {
         let pages = iter_concept_md(root, &staging);
-        let (crit, warn, referenced) =
-            provenance::check_store(root, &pages, &report.envelopes, store_key, o.verify_payloads);
+        let (crit, warn, referenced) = provenance::check_store(
+            root,
+            &pages,
+            &report.envelopes,
+            store_key,
+            o.verify_payloads,
+            &schema_version(Some(schema)),
+        );
         res.critical.extend(crit);
         res.warnings.extend(warn);
         let mut envs: Vec<String> = report.envelopes.iter().map(|(k, _)| k.clone()).collect();

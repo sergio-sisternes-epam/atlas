@@ -5,10 +5,12 @@ use crate::core::capabilities::finding;
 use crate::core::paths::{rel, relative_to, resolve};
 use crate::core::pyval;
 use crate::core::raw::{
-    DEFERRED, Envelope, HASH_RE, line_spans, load_yaml, read_envelope, representation_text, sha256_tag,
+    DEFERRED, Envelope, HASH_RE, PayloadSource, line_spans, load_yaml, read_envelope, representation_source, sha256_tag,
 };
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 
 type RangeGroup = (String, Vec<(i64, i64, usize)>);
@@ -44,23 +46,57 @@ pub struct RawEdge {
     pub raw_item: Obj,
 }
 
-/// Full YAML frontmatter of a Markdown page (nested selectors included).
-pub fn page_meta(path: &Path) -> Obj {
+/// `page_meta(path, version)`: page frontmatter with nested provenance,
+/// including SCHEMA 1.x scalars.
+pub fn page_meta(path: &Path, version: &str) -> Obj {
     let Ok(bytes) = std::fs::read(path) else {
         return Obj::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
+    // `Path.read_text` translates universal newlines.
+    let text = String::from_utf8_lossy(&bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     if !text.starts_with("---") {
         return Obj::new();
     }
     let Some(end) = text[3..].find("\n---").map(|i| i + 3) else {
         return Obj::new();
     };
-    match load_yaml(&text[3..end]) {
+    let block = text[3..end].trim_matches('\n');
+    match load_yaml(block) {
         Ok(Some(Value::Object(m))) => m,
-        _ => Obj::new(),
+        Ok(_) => Obj::new(),
+        Err(_) => {
+            if version == "2.0" {
+                return Obj::new();
+            }
+            // The legacy reader handles plain scalars with colons, but flattens
+            // selectors. Load the provenance field separately as nested YAML.
+            let (mut meta, _) = crate::core::frontmatter::split_fm(&text);
+            let relations: Vec<String> = crate::core::frontmatter::legacy_entries(block)
+                .into_iter()
+                .filter(|lines| RELATES_RE.is_match(lines[0]))
+                .map(|lines| lines.join("\n"))
+                .collect();
+            let relations = relations.join("\n");
+            if !relations.is_empty() {
+                match load_yaml(&relations) {
+                    Err(_) => return Obj::new(),
+                    Ok(Some(Value::Object(parsed))) => {
+                        if let Some(r) = parsed.get("relates_to") {
+                            meta.insert("relates_to".into(), r.clone());
+                        }
+                    }
+                    Ok(_) => {}
+                }
+            }
+            meta
+        }
     }
 }
+
+static RELATES_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^ *relates_to\s*:").unwrap());
 
 fn clean_target(target: &str) -> String {
     pyval::strip(target).replace('\\', "/")
@@ -180,9 +216,8 @@ pub fn raw_edges(root: &Path, page_rel: &str, meta: &Obj) -> Vec<RawEdge> {
 }
 
 fn sel_int(sel: &Obj, key: &str) -> Result<Option<i64>, SelectorError> {
-    let v = match sel.get(key) {
-        None | Some(Value::Null) => return Ok(None),
-        Some(v) => v,
+    let Some(v) = sel.get(key) else {
+        return Ok(None);
     };
     let Some(n) = crate::core::raw::is_int(Some(v)) else {
         return err(format!("selector.{key} must be an integer"));
@@ -195,15 +230,27 @@ fn sel_int(sel: &Obj, key: &str) -> Result<Option<i64>, SelectorError> {
 
 /// Validated `(line_start, line_end)` for a selector over `text` (whole text when absent).
 pub fn line_range(env: &Envelope, text: &[u8], sel: &Obj) -> Result<(i64, i64), SelectorError> {
+    bounds(env, sel, Some(line_spans(text).len() as i64))
+}
+
+/// `_bounds`: check all structural rules even when pointer-only compile has no line count.
+pub fn bounds(env: &Envelope, sel: &Obj, total: Option<i64>) -> Result<(i64, i64), SelectorError> {
     if sel.contains_key("__invalid__") {
         return err("selector must be a mapping");
     }
-    let total = line_spans(text).len() as i64;
+    if sel.contains_key("heading") && !matches!(sel.get("heading"), Some(Value::String(_))) {
+        return err("selector.heading must be a string");
+    }
+    if sel.contains_key("quote_hash")
+        && !matches!(sel.get("quote_hash"), Some(Value::String(q)) if HASH_RE.is_match(q) && !q.ends_with('\n'))
+    {
+        return err("quote_hash must be sha256:<64 lowercase hex>");
+    }
     let (mut ls, mut le) = (sel_int(sel, "line_start")?, sel_int(sel, "line_end")?);
     let (ps, pe) = (sel_int(sel, "page_start")?, sel_int(sel, "page_end")?);
     let any_range = ls.is_some() || le.is_some() || ps.is_some() || pe.is_some();
-    let rep = sel.get("representation");
-    if any_range {
+    if any_range || sel.contains_key("representation") {
+        let rep = sel.get("representation");
         let rep_s = match rep {
             Some(Value::String(s)) if s == "verbatim" || s == "extracted" => s.as_str(),
             _ => return err("selector.representation (verbatim|extracted) is required with a range"),
@@ -225,8 +272,10 @@ pub fn line_range(env: &Envelope, text: &[u8], sel: &Obj) -> Result<(i64, i64), 
         if s > e {
             return err(format!("inverted line range {s}-{e}"));
         }
-        if e > total {
-            return err(format!("line_end {e} > line count {total}"));
+        if let Some(t) = total
+            && e > t
+        {
+            return err(format!("line_end {e} > line count {t}"));
         }
     }
     if let (Some(ps), Some(pe)) = (ps, pe) {
@@ -251,7 +300,7 @@ pub fn line_range(env: &Envelope, text: &[u8], sel: &Obj) -> Result<(i64, i64), 
             let (Some(page), Some(start), Some(end)) = (vals[0], vals[1], vals[2]) else {
                 return err("extraction.page_map needs positive integer page, line_start and line_end");
             };
-            if pages.contains_key(&page) || !(start <= end && end <= total) {
+            if pages.contains_key(&page) || start > end || total.is_some_and(|t| end > t) {
                 return err("extraction.page_map needs unique pages and ordered, in-bounds line ranges");
             }
             pages.insert(page, (start, end));
@@ -283,8 +332,202 @@ pub fn line_range(env: &Envelope, text: &[u8], sel: &Obj) -> Result<(i64, i64), 
         }
     }
     match ls {
-        None => Ok(if total > 0 { (1, total) } else { (0, 0) }),
+        None => Ok(match total {
+            Some(t) if t != 0 => (1, t),
+            _ => (0, 0),
+        }),
         Some(s) => Ok((s, le.filter(|x| *x != 0).unwrap_or(s))),
+    }
+}
+
+/// A streamed selection: bounds, retained complete lines and the quote hash.
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub start: i64,
+    pub end: i64,
+    pub text: Vec<u8>,
+    pub truncated: bool,
+    pub quote_hash: String,
+}
+
+/// Bytes or a file path: the representation a selector streams over.
+pub enum SelectSource<'a> {
+    Bytes(&'a [u8]),
+    Path(&'a Path),
+}
+
+/// `select(env, source, sel, limit)`: hash the whole representation and selection,
+/// retaining only complete lines within budget.
+pub fn select(env: &Envelope, source: SelectSource<'_>, sel: &Obj, limit: usize) -> Result<Selection, SelectorError> {
+    let (start, end) = bounds(env, sel, None)?;
+    let expected = if env.representation() == "verbatim" {
+        env.content_hash()
+    } else {
+        crate::core::raw::as_obj(env.meta.get("extraction"))
+            .and_then(|e| e.get("content_hash"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut full = Sha256::new();
+    let mut quote = Sha256::new();
+    let heading: Vec<u8> = match sel.get("heading") {
+        Some(Value::String(h)) => h.as_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    let mut st = SelectState {
+        start,
+        end,
+        limit,
+        heading,
+        found: false,
+        tail: Vec::new(),
+        output: Vec::new(),
+        complete: 0,
+        total: 0,
+        selected: 0,
+        unfinished: false,
+    };
+    st.found = st.heading.is_empty();
+    let mut pending_cr = false;
+    let mut utf8_rest: Vec<u8> = Vec::new();
+    let corrupt = || SelectorError("representation is corrupt or unreadable".into());
+    let mut reader: Box<dyn Read> = match source {
+        SelectSource::Bytes(b) => Box::new(b),
+        SelectSource::Path(p) => Box::new(std::fs::File::open(p).map_err(|_| corrupt())?),
+    };
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = read_full(&mut reader, &mut buf).map_err(|_| corrupt())?;
+        if n == 0 {
+            break;
+        }
+        let raw = &buf[..n];
+        full.update(raw);
+        utf8_rest.extend_from_slice(raw);
+        match std::str::from_utf8(&utf8_rest) {
+            Ok(_) => utf8_rest.clear(),
+            Err(e) if e.error_len().is_none() => {
+                utf8_rest.drain(..e.valid_up_to());
+            }
+            Err(_) => return Err(corrupt()),
+        }
+        let mut chunk: Vec<u8> = Vec::with_capacity(n + 1);
+        if pending_cr {
+            chunk.push(b'\r');
+        }
+        chunk.extend_from_slice(raw);
+        pending_cr = chunk.ends_with(b"\r");
+        if pending_cr {
+            chunk.pop();
+        }
+        let mut offset = 0;
+        let mut i = 0;
+        while i < chunk.len() {
+            let stop = match chunk[i] {
+                b'\n' => Some(i + 1),
+                b'\r' if chunk.get(i + 1) == Some(&b'\n') => Some(i + 2),
+                b'\r' => Some(i + 1),
+                _ => None,
+            };
+            match stop {
+                Some(stop) => {
+                    st.consume(&mut quote, &chunk[offset..stop], true);
+                    offset = stop;
+                    i = stop;
+                }
+                None => i += 1,
+            }
+        }
+        if offset < chunk.len() {
+            st.consume(&mut quote, &chunk[offset..], false);
+        }
+    }
+    if !utf8_rest.is_empty() {
+        return Err(corrupt());
+    }
+    if pending_cr || st.unfinished {
+        let part: &[u8] = if pending_cr { b"\r" } else { b"" };
+        st.consume(&mut quote, part, true);
+    }
+    if format!("sha256:{}", crate::util::hex(&full.finalize())) != expected {
+        return err("representation hash is corrupt");
+    }
+    let (start, end) = bounds(env, sel, Some(st.total))?;
+    if !st.found {
+        return err("heading does not occur within the selected range");
+    }
+    let digest = format!("sha256:{}", crate::util::hex(&quote.finalize()));
+    if let Some(q) = sel.get("quote_hash")
+        && q.as_str() != Some(digest.as_str())
+    {
+        return err("quote_hash does not match the selected lines");
+    }
+    let complete = st.complete;
+    st.output.truncate(complete);
+    Ok(Selection {
+        start,
+        end,
+        text: st.output,
+        truncated: st.selected > limit,
+        quote_hash: digest,
+    })
+}
+
+fn read_full(reader: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match reader.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+struct SelectState {
+    start: i64,
+    end: i64,
+    limit: usize,
+    heading: Vec<u8>,
+    found: bool,
+    tail: Vec<u8>,
+    output: Vec<u8>,
+    complete: usize,
+    total: i64,
+    selected: usize,
+    unfinished: bool,
+}
+
+impl SelectState {
+    fn consume(&mut self, quote: &mut Sha256, part: &[u8], newline: bool) {
+        if self.start == 0 || (self.start <= self.total + 1 && self.total < self.end) {
+            quote.update(part);
+            self.selected += part.len();
+            if !self.found {
+                let mut combined = std::mem::take(&mut self.tail);
+                combined.extend_from_slice(part);
+                self.found = contains(&combined, &self.heading);
+                let keep = self.heading.len().saturating_sub(1);
+                self.tail = if self.heading.len() > 1 {
+                    combined[combined.len().saturating_sub(keep)..].to_vec()
+                } else {
+                    Vec::new()
+                };
+            }
+            if self.selected <= self.limit {
+                self.output.extend_from_slice(part);
+                if newline {
+                    self.complete = self.output.len();
+                }
+            }
+        }
+        self.unfinished = !newline;
+        if newline {
+            self.total += 1;
+        }
     }
 }
 
@@ -338,6 +581,7 @@ pub fn check_store(
     envelopes: &[(String, Envelope)],
     store_key: Option<&str>,
     verify_payloads: bool,
+    page_schema_version: &str,
 ) -> (Vec<Obj>, Vec<Obj>, BTreeSet<String>) {
     let mut critical = Vec::new();
     let mut warnings = Vec::new();
@@ -345,7 +589,7 @@ pub fn check_store(
     let root_r = resolve(root);
     for page in pages {
         let page_rel = relative_to(&resolve(page), &root_r).unwrap_or_else(|| rel(root, page));
-        let meta = page_meta(page);
+        let meta = page_meta(page, page_schema_version);
         if meta.is_empty() {
             continue;
         }
@@ -402,18 +646,14 @@ pub fn check_store(
             if sel.is_empty() {
                 continue;
             }
-            let text = match representation_text(root, env, verify_payloads) {
-                Ok(t) => t,
-                Err(why) => {
-                    if why.contains("not hydrated") || why.contains(DEFERRED) {
-                        continue;
-                    }
-                    bad(&why);
-                    continue;
-                }
+            let res = match representation_source(root, env, verify_payloads) {
+                Err(why) if !why.contains(DEFERRED) => Err(SelectorError(why)),
+                Err(_) => bounds(env, sel, None),
+                Ok(PayloadSource::Path(p)) => select(env, SelectSource::Path(&p), sel, 0).map(|s| (s.start, s.end)),
+                Ok(PayloadSource::Bytes(b)) => validate_selector(env, &b, sel).map(|(s, e, _)| (s, e)),
             };
-            let (start, end) = match validate_selector(env, &text, sel) {
-                Ok((s, e, _)) => (s, e),
+            let (start, end) = match res {
+                Ok(x) => x,
                 Err(e) => {
                     bad(&e.0);
                     continue;

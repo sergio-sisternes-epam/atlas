@@ -966,7 +966,7 @@ fn run_workspace(
             size: 0,
         },
     )];
-    for (code, _sev, msg) in raw::check_receipt(&env, &rmap, schema) {
+    for (code, _sev, msg) in raw::check_receipt(&env, &rmap, schema, None) {
         problems.push(format!("{code}: {msg}"));
     }
     for (code, sev, msg) in raw::check_payloads(
@@ -1094,7 +1094,7 @@ fn run_workspace(
         if let Some(l) = &o.link {
             linked = append_derived_from(&r.join(l), &env_rel, &env.content_hash())?;
         }
-        let report = raw::validate_store(r, schema, true, Some(store_key), "staging");
+        let report = raw::validate_store(r, schema, true, Some(store_key), "staging", true);
         let mut mine_paths: BTreeSet<String> = destinations.iter().cloned().collect();
         mine_paths.extend(["sample.raw.md", "sample.raw.blob", ".gitattributes"].map(String::from));
         let mine: Vec<&Obj> = report
@@ -1203,7 +1203,7 @@ fn dedup(r: &Path, schema: &Obj, existing: &str, content_hash: &str, o: &Opts) -
     let rec = raw::get_receipt(&recs, &raw::or_str(adm.get("receipt_id")));
     let caps = effective(Some(schema)).raw;
     let mut problems = raw::check_envelope_fields(&env, &caps);
-    problems.extend(raw::check_receipt(&env, &recs, schema));
+    problems.extend(raw::check_receipt(&env, &recs, schema, None));
     problems.extend(raw::check_payloads(
         r,
         &env,

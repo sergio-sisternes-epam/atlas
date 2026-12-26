@@ -31,6 +31,8 @@ pub const LFS_VERSION_LINE: &[u8] = b"version https://git-lfs.github.com/spec/v1
 pub const MAX_POINTER_BYTES: usize = 200;
 pub const MAX_RECEIPT_BYTES: usize = 8192;
 pub const MAX_OBJECT_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16384;
+pub const MAX_INLINE_BYTES: usize = 262144;
 pub const RECEIPTS_DIR: &str = ".atlas/receipts";
 pub const UNSAFE_PATH: &str = "must be a non-symlink path inside the store";
 pub const DEFERRED: &str = "deferred until payload verification";
@@ -235,12 +237,42 @@ pub fn unsafe_path(root: &Path, rel_path: &str) -> bool {
 }
 
 pub fn read_envelope(root: &Path, rel_path: &str) -> std::io::Result<Envelope> {
-    if unsafe_path(root, rel_path) {
+    read_envelope_opts(root, rel_path, false)
+}
+
+/// `read_envelope(root, rel_path, header_only=)`: bounded reads only.
+pub fn read_envelope_opts(root: &Path, rel_path: &str, header_only: bool) -> std::io::Result<Envelope> {
+    let path = root.join(rel_path);
+    if unsafe_path(root, rel_path) || !regular_file(&path) {
         let mut env = Envelope::new(rel_path, Vec::new());
         env.error = Some(format!("raw envelope {UNSAFE_PATH}"));
         return Ok(env);
     }
-    Ok(parse_envelope(rel_path, std::fs::read(root.join(rel_path))?))
+    let mut source = std::fs::File::open(&path)?;
+    let data = if header_only {
+        let mut reader = std::io::BufReader::new(source);
+        let mut header: Vec<u8> = Vec::new();
+        while header.len() <= MAX_HEADER_BYTES {
+            let mut line = Vec::new();
+            let limit = (MAX_HEADER_BYTES + 1 - header.len()) as u64;
+            std::io::BufRead::read_until(&mut (&mut reader).take(limit), b'\n', &mut line)?;
+            if line.is_empty() {
+                break;
+            }
+            header.extend_from_slice(&line);
+            if line == b"---\n" && header.len() > line.len() {
+                break;
+            }
+        }
+        header
+    } else {
+        let mut data = Vec::new();
+        (&mut source)
+            .take((MAX_HEADER_BYTES + MAX_INLINE_BYTES + 1) as u64)
+            .read_to_end(&mut data)?;
+        data
+    };
+    Ok(parse_envelope(rel_path, data))
 }
 
 /// `(oid, size)` for a valid Git LFS v1 pointer.
@@ -285,8 +317,8 @@ pub fn parse_lfs_pointer(data: &[u8]) -> Option<(String, i64)> {
     Some((hex, size))
 }
 
-/// Pointer recorded for `rel_path` in the Git index, if any.
-fn index_pointer(root: &Path, rel_path: &str) -> Option<(String, i64)> {
+/// Pointer bytes recorded for `rel_path` in the Git index (what `git lfs` cleaned), if any.
+fn index_pointer(root: &Path, rel_path: &str) -> Option<Vec<u8>> {
     let proc = gitcmd::git(
         root,
         &["--literal-pathspecs", "ls-files", "-s", "-z", "--", rel_path],
@@ -325,34 +357,61 @@ fn index_pointer(root: &Path, rel_path: &str) -> Option<(String, i64)> {
         return None;
     }
     let data = gitcmd::git(root, &["cat-file", "blob", &blob], false, None).ok()?;
-    if data.code == 0 {
-        parse_lfs_pointer(&data.stdout)
-    } else {
-        None
-    }
+    if data.code == 0 { Some(data.stdout) } else { None }
 }
 
-/// `((oid, size) | None, hydrated)` for a `.raw.blob` in the working tree.
+/// `((oid, size) | None, hydrated)` for a `.raw.blob` in the working tree. A
+/// smudged checkout supplies only size metadata here; the selected reader must
+/// verify its bytes separately.
 pub fn read_payload_pointer(root: &Path, rel_path: &str) -> std::io::Result<(Option<(String, i64)>, bool)> {
     let path = root.join(rel_path);
-    let mut head = Vec::new();
-    std::fs::File::open(&path)?
-        .take(MAX_POINTER_BYTES as u64)
-        .read_to_end(&mut head)?;
-    if let Some(ptr) = parse_lfs_pointer(&head) {
-        return Ok((Some(ptr), false));
+    let size = std::fs::metadata(&path)?.len() as i64;
+    let indexed = index_pointer(root, rel_path);
+    let tracked = indexed.as_deref().filter(|d| !d.is_empty()).and_then(parse_lfs_pointer);
+    if let Some(tracked) = tracked
+        && size == tracked.1
+    {
+        // Even a hydrated object can have the exact length of its pointer.
+        return Ok((Some(tracked), true));
     }
-    let Some(tracked) = index_pointer(root, rel_path) else {
-        return Ok((None, false));
-    };
-    if std::fs::metadata(&path)?.len() as i64 != tracked.1 {
-        return Ok((None, false));
+    if size < MAX_POINTER_BYTES as i64 {
+        let mut head = Vec::new();
+        std::fs::File::open(&path)?
+            .take(MAX_POINTER_BYTES as u64)
+            .read_to_end(&mut head)?;
+        if let Some(ptr) = parse_lfs_pointer(&head) {
+            return Ok((Some(ptr), false));
+        }
     }
-    let (got, got_size) = stream_sha256(&path)?;
-    if got != tracked.0 || got_size != tracked.1 {
-        return Ok((None, false));
+    Ok((None, false))
+}
+
+/// Where payload bytes come from: a worktree path, in-memory bytes, or the LFS object.
+pub enum PayloadSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// `_payload_source(root, rel, ptr, hydrated)`.
+pub fn payload_source(root: &Path, rel: &str, ptr: &(String, i64), hydrated: bool) -> Option<PayloadSource> {
+    if hydrated {
+        let path = root.join(rel);
+        if ptr.1 >= MAX_POINTER_BYTES as i64 {
+            return Some(PayloadSource::Path(path));
+        }
+        let Some(indexed) = index_pointer(root, rel).filter(|i| ptr.1 == i.len() as i64) else {
+            return Some(PayloadSource::Path(path));
+        };
+        // Python reads the whole file here; an unreadable file raises.
+        let data = std::fs::read(&path).unwrap_or_default();
+        if data != indexed {
+            return Some(PayloadSource::Bytes(data));
+        }
     }
-    Ok((Some(tracked), true))
+    gitcmd::lfs_object_path(root, &ptr.0)
+        .ok()
+        .flatten()
+        .map(PayloadSource::Path)
 }
 
 pub fn make_lfs_pointer(oid: &str, size: i64) -> Vec<u8> {
@@ -619,18 +678,33 @@ fn show(v: Option<&str>) -> String {
     v.map(str::to_string).unwrap_or_else(|| "None".into())
 }
 
-fn attr_problem(problems: &mut Vec<(String, String)>, path: &str, f: Option<&str>, t: Option<&str>, lead: &str) {
+fn attr_problem(problems: &mut Vec<(String, String)>, path: &str, get: &dyn Fn(&str) -> Option<String>, git: bool) {
+    let (f, t) = (get("filter"), get("text"));
     if path.ends_with(".raw.md") {
-        if f != Some("unset") || t != Some("unset") {
+        if f.as_deref() != Some("unset") || t.as_deref() != Some("unset") {
+            let lead = if git {
+                "git check-attr shows"
+            } else {
+                ".gitattributes resolves"
+            };
             problems.push((
                 path.to_string(),
-                format!("{lead} filter={} text={} (expected unset/unset)", show(f), show(t)),
+                format!(
+                    "{lead} filter={} text={} (expected unset/unset)",
+                    show(f.as_deref()),
+                    show(t.as_deref())
+                ),
             ));
         }
-    } else if f != Some("lfs") || t != Some("unset") {
+    } else if t.as_deref() != Some("unset")
+        || ["filter", "diff", "merge"]
+            .iter()
+            .any(|k| get(k).as_deref() != Some("lfs"))
+    {
+        let lead = if git { "git check-attr" } else { ".gitattributes" };
         problems.push((
             path.to_string(),
-            format!("{lead} filter={} text={} (expected lfs/unset)", show(f), show(t)),
+            format!("{lead} expected filter=lfs diff=lfs merge=lfs -text"),
         ));
     }
 }
@@ -639,7 +713,7 @@ fn attr_problem(problems: &mut Vec<(String, String)>, path: &str, f: Option<&str
 pub fn attribute_problems(root: &Path, raw_paths: &[String], require_lines: bool) -> Vec<(String, String)> {
     let mut problems: Vec<(String, String)> = Vec::new();
     let ga = root.join(".gitattributes");
-    let text = if ga.is_file() {
+    let text = if regular_file(&ga) {
         std::fs::read(&ga)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default()
@@ -661,13 +735,82 @@ pub fn attribute_problems(root: &Path, raw_paths: &[String], require_lines: bool
         }
     }
     let mut probes: Vec<String> = vec!["sample.raw.md".into(), "sample.raw.blob".into()];
-    probes.extend(raw_paths.iter().cloned());
+    probes.extend(raw_paths.iter().filter(|p| is_raw_path(p)).cloned());
     if gitcmd::is_repo(root) {
-        let attrs = match gitcmd::check_attr(root, &probes, &["filter", "text"]) {
+        // Check overrides even in empty folders, before their first capture.
+        let join = |folder: &str, name: &str| -> String {
+            match (folder.is_empty(), name.is_empty()) {
+                (true, _) => name.to_string(),
+                (_, true) => folder.to_string(),
+                _ => format!("{folder}/{name}"),
+            }
+        };
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
+        crate::core::projection::os_walk(root, &mut |dir, dirs, files| {
+            dirs.retain(|d| !SKIP_WALK.contains(&d.as_str()));
+            if files.iter().any(|f| f == ".gitattributes") {
+                let folder = dir
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                found.push((folder, dir.join(".gitattributes")));
+            }
+        });
+        for (folder, attrs_file) in found {
+            if !regular_file(&attrs_file) {
+                problems.push((join(&folder, ".gitattributes"), "unsafe attributes file".into()));
+                continue;
+            }
+            probes.push(join(&folder, "sample.raw.md"));
+            probes.push(join(&folder, "sample.raw.blob"));
+            let body = std::fs::read(&attrs_file)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            for (pattern, _) in attr_lines(&body) {
+                let sample = pattern
+                    .trim_start_matches('/')
+                    .replace("**/", "")
+                    .replace('*', "sample")
+                    .replace('?', "x");
+                if Path::new(&sample)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    continue;
+                }
+                let sample_path: String = Path::new(&sample)
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if is_raw_path(&sample) {
+                    probes.push(join(&folder, &sample_path));
+                }
+                let prefix = sample.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                let prefix: String = Path::new(prefix)
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                for name in ["sample.raw.md", "sample.raw.blob"] {
+                    probes.push(join(&join(&folder, &prefix), name));
+                }
+            }
+        }
+        let mut unique: Vec<String> = Vec::new();
+        for p in probes {
+            if !unique.contains(&p) {
+                unique.push(p);
+            }
+        }
+        let probes = unique;
+        let attrs = match gitcmd::check_attr(root, &probes, &["filter", "text", "diff", "merge"]) {
             Ok(a) => a,
             Err(e) => {
                 problems.push((".gitattributes".into(), format!("git check-attr failed: {}", e.0)));
-                return dedupe(problems);
+                return problems;
             }
         };
         for path in &probes {
@@ -676,13 +819,7 @@ pub fn attribute_problems(root: &Path, raw_paths: &[String], require_lines: bool
                 .find(|(p, _)| p == path)
                 .map(|(_, v)| v.iter().cloned().collect())
                 .unwrap_or_default();
-            attr_problem(
-                &mut problems,
-                path,
-                a.get("filter").map(String::as_str),
-                a.get("text").map(String::as_str),
-                "git check-attr shows",
-            );
+            attr_problem(&mut problems, path, &|k| a.get(k).cloned(), true);
         }
     } else {
         let rows = attr_lines(&text);
@@ -713,14 +850,8 @@ pub fn attribute_problems(root: &Path, raw_paths: &[String], require_lines: bool
                     }
                 }
             }
-            let get = |k: &str| state.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-            attr_problem(
-                &mut problems,
-                path,
-                get("filter"),
-                get("text"),
-                ".gitattributes resolves",
-            );
+            let get = |k: &str| state.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
+            attr_problem(&mut problems, path, &get, false);
         }
     }
     dedupe(problems)
@@ -744,11 +875,15 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
     if !gitcmd::is_repo(root) || gitcmd::head_commit(root).is_none() {
         return Vec::new();
     }
-    let specs = [":(glob)**/*.raw.md", ":(glob)**/*.raw.blob"];
+    let receipts_spec = format!(":(glob){RECEIPTS_DIR}/**/*.receipt.json");
+    let specs = [":(glob)**/*.raw.md", ":(glob)**/*.raw.blob", receipts_spec.as_str()];
     let mut log_args = vec![
         "-c",
         "core.quotepath=off",
         "log",
+        "--first-parent",
+        "-m",
+        "--diff-merges=first-parent",
         "--format=@@%H",
         "--name-status",
         "-M100%",
@@ -756,19 +891,51 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
         "--",
     ];
     log_args.extend(specs);
-    let mut wt_args = vec![
+    let diff = [
         "-c",
         "core.quotepath=off",
         "diff",
         "--name-status",
         "-M100%",
         "--diff-filter=MDRT",
-        "HEAD",
-        "--",
     ];
-    wt_args.extend(specs);
-    let res = gitcmd::out(root, &log_args, true).and_then(|log| Ok((log, gitcmd::out(root, &wt_args, true)?)));
-    let (log, wt) = match res {
+    let mut staged_args: Vec<&str> = diff.to_vec();
+    staged_args.extend(["--cached", "HEAD", "--"]);
+    staged_args.extend(specs);
+    let mut wt_args: Vec<&str> = diff.to_vec();
+    wt_args.extend(["--", specs[0], specs[2]]);
+    let mut problems = Vec::new();
+    let res = (|| -> Result<(String, String, String), gitcmd::GitError> {
+        let log = gitcmd::out(root, &log_args, true)?;
+        // A worktree diff of smudged payloads runs the LFS clean filter. Compare
+        // those pointers via the index and stat instead, never via git diff.
+        let staged = gitcmd::out(root, &staged_args, true)?;
+        let wt = gitcmd::out(root, &wt_args, true)?;
+        let blobs = gitcmd::git(root, &["ls-files", "-z", "--", specs[1]], true, None)?.stdout;
+        for entry in blobs.split(|b| *b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(entry).into_owned();
+            if unsafe_path(root, &rel) || !regular_file(&root.join(&rel)) {
+                problems.push((
+                    rel,
+                    "published raw payload deleted or replaced in working tree".to_string(),
+                ));
+                continue;
+            }
+            let modified = match read_payload_pointer(root, &rel) {
+                Ok((Some(_), true)) => false,
+                Ok((Some(_), false)) => std::fs::read(root.join(&rel)).ok() != index_pointer(root, &rel),
+                _ => true,
+            };
+            if modified {
+                problems.push((rel, "published raw pointer modified in working tree".to_string()));
+            }
+        }
+        Ok((log, staged, wt))
+    })();
+    let (log, staged, wt) = match res {
         Ok(x) => x,
         Err(e) => {
             return vec![(
@@ -777,7 +944,6 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
             )];
         }
     };
-    let mut problems = Vec::new();
     let mut commit = String::new();
     for line in crate::util::splitlines(&log) {
         if let Some(rest) = line.strip_prefix("@@") {
@@ -785,6 +951,9 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
             continue;
         }
         problems.extend(status_problem(line, &format!("commit {commit}")));
+    }
+    for line in crate::util::splitlines(&staged) {
+        problems.extend(status_problem(line, "index"));
     }
     for line in crate::util::splitlines(&wt) {
         problems.extend(status_problem(line, "working tree"));
@@ -887,11 +1056,12 @@ pub fn as_obj(v: Option<&Value>) -> Option<&Obj> {
     v.and_then(Value::as_object)
 }
 
-/// Bytes of the declared representation (inline body or local extraction object).
-pub fn representation_text(root: &Path, env: &Envelope, verify_lfs: bool) -> Result<Vec<u8>, String> {
+/// `representation_source(root, env, verify_lfs)`: locate a representation,
+/// checking extraction metadata but not reading payload bytes.
+pub fn representation_source(root: &Path, env: &Envelope, verify_lfs: bool) -> Result<PayloadSource, String> {
     let rep = env.representation();
     if rep == "verbatim" || rep == "extracted" {
-        return Ok(env.body.clone());
+        return Ok(PayloadSource::Bytes(env.body.clone()));
     }
     let extraction = as_obj(env.meta.get("extraction"));
     let Some(extraction) = extraction.filter(|e| !e.is_empty() && pyval::truthy_opt(e.get("payload"))) else {
@@ -910,22 +1080,48 @@ pub fn representation_text(root: &Path, env: &Envelope, verify_lfs: bool) -> Res
     let Some(ptr) = ptr else {
         return Err(format!("extraction payload {rel} is not an LFS pointer"));
     };
+    if extraction.get("content_hash") != Some(&json!(format!("sha256:{}", ptr.0))) || ptr.1 > MAX_OBJECT_BYTES {
+        return Err(format!("extraction payload {rel} pointer is corrupt"));
+    }
     if !verify_lfs {
         return Err(format!("extraction payload {rel} object check {DEFERRED}"));
     }
-    let mut obj = gitcmd::lfs_object_path(root, &ptr.0).ok().flatten();
-    if obj.as_ref().is_none_or(|o| !o.is_file()) {
-        if !hydrated {
-            return Err(format!("extraction payload {rel} is not hydrated"));
+    match payload_source(root, &rel, &ptr, hydrated) {
+        Some(PayloadSource::Bytes(data)) => {
+            if sha256_hex(&data) != ptr.0 {
+                return Err(format!("extraction payload {rel} object is corrupt"));
+            }
+            Ok(PayloadSource::Bytes(data))
         }
-        obj = Some(root.join(&rel));
+        Some(PayloadSource::Path(obj)) if regular_file(&obj) => {
+            if std::fs::metadata(&obj).map(|m| m.len() as i64).unwrap_or(-1) != ptr.1 {
+                return Err(format!("extraction payload {rel} object is corrupt"));
+            }
+            Ok(PayloadSource::Path(obj))
+        }
+        _ => Err(format!("extraction payload {rel} is not hydrated")),
     }
-    let obj = obj.unwrap();
-    let data = std::fs::read(&obj).map_err(|e| crate::core::jsonutil::oserror(&e, &obj))?;
-    if data.len() as i64 != ptr.1 || sha256_hex(&data) != ptr.0 {
-        return Err(format!("extraction payload {rel} object is corrupt"));
+}
+
+/// Small representations only; larger ones must use streaming selector validation.
+pub fn representation_text(root: &Path, env: &Envelope, verify_lfs: bool) -> Result<Vec<u8>, String> {
+    match representation_source(root, env, verify_lfs)? {
+        PayloadSource::Bytes(data) => Ok(data),
+        PayloadSource::Path(path) => {
+            let mut data = Vec::new();
+            std::fs::File::open(&path)
+                .and_then(|f| f.take((MAX_INLINE_BYTES + 1) as u64).read_to_end(&mut data))
+                .map_err(|e| crate::core::jsonutil::oserror(&e, &path))?;
+            if data.len() > MAX_INLINE_BYTES {
+                return Err("large extraction requires streaming".into());
+            }
+            let want = as_obj(env.meta.get("extraction")).and_then(|e| e.get("content_hash"));
+            if want != Some(&json!(sha256_tag(&data))) {
+                return Err("extraction payload is corrupt".into());
+            }
+            Ok(data)
+        }
     }
-    Ok(data)
 }
 
 pub fn utf8_ok(data: &[u8]) -> bool {
@@ -1029,10 +1225,8 @@ pub fn check_envelope_fields(env: &Envelope, limits: &Obj) -> Vec<Check> {
             out.push(fm(&format!("{key} must be one of {}", allowed.join(", "))));
         }
     }
-    if meta.contains_key("captured_at")
-        && !matches!(meta.get("captured_at"), Some(Value::String(s)) if DATE_TIME_RE.is_match(s))
-    {
-        out.push(fm("captured_at must be an RFC 3339 timestamp"));
+    if meta.contains_key("captured_at") && crate::core::receipts::timestamp(meta.get("captured_at"), true).is_err() {
+        out.push(fm("captured_at must be an RFC 3339 UTC timestamp"));
     }
     let ch = meta.get("content_hash");
     if meta.contains_key("content_hash") && !hash_ok(ch) {
@@ -1067,11 +1261,23 @@ pub fn check_envelope_fields(env: &Envelope, limits: &Obj) -> Vec<Check> {
     if matches!(rep, Some("extracted") | Some("none")) && !pyval::truthy_opt(meta.get("payload")) {
         out.push(fm(&format!("representation {} requires payload", rep.unwrap())));
     }
+    if rep == Some("verbatim") && (meta.contains_key("payload") || meta.contains_key("extraction")) {
+        out.push(fm("verbatim cannot declare a payload or extraction"));
+    }
+    if let Some(Value::Object(e)) = extraction
+        && pyval::truthy_opt(e.get("payload")) != (rep == Some("none"))
+    {
+        out.push(fm("extraction.payload must be present only for an external extraction"));
+    }
     if rep == Some("extracted") && !matches!(extraction, Some(Value::Object(_))) {
         out.push(fm("representation extracted requires extraction"));
     }
     match extraction {
         Some(Value::Object(e)) => {
+            if e.contains_key("extracted_at") && crate::core::receipts::timestamp(e.get("extracted_at"), true).is_err()
+            {
+                out.push(fm("extraction.extracted_at must be an RFC 3339 UTC timestamp"));
+            }
             if !hash_ok(e.get("content_hash")) {
                 out.push(fm("extraction.content_hash must be sha256:<64 lowercase hex>"));
             }
@@ -1093,9 +1299,9 @@ pub fn check_envelope_fields(env: &Envelope, limits: &Obj) -> Vec<Check> {
     }
     let name = env.path.rsplit('/').next().unwrap_or("");
     let ch_s = ch.and_then(Value::as_str);
-    if !ENVELOPE_RE.is_match(name) {
+    if !ENVELOPE_RE.is_match(name) || name.ends_with('\n') {
         out.push(c(
-            "RAW-HASH-MISMATCH",
+            "page_contract",
             "critical",
             "envelope filename must be YYYY-MM-DD-<slug>-<hash8>.raw.md".into(),
         ));
@@ -1219,11 +1425,17 @@ pub fn check_payloads(
             ));
             continue;
         };
-        if !rel.ends_with(".raw.blob") {
+        let expected = env.stem()
+            + if label == "payload" {
+                ".raw.blob"
+            } else {
+                ".extracted.raw.blob"
+            };
+        if value != Some(&json!(expected)) {
             out.push(c(
                 "RAW-PAYLOAD-MISSING",
                 "critical",
-                format!("{label} {rel} is not a .raw.blob"),
+                format!("{label} must name {expected}"),
             ));
             continue;
         }
@@ -1288,13 +1500,13 @@ pub fn check_payloads(
                 .unwrap_or(104857600);
             if size > MAX_OBJECT_BYTES {
                 out.push(c(
-                    "RAW-OVERSIZE",
+                    "ADM-RECEIPT-INVALID",
                     "critical",
                     format!("{label} pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"),
                 ));
             } else if size > threshold && !pyval::truthy_opt(approval.get("ref_id")) {
                 out.push(c(
-                    "RAW-OVERSIZE",
+                    "ADM-RECEIPT-INVALID",
                     "critical",
                     format!("{label} pointer needs large_object_approval.ref_id"),
                 ));
@@ -1323,19 +1535,18 @@ pub fn check_payloads(
             ));
         }
         if verify {
-            let mut obj = gitcmd::lfs_object_path(root, &oid).ok().flatten();
-            if obj.as_ref().is_none_or(|o| !o.is_file()) && hydrated {
-                obj = Some(p.clone());
-            }
-            let Some(obj) = obj.filter(|o| o.is_file()) else {
-                out.push(c(
-                    "RAW-PAYLOAD-MISSING",
-                    "critical",
-                    format!("{label} {rel}: LFS object {} is missing", &oid[..12]),
-                ));
-                continue;
+            let (got, got_size) = match payload_source(root, &rel, &(oid.clone(), size), hydrated) {
+                Some(PayloadSource::Bytes(b)) => (sha256_hex(&b), b.len() as i64),
+                Some(PayloadSource::Path(obj)) if regular_file(&obj) => stream_sha256(&obj).unwrap_or_default(),
+                _ => {
+                    out.push(c(
+                        "RAW-PAYLOAD-MISSING",
+                        "critical",
+                        format!("{label} {rel}: LFS object {} is missing", first_chars(&oid, 12)),
+                    ));
+                    continue;
+                }
             };
-            let (got, got_size) = stream_sha256(&obj).unwrap_or_default();
             if got != oid || got_size != size {
                 out.push(c(
                     "RAW-HASH-MISMATCH",
@@ -1353,7 +1564,12 @@ pub fn check_payloads(
     out
 }
 
-pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Obj) -> Vec<Check> {
+pub fn check_receipt(
+    env: &Envelope,
+    receipts: &[(String, Receipt)],
+    schema: &Obj,
+    invalid_ids: Option<&BTreeSet<String>>,
+) -> Vec<Check> {
     let mut out = Vec::new();
     let Some(adm) = as_obj(env.meta.get("admission")).filter(|a| !a.is_empty()) else {
         return out;
@@ -1363,6 +1579,9 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
     }
     let rid = pyval::str_(&adm["receipt_id"]);
     let Some(rec) = get_receipt(receipts, &rid) else {
+        if invalid_ids.is_some_and(|ids| ids.contains(&rid)) {
+            return Vec::new();
+        }
         return vec![c(
             "RAW-RECEIPT-MISSING",
             "critical",
@@ -1395,7 +1614,7 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
     {
         mismatches.push("security_domain (capabilities.raw)".into());
     }
-    if pyval::truthy_opt(schema.get("atlas_id")) && !pyval::eq(&g(r, "store_key"), &g(schema, "atlas_id")) {
+    if !pyval::truthy_opt(schema.get("atlas_id")) || !pyval::eq(&g(r, "store_key"), &g(schema, "atlas_id")) {
         mismatches.push("store_key (atlas_id)".into());
     }
     let extraction = as_obj(env.meta.get("extraction"));
@@ -1416,6 +1635,25 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) if items.iter().all(Value::is_object) => {}
         Some(_) => mismatches.push("payloads".into()),
+    }
+    let mut roles: Vec<String> = Vec::new();
+    if pyval::truthy_opt(env.meta.get("payload")) {
+        roles.push("original".into());
+    }
+    if extraction.is_some_and(|e| !e.is_empty() && pyval::truthy_opt(e.get("payload"))) {
+        roles.push("extraction".into());
+    }
+    roles.sort();
+    let mut have: Vec<String> = receipt_payloads(r)
+        .iter()
+        .map(|item| pyval::str_(item.get("role").unwrap_or(&Value::Null)))
+        .collect();
+    have.sort();
+    if have != roles {
+        mismatches.push("payloads (roles)".into());
+    }
+    if rext.is_some() && extraction.is_none_or(|e| e.is_empty()) {
+        mismatches.push("extraction".into());
     }
     for item in receipt_payloads(r) {
         let role = item.get("role");
@@ -1447,7 +1685,7 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
     if !mismatches.is_empty() {
         let set: BTreeSet<String> = mismatches.into_iter().collect();
         out.push(c(
-            "RAW-RECEIPT-MISSING",
+            "ADM-RECEIPT-INVALID",
             "critical",
             format!(
                 "receipt {rid} does not match the envelope: {}",
@@ -1470,19 +1708,19 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
         .filter(|v| pyval::truthy(v))
         .and_then(pyval::int_)
         .unwrap_or(104857600);
-    let mut sizes: Vec<Option<&Value>> = vec![env.meta.get("content_bytes")];
+    let mut sizes: Vec<Option<&Value>> = vec![env.meta.get("content_bytes"), r.get("byte_size")];
     sizes.extend(receipt_payloads(r).iter().map(|p| p.get("byte_size")));
     let biggest = sizes.into_iter().filter_map(is_int).max().unwrap_or(0);
     let approval = as_obj(r.get("large_object_approval")).unwrap_or(&empty);
     if biggest > MAX_OBJECT_BYTES {
         out.push(c(
-            "RAW-OVERSIZE",
+            "ADM-RECEIPT-INVALID",
             "critical",
             format!("admitted object of {biggest} bytes exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"),
         ));
     } else if biggest > threshold && !pyval::truthy_opt(approval.get("ref_id")) {
         out.push(c(
-            "RAW-OVERSIZE",
+            "ADM-RECEIPT-INVALID",
             "critical",
             format!(
                 "admitted object of {biggest} bytes > {threshold} needs large_object_approval.ref_id in receipt {rid}"
@@ -1491,7 +1729,7 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
     }
     if !matches!(r.get("verdict"), Some(Value::String(v)) if v == "approved" || v == "transformed") {
         out.push(c(
-            "RAW-RECEIPT-MISSING",
+            "ADM-RECEIPT-INVALID",
             "critical",
             format!(
                 "receipt {rid} verdict {} is not committable",
@@ -1502,21 +1740,43 @@ pub fn check_receipt(env: &Envelope, receipts: &[(String, Receipt)], schema: &Ob
     out
 }
 
-/// `validate_store(root, schema, verify_payloads=, store_key=, staging_dir=)`.
-/// (`staging_dir` is accepted for signature parity; Python ignores it too.)
+/// `validate_store(root, schema, verify_payloads=, store_key=, staging_dir=, include_staging=)`.
 pub fn validate_store(
     root: &Path,
     schema: &Obj,
     verify_payloads: bool,
     store_key: Option<&str>,
-    _staging_dir: &str,
+    staging_dir: &str,
+    include_staging: bool,
 ) -> RawReport {
     let mut report = RawReport::default();
     let caps = effective(Some(schema)).raw;
     let enabled = caps.get("enabled") == Some(&Value::Bool(true));
-    let (envelopes, payloads) = iter_raw_files(root, true, "staging", true);
+    let mutations = || -> Vec<(String, String)> {
+        let found = mutation_problems(root);
+        if include_staging {
+            return found;
+        }
+        let staging: Vec<String> = Path::new(staging_dir)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        found
+            .into_iter()
+            .filter(|(path, _)| {
+                let parts: Vec<String> = Path::new(path)
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                !parts.starts_with(&staging)
+            })
+            .collect()
+    };
+    let (envelopes, payloads) = iter_raw_files(root, include_staging, staging_dir, true);
     if envelopes.is_empty() && payloads.is_empty() && !enabled {
-        for (path, msg) in mutation_problems(root) {
+        for (path, msg) in mutations() {
             report.add(finding(
                 "RAW-MUTATED",
                 "critical",
@@ -1557,8 +1817,9 @@ pub fn validate_store(
         add(&mut report, "RAW-ATTRIBUTES", "critical", &path, &msg);
     }
     let (receipts, receipt_problems) = load_receipts(root);
+    let invalid_ids = invalid_receipt_ids(&receipt_problems);
     for p in &receipt_problems {
-        add(&mut report, "RAW-RECEIPT-MISSING", "critical", &p.path, &p.msg);
+        add(&mut report, "ADM-RECEIPT-INVALID", "critical", &p.path, &p.msg);
     }
     for (_, rec) in receipts.iter() {
         let errs = crate::core::receipts::schema_errors(&Value::Object(rec.data.clone()), Some(root));
@@ -1566,7 +1827,7 @@ pub fn validate_store(
             let first: Vec<String> = errs.iter().take(3).cloned().collect();
             add(
                 &mut report,
-                "RAW-RECEIPT-MISSING",
+                "ADM-RECEIPT-INVALID",
                 "critical",
                 &rec.path,
                 &format!("receipt fails admission-receipt v1 schema: {}", first.join("; ")),
@@ -1603,7 +1864,7 @@ pub fn validate_store(
         {
             add(
                 &mut report,
-                "RAW-RECEIPT-MISSING",
+                "ADM-RECEIPT-INVALID",
                 "critical",
                 rel,
                 "receipt artifact_path does not name this envelope directly or through a redirect",
@@ -1612,7 +1873,7 @@ pub fn validate_store(
         for (code, sev, msg) in check_payloads(root, &env, verify_payloads, &mut report, rec, Some(&caps)) {
             add(&mut report, &code, &sev, rel, &msg);
         }
-        for (code, sev, msg) in check_receipt(&env, &receipts, schema) {
+        for (code, sev, msg) in check_receipt(&env, &receipts, schema, Some(&invalid_ids)) {
             add(&mut report, &code, &sev, rel, &msg);
         }
         report.envelopes.push((rel.clone(), env));
@@ -1641,7 +1902,7 @@ pub fn validate_store(
                 ),
                 Some((_, size)) if size > MAX_OBJECT_BYTES => add(
                     &mut report,
-                    "RAW-OVERSIZE",
+                    "page_contract",
                     "critical",
                     p,
                     &format!("payload pointer exceeds the {MAX_OBJECT_BYTES}-byte absolute cap"),
@@ -1657,7 +1918,7 @@ pub fn validate_store(
             "payload blob is not referenced by any envelope in its folder",
         );
     }
-    for (path, msg) in mutation_problems(root) {
+    for (path, msg) in mutations() {
         add(&mut report, "RAW-MUTATED", "critical", &path, &msg);
     }
     report

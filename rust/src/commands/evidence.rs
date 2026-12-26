@@ -11,9 +11,11 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::Matches;
 use crate::core::capabilities::effective;
+use crate::core::capabilities::finding;
 use crate::core::eligibility;
 use crate::core::paths::{self, regular_file, store_root};
 use crate::core::raw::{self, Envelope, RawReport, Receipt};
+use crate::core::recall_config::schema_version;
 use crate::core::schema::{load_schema, staging_dir_name};
 use crate::core::{gitcmd, provenance, pyval, receipts};
 use crate::out;
@@ -22,8 +24,6 @@ use crate::pyjson::{self, Opts};
 type Obj = Map<String, Value>;
 
 pub const HARD_MAX_ENV: &str = "ATLAS_EVIDENCE_HARD_MAX_TOKENS";
-pub const RESTRICTED_ENV: &str = "ATLAS_EVIDENCE_AUTHORISED";
-pub const SIGNERS_ENV: &str = "ATLAS_ADMISSION_ALLOWED_SIGNERS";
 pub const DEFAULT_HARD_MAX_TOKENS: i64 = 8000;
 pub const DEFAULT_MAX_EVIDENCE_BYTES: i64 = 65536;
 
@@ -101,35 +101,11 @@ fn page_rel(root: &Path, page: &str) -> Result<String, EvidenceError> {
     Ok(rel)
 }
 
-fn truncate(text: &[u8], budget_tokens: i64) -> (Vec<u8>, bool) {
-    let limit = (budget_tokens * 4).max(0) as usize;
-    if text.len() <= limit {
-        return (text.to_vec(), false);
-    }
-    let mut out = Vec::new();
-    for line in raw::line_spans(text) {
-        if out.len() + line.len() > limit {
-            break;
-        }
-        out.extend_from_slice(line);
-    }
-    (out, true)
-}
-
-fn require_signature(rec: &Receipt) -> Result<(), EvidenceError> {
-    let Some(signers) = std::env::var(SIGNERS_ENV).ok().filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let (ok, code, msg) = receipts::verify_signature(&rec.data, &paths::expanduser(&signers));
-    if !ok {
-        return ev(4, format!("target receipt signature is not trusted ({code}: {msg})"));
-    }
-    Ok(())
-}
-
 fn hydrate(root: &Path, env: &Envelope) -> Result<(), EvidenceError> {
     let extraction = raw::as_obj(env.meta.get("extraction")).cloned().unwrap_or_default();
-    let Some(rel) = raw::payload_rel(&env.path, extraction.get("payload")).filter(|r| !r.is_empty()) else {
+    let Some(rel) = raw::payload_rel(&env.path, extraction.get("payload"))
+        .filter(|r| !r.is_empty() && !r.chars().any(|c| "*?[],!\n".contains(c)))
+    else {
         return ev(5, "no extraction payload to fetch");
     };
     let mut cmd = Command::new("git");
@@ -139,6 +115,140 @@ fn hydrate(root: &Path, env: &Envelope) -> Result<(), EvidenceError> {
         Ok(o) if o.code == 0 => Ok(()),
         _ => ev(5, format!("LFS fetch failed for {rel}")),
     }
+}
+
+/// `_verified_target(root, schema, rel)`.
+fn verified_target(root: &Path, schema: &Obj, rel: &str) -> Result<Envelope, EvidenceError> {
+    let caps = effective(Some(schema)).raw;
+    if caps.get("enabled") != Some(&Value::Bool(true))
+        || !crate::core::capabilities::validate(schema, "CONTRACT.json", true).is_empty()
+    {
+        return ev(3, "raw evidence is not enabled under a valid contract");
+    }
+    let staging = paths::resolve(&root.join(staging_dir_name(Some(schema))));
+    if paths::resolve(&root.join(rel)).starts_with(&staging) {
+        return ev(3, "staging evidence is not eligible");
+    }
+    let header = read_env_opts(root, rel, true);
+    if let Some(err) = &header.error {
+        return ev(4, format!("target envelope invalid: {err}"));
+    }
+    let adm = admission(&header);
+    let (recs, problems) = raw::load_receipts(root);
+    let rec = receipt_for(&recs, &adm);
+    let rec = match rec {
+        Some(rec)
+            if problems.is_empty()
+                && raw::receipt_location_matches(root, &header, rec)
+                && receipts::schema_errors(&Value::Object(rec.data.clone()), Some(root)).is_empty() =>
+        {
+            rec
+        }
+        _ => {
+            return ev(
+                4,
+                "target receipt is missing, invalid, or inconsistent with the envelope",
+            );
+        }
+    };
+    let store = schema.get("atlas_id");
+    let null = Value::Null;
+    let rd = |k: &str| rec.data.get(k).unwrap_or(&null);
+    if !pyval::truthy_opt(store)
+        || !pyval::eq(store.unwrap(), rd("store_key"))
+        || !pyval::eq(header.meta.get("sensitivity").unwrap_or(&null), rd("sensitivity"))
+    {
+        return ev(4, "receipt store or sensitivity mismatch");
+    }
+    if rd("sensitivity") == &json!("restricted") {
+        let grants = crate::core::deployment::deployment(root)
+            .ok()
+            .and_then(|d| d.get("restricted_evidence").cloned());
+        let users = match (&grants, store) {
+            (Some(Value::Object(g)), Some(Value::String(k))) => g.get(k).cloned(),
+            _ => None,
+        };
+        let euid = crate::core::deployment::current_euid() as i64;
+        let allowed =
+            matches!(&users, Some(Value::Array(u)) if u.iter().any(|uid| raw::is_int(Some(uid)) == Some(euid)));
+        if !allowed {
+            return ev(3, "restricted evidence requires authorisation for this store and user");
+        }
+    }
+    let signers = receipts::trusted_signers(root, None)
+        .map_err(|e| EvidenceError(4, format!("receipt signature unchecked: {e}")))?;
+    let (ok, code, msg) = receipts::verify_signature(&rec.data, &signers);
+    if !ok {
+        return ev(4, format!("target receipt signature is not trusted ({code}: {msg})"));
+    }
+    let env = read_env(root, rel);
+    if env.error.is_some() || env.frontmatter != header.frontmatter {
+        return ev(4, "target envelope changed while verifying");
+    }
+    let mut checks = raw::check_envelope_fields(&env, &caps);
+    checks.extend(raw::check_receipt(
+        &env,
+        &recs,
+        schema,
+        Some(&raw::invalid_receipt_ids(&problems)),
+    ));
+    checks.extend(raw::check_payloads(
+        root,
+        &env,
+        false,
+        &mut RawReport::default(),
+        Some(rec),
+        Some(&caps),
+    ));
+    if let Some((_, _, message)) = checks.into_iter().find(|(_, sev, _)| sev == "critical") {
+        return ev(4, message);
+    }
+    Ok(env)
+}
+
+/// `_select(root, env, sel, limit, fetch)`.
+fn select_evidence(
+    root: &Path,
+    env: &Envelope,
+    sel: &Obj,
+    limit: usize,
+    fetch: bool,
+) -> Result<provenance::Selection, EvidenceError> {
+    let mut source = raw::representation_source(root, env, true);
+    if let Err(why) = &source
+        && why.contains("not hydrated")
+        && fetch
+    {
+        hydrate(root, env)?;
+        source = raw::representation_source(root, env, true);
+    }
+    let source = match source {
+        Ok(s) => s,
+        Err(why) if why.contains("not hydrated") => {
+            return ev(5, format!("{why}; pass --fetch to download this single object"));
+        }
+        Err(why) => return ev(4, why),
+    };
+    let res = match &source {
+        raw::PayloadSource::Path(p) => provenance::select(env, provenance::SelectSource::Path(p), sel, limit),
+        raw::PayloadSource::Bytes(b) => provenance::select(env, provenance::SelectSource::Bytes(b), sel, limit),
+    };
+    res.map_err(|ex| {
+        let code = if ex.0.contains("quote_hash") || ex.0.contains("corrupt") {
+            4
+        } else {
+            2
+        };
+        EvidenceError(code, format!("selector: {}", ex.0))
+    })
+}
+
+fn read_env_opts(root: &Path, rel: &str, header_only: bool) -> Envelope {
+    raw::read_envelope_opts(root, rel, header_only).unwrap_or_else(|e| {
+        let mut env = Envelope::new(rel, Vec::new());
+        env.error = Some(crate::core::jsonutil::oserror(&e, &root.join(rel)));
+        env
+    })
 }
 
 fn read_env(root: &Path, rel: &str) -> Envelope {
@@ -155,42 +265,6 @@ fn admission(env: &Envelope) -> Obj {
 
 fn receipt_for<'a>(recs: &'a [(String, Receipt)], adm: &Obj) -> Option<&'a Receipt> {
     raw::get_receipt(recs, &raw::or_str(adm.get("receipt_id")))
-}
-
-fn receipt_consistent(
-    root: &Path,
-    env: &Envelope,
-    rec: Option<&Receipt>,
-    recs: &[(String, Receipt)],
-    schema: &Obj,
-) -> bool {
-    rec.is_some_and(|rec| {
-        raw::receipt_location_matches(root, env, rec)
-            && receipts::schema_errors(&Value::Object(rec.data.clone()), Some(root)).is_empty()
-            && raw::check_receipt(env, recs, schema).is_empty()
-    })
-}
-
-fn in_staging(root: &Path, rel: &str, schema: &Obj) -> bool {
-    let staging = paths::resolve(&root.join(staging_dir_name(Some(schema))));
-    paths::resolve(&root.join(rel)).starts_with(&staging)
-}
-
-fn restricted_denied(env: &Envelope) -> bool {
-    env.meta.get("sensitivity").and_then(Value::as_str) == Some("restricted")
-        && std::env::var(RESTRICTED_ENV).ok().as_deref() != Some("1")
-}
-
-fn restricted_msg() -> String {
-    format!("restricted evidence requires store evidence authorisation ({RESTRICTED_ENV}=1)")
-}
-
-fn criticals(checks: Vec<raw::Check>) -> Vec<String> {
-    checks
-        .into_iter()
-        .filter(|(_, s, _)| s == "critical")
-        .map(|(_, _, m)| m)
-        .collect()
 }
 
 fn schema_or_fail(r: &Path, as_json: bool) -> Result<Obj, i32> {
@@ -253,7 +327,7 @@ fn show_inner(
     if !allowed.contains(&page_rel) {
         return ev(3, format!("page {page_rel} is not eligible for recall"));
     }
-    let meta = provenance::page_meta(&r.join(&page_rel));
+    let meta = provenance::page_meta(&r.join(&page_rel), &schema_version(Some(schema)));
     let edges = provenance::raw_edges(r, &page_rel, &meta);
     if n as usize > edges.len() {
         return ev(
@@ -268,101 +342,22 @@ fn show_inner(
     let Some(resolved) = e.resolved.clone() else {
         return ev(4, format!("edge target {} does not exist", e.path));
     };
-    if in_staging(r, &resolved, schema) {
-        return ev(3, "staging evidence is not eligible");
-    }
-    let env = read_env(r, &resolved);
-    if let Some(err) = &env.error {
-        return ev(4, format!("target envelope invalid: {err}"));
-    }
-    let (recs, _) = raw::load_receipts(r);
-    let adm = admission(&env);
-    let rec = receipt_for(&recs, &adm);
-    if !receipt_consistent(r, &env, rec, &recs, schema) {
-        return ev(
-            4,
-            "target receipt is missing, invalid, or inconsistent with the envelope",
-        );
-    }
-    let rec = rec.unwrap();
-    require_signature(rec)?;
-    if restricted_denied(&env) {
-        return ev(3, restricted_msg());
-    }
+    let env = verified_target(r, schema, &resolved)?;
     if e.target_hash
         .as_deref()
         .is_none_or(|h| h.is_empty() || h != env.content_hash())
     {
         return ev(4, "edge target_hash does not match the envelope content_hash");
     }
-    let caps = effective(Some(schema)).raw;
-    if let Some(first) = criticals(raw::check_envelope_fields(&env, &caps)).into_iter().next() {
-        return ev(4, first);
-    }
-    let representation = env.representation();
-    if representation == "none" {
-        let extraction = raw::as_obj(env.meta.get("extraction")).cloned().unwrap_or_default();
-        let rext = raw::as_obj(rec.data.get("extraction")).cloned().unwrap_or_default();
-        let ch = extraction.get("content_hash");
-        if !pyval::truthy_opt(ch) || !pyval::eq(rext.get("content_hash").unwrap_or(&Value::Null), ch.unwrap()) {
-            return ev(4, "extraction is not bound by the target receipt");
-        }
-        let mut rep = RawReport::default();
-        if let Some(first) = criticals(raw::check_payloads(r, &env, false, &mut rep, Some(rec), Some(&caps)))
-            .into_iter()
-            .next()
-        {
-            return ev(4, format!("payload binding: {first}"));
-        }
-    }
-    let mut text = raw::representation_text(r, &env, true);
-    if let Err(why) = &text
-        && why.contains("not hydrated")
-    {
-        if !fetch {
-            return ev(5, format!("{why}; pass --fetch to download this single object"));
-        }
-        hydrate(r, &env)?;
-        text = raw::representation_text(r, &env, true);
-    }
-    let text = match text {
-        Ok(t) => t,
-        Err(why) => {
-            let code = if why.contains("corrupt") {
-                4
-            } else if why.contains("hydrated") || why.contains("missing") {
-                5
-            } else {
-                4
-            };
-            return ev(code, why);
-        }
-    };
-    if representation == "none" {
-        let ch = env
-            .meta
-            .get("extraction")
-            .filter(|v| pyval::truthy(v))
-            .and_then(Value::as_object)
-            .and_then(|x| x.get("content_hash"));
-        if !ch.is_some_and(|c| pyval::eq(c, &json!(raw::sha256_tag(&text)))) {
-            return ev(4, "extraction payload hash does not match extraction.content_hash");
-        }
-    }
-    if !raw::utf8_ok(&text) {
-        return ev(4, "evidence text is not valid UTF-8");
-    }
     let sel = e.selector.clone();
-    let (start, end, chosen) = provenance::validate_selector(&env, &text, &sel).map_err(|ex| {
-        let code = if ex.0.contains("quote_hash") { 4 } else { 2 };
-        EvidenceError(code, format!("selector: {}", ex.0))
-    })?;
     let budget = effective_budget(schema, max_tokens);
-    let (outb, truncated) = truncate(&chosen, budget);
+    let selected = select_evidence(r, &env, &sel, (budget * 4).max(0) as usize, fetch)?;
+    let (start, end, outb, truncated) = (selected.start, selected.end, selected.text, selected.truncated);
+    let representation = env.representation();
     let rep = if representation == "none" {
         "extracted".to_string()
     } else {
-        representation.clone()
+        representation
     };
     let get = |k: &str| sel.get(k).cloned().unwrap_or(Value::Null);
     let text_s = String::from_utf8_lossy(&outb).into_owned();
@@ -454,69 +449,13 @@ fn selector_inner(r: &Path, m: &Matches) -> Result<Value, EvidenceError> {
     }
     let schema =
         load_schema(r).map_err(|e| EvidenceError(2, if e.is_empty() { "missing contract".into() } else { e }))?;
-    if in_staging(r, &rel, &schema) {
-        return ev(3, "staging evidence is not eligible");
-    }
-    let env = read_env(r, &rel);
-    if let Some(err) = &env.error {
-        return ev(4, format!("envelope invalid: {err}"));
-    }
-    if restricted_denied(&env) {
-        return ev(3, restricted_msg());
-    }
-    let (recs, _) = raw::load_receipts(r);
-    let adm = admission(&env);
-    let rec = receipt_for(&recs, &adm);
-    if !receipt_consistent(r, &env, rec, &recs, &schema) {
-        return ev(
-            4,
-            "target receipt is missing, invalid, or inconsistent with the envelope",
-        );
-    }
-    let rec = rec.unwrap();
-    require_signature(rec)?;
-    let caps = effective(Some(&schema)).raw;
-    let mut checks = raw::check_envelope_fields(&env, &caps);
-    let mut rep = RawReport::default();
-    checks.extend(raw::check_payloads(r, &env, false, &mut rep, Some(rec), Some(&caps)));
-    if let Some(first) = criticals(checks).into_iter().next() {
-        return ev(4, first);
-    }
-    let text = match raw::representation_text(r, &env, true) {
-        Ok(t) => t,
-        Err(why) => return ev(if why.contains("hydrated") { 5 } else { 4 }, why),
-    };
-    let representation = env.representation();
-    if representation == "none" {
-        let ch = env
-            .meta
-            .get("extraction")
-            .filter(|v| pyval::truthy(v))
-            .and_then(Value::as_object)
-            .and_then(|x| x.get("content_hash"));
-        if !ch.is_some_and(|c| pyval::eq(c, &json!(raw::sha256_tag(&text)))) {
-            return ev(4, "extraction payload hash does not match extraction.content_hash");
-        }
-    }
-    if representation == "extracted" || representation == "none" {
-        let ok = rec
-            .data
-            .get("extraction")
-            .and_then(Value::as_object)
-            .and_then(|x| x.get("byte_size"))
-            .is_some_and(|b| pyval::eq(b, &json!(text.len())));
-        if !ok {
-            return ev(4, "extraction size does not match the target receipt");
-        }
-    }
-    if !raw::utf8_ok(&text) {
-        return ev(4, "evidence text is not valid UTF-8");
-    }
+    let env = verified_target(r, &schema, &rel)?;
     let lr = parse_range(m.str("lines").as_deref(), "lines")?;
     let pr = parse_range(m.str("pages").as_deref(), "pages")?;
     if lr.is_none() && pr.is_none() {
         return ev(2, "--lines (or --pages) is required");
     }
+    let representation = env.representation();
     let rep = if representation == "none" {
         "extracted".to_string()
     } else {
@@ -535,21 +474,21 @@ fn selector_inner(r: &Path, m: &Matches) -> Result<Value, EvidenceError> {
     if let Some(h) = m.str("heading").filter(|h| !h.is_empty()) {
         sel.insert("heading".into(), json!(h));
     }
-    let (start, end, chosen) = provenance::validate_selector(&env, &text, &sel)
-        .map_err(|ex| EvidenceError(2, format!("selector: {}", ex.0)))?;
-    sel.insert("line_start".into(), json!(start));
-    sel.insert("line_end".into(), json!(end));
-    sel.insert("quote_hash".into(), json!(raw::sha256_tag(&chosen)));
+    let selected = select_evidence(r, &env, &sel, 0, false)?;
+    sel.insert("line_start".into(), json!(selected.start));
+    sel.insert("line_end".into(), json!(selected.end));
+    sel.insert("quote_hash".into(), json!(selected.quote_hash));
     Ok(json!({"path": rel, "kind": "derived_from", "target_hash": env.content_hash(), "selector": sel}))
 }
 
 /// `backlinks(r, target)`.
-pub fn backlinks(r: &Path, target: &str) -> Vec<Value> {
+pub fn backlinks(r: &Path, schema: &Obj, target: &str) -> Vec<Value> {
     let target_hash = read_env(r, target).content_hash();
+    let version = schema_version(Some(schema));
     let mut out = Vec::new();
-    for page in paths::iter_concept_md(r, "staging") {
+    for page in paths::iter_concept_md(r, &staging_dir_name(Some(schema))) {
         let prel = paths::rel(r, &page);
-        let meta = provenance::page_meta(&page);
+        let meta = provenance::page_meta(&page, &version);
         for e in provenance::raw_edges(r, &prel, &meta) {
             if e.resolved.as_deref() == Some(target) {
                 let ok = e
@@ -561,6 +500,14 @@ pub fn backlinks(r: &Path, target: &str) -> Vec<Value> {
         }
     }
     out
+}
+
+fn staging_parts(p: &str) -> Vec<String> {
+    Path::new(p)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect()
 }
 
 fn frow(code: &str, sev: &str, msg: &str) -> Obj {
@@ -591,6 +538,10 @@ pub fn inspect(m: &Matches) -> i32 {
         Ok(rel) => rel,
         Err(EvidenceError(c, msg)) => return fail(as_json, c, &msg, Obj::new()),
     };
+    let staging: Vec<String> = staging_parts(&staging_dir_name(Some(&schema)));
+    if staging_parts(&rel).starts_with(&staging) {
+        return fail(as_json, 3, "staging evidence is not eligible", Obj::new());
+    }
     if !rel.ends_with(".raw.md") {
         return fail(as_json, 2, "inspect target must be a .raw.md envelope", Obj::new());
     }
@@ -604,23 +555,36 @@ pub fn inspect(m: &Matches) -> i32 {
         .map(|(c, s, msg)| frow(c, s, msg))
         .collect();
     let mut report = RawReport::default();
-    let (recs, _) = raw::load_receipts(&r);
+    let (recs, receipt_problems) = raw::load_receipts(&r);
     let adm = admission(&env);
-    let rec = receipt_for(&recs, &adm);
+    let receipt_id = raw::or_str(adm.get("receipt_id"));
+    let rec = raw::get_receipt(&recs, &receipt_id);
+    let wanted = format!("{receipt_id}.receipt.json");
+    for problem in &receipt_problems {
+        if problem.path.rsplit('/').next() == Some(wanted.as_str()) {
+            let msg = if problem.msg.is_empty() {
+                "receipt is invalid"
+            } else {
+                problem.msg.as_str()
+            };
+            findings.push(frow("ADM-RECEIPT-INVALID", "critical", msg));
+        }
+    }
     findings.extend(
-        raw::check_payloads(&r, &env, true, &mut report, rec, Some(&caps))
+        raw::check_payloads(&r, &env, false, &mut report, rec, Some(&caps))
             .iter()
             .map(|(c, s, msg)| frow(c, s, msg)),
     );
     findings.extend(
-        raw::check_receipt(&env, &recs, &schema)
+        raw::check_receipt(&env, &recs, &schema, Some(&raw::invalid_receipt_ids(&receipt_problems)))
             .iter()
             .map(|(c, s, msg)| frow(c, s, msg)),
     );
+    let mut receipt_info: Option<Obj> = None;
     if let Some(rec) = rec {
         if !raw::receipt_location_matches(&r, &env, rec) {
             findings.push(frow(
-                "RAW-RECEIPT-MISSING",
+                "ADM-RECEIPT-INVALID",
                 "critical",
                 "receipt artifact_path does not name this envelope directly or through a redirect",
             ));
@@ -629,14 +593,11 @@ pub fn inspect(m: &Matches) -> i32 {
         if !errs.is_empty() {
             let first: Vec<String> = errs.iter().take(3).cloned().collect();
             findings.push(frow(
-                "RAW-RECEIPT-MISSING",
+                "ADM-RECEIPT-INVALID",
                 "critical",
                 &format!("receipt fails admission-receipt v1 schema: {}", first.join("; ")),
             ));
         }
-    }
-    let mut receipt_info: Option<Obj> = None;
-    if let Some(rec) = rec {
         let g = |k: &str| rec.data.get(k).cloned().unwrap_or(Value::Null);
         let mut info = Obj::new();
         info.insert("path".into(), json!(rec.path));
@@ -645,24 +606,31 @@ pub fn inspect(m: &Matches) -> i32 {
         info.insert("issued_at".into(), g("issued_at"));
         info.insert("policy_version".into(), g("policy_version"));
         info.insert("security_domain".into(), g("security_domain"));
-        info.insert(
-            "schema_errors".into(),
-            json!(receipts::schema_errors(&Value::Object(rec.data.clone()), Some(&r))),
-        );
-        let signers = m
-            .str("allowed_signers")
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var(SIGNERS_ENV).ok().filter(|s| !s.is_empty()));
-        if let Some(signers) = signers {
-            let (ok, code, msg) = receipts::verify_signature(&rec.data, &paths::expanduser(&signers));
-            let code_v = if code.is_empty() { Value::Null } else { json!(code) };
-            info.insert(
-                "signature".into(),
-                json!({"verified": ok, "code": code_v, "message": msg}),
-            );
-            if !ok {
-                findings.push(frow(&code, "critical", &msg));
+        info.insert("schema_errors".into(), json!(errs));
+        let (ok, code, msg) = if !errs.is_empty() {
+            (false, "ADM-RECEIPT-INVALID".to_string(), "invalid receipt".to_string())
+        } else {
+            match receipts::trusted_signers(&r, m.str("allowed_signers").as_deref()) {
+                Ok(signers) => receipts::verify_signature(&rec.data, &signers),
+                Err(e) => (false, "ADM-SIGNER-UNTRUSTED".to_string(), format!("unchecked: {e}")),
             }
+        };
+        let code_v = if code.is_empty() { Value::Null } else { json!(code) };
+        info.insert(
+            "signature".into(),
+            json!({"verified": ok, "code": code_v, "message": msg}),
+        );
+        if !ok {
+            let sk = schema.get("atlas_id").filter(|v| !v.is_null()).map(pyval::str_);
+            findings.push(finding(
+                &code,
+                "critical",
+                &rec.path,
+                &msg,
+                sk.as_deref(),
+                None,
+                Obj::new(),
+            ));
         }
         receipt_info = Some(info);
     }
@@ -686,7 +654,7 @@ pub fn inspect(m: &Matches) -> i32 {
     }
     let critical = findings.iter().any(|f| f["severity"] == "critical");
     let g = |k: &str| env.meta.get(k).cloned().unwrap_or(Value::Null);
-    let blinks = backlinks(&r, &rel);
+    let blinks = backlinks(&r, &schema, &rel);
     let payload = json!({
         "ok": !critical,
         "envelope": rel,
@@ -764,28 +732,51 @@ pub fn verify(m: &Matches) -> i32 {
     };
     let sk = raw::or_str(schema.get("atlas_id"));
     let store_key = if sk.is_empty() { None } else { Some(sk.as_str()) };
-    let report = raw::validate_store(&r, &schema, verify_payloads, store_key, "staging");
-    let pages = paths::iter_concept_md(&r, "staging");
-    let (crit, warn, _) = provenance::check_store(&r, &pages, &report.envelopes, store_key, verify_payloads);
+    let report = raw::validate_store(
+        &r,
+        &schema,
+        verify_payloads,
+        store_key,
+        &staging_dir_name(Some(&schema)),
+        false,
+    );
+    let pages = paths::iter_concept_md(&r, &staging_dir_name(Some(&schema)));
+    let (crit, warn, _) = provenance::check_store(
+        &r,
+        &pages,
+        &report.envelopes,
+        store_key,
+        verify_payloads,
+        &schema_version(Some(&schema)),
+    );
     let mut critical: Vec<Obj> = report.critical.clone();
     critical.extend(crit);
     let mut warnings: Vec<Obj> = report.warnings.clone();
     warnings.extend(warn);
     let (mut checked, mut verified) = (0, 0);
-    let signers = m
-        .str("allowed_signers")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var(SIGNERS_ENV).ok().filter(|s| !s.is_empty()));
-    if let Some(signers) = signers {
-        let (recs, _) = raw::load_receipts(&r);
-        for (_, rec) in &recs {
-            checked += 1;
-            let (ok, code, msg) = receipts::verify_signature(&rec.data, &paths::expanduser(&signers));
-            if ok {
-                verified += 1;
-            } else {
-                let f = json!({"id": "RAW-RECEIPT-MISSING", "code": "RAW-RECEIPT-MISSING", "severity": "critical", "path": rec.path, "msg": format!("{code}: {msg}")});
-                critical.push(f.as_object().unwrap().clone());
+    let (recs, _) = raw::load_receipts(&r);
+    match receipts::trusted_signers(&r, m.str("allowed_signers").as_deref()) {
+        Err(e) => critical.push(finding(
+            "ADM-SIGNER-UNTRUSTED",
+            "critical",
+            raw::RECEIPTS_DIR,
+            &format!("signatures unchecked: {e}"),
+            store_key,
+            None,
+            Obj::new(),
+        )),
+        Ok(signers) => {
+            for (_, rec) in &recs {
+                if !receipts::schema_errors(&Value::Object(rec.data.clone()), Some(&r)).is_empty() {
+                    continue;
+                }
+                checked += 1;
+                let (ok, code, msg) = receipts::verify_signature(&rec.data, &signers);
+                if ok {
+                    verified += 1;
+                } else {
+                    critical.push(finding(&code, "critical", &rec.path, &msg, store_key, None, Obj::new()));
+                }
             }
         }
     }
