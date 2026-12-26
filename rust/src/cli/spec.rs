@@ -550,7 +550,7 @@ fn graph_group() -> Cmd {
 fn ingest_cmd() -> Cmd {
     leaf(
         "ingest",
-        "Admit a source as an SGM(R) raw capture (receipt, LFS payloads, one local commit).",
+        "Prepare a complete local raw, memory, gist and schema chain for trusted publication.",
         vec![opt_arg("source", "SOURCE", None)],
         vec![
             root_opt(),
@@ -568,7 +568,7 @@ fn ingest_cmd() -> Cmd {
             opt("--bundle", "bundle").help("pre-admitted bundle directory (envelope, pointers, receipt)"),
             opt("--lfs-objects", "lfs_objects").help("LFS object directory for --bundle payloads"),
             opt("--admission-cmd", "admission_cmd")
-                .help("admission command (default: $ATLAS_RAW_ADMISSION_CMD or atlas-raw-admission)"),
+                .help("must match the deployment-pinned raw admission command"),
             opt("--policy", "policy").help("admission policy JSON"),
             opt("--signing-key", "signing_key").help("admission signing key (held by the admission service)"),
             opt("--public-key", "public_key"),
@@ -576,7 +576,7 @@ fn ingest_cmd() -> Cmd {
             opt("--quota-approvals", "quota_approvals"),
             opt("--policy-version", "policy_version"),
             opt("--large-object-approval-ref-id", "approval_ref"),
-            opt("--allowed-signers", "allowed_signers").help("verify the receipt signature with ssh-keygen -Y verify"),
+            opt("--allowed-signers", "allowed_signers").help("must match the deployment's trusted SSH allowed-signers file"),
             opt("--link", "link").help("memory page to receive a derived_from edge"),
             flag("--no-commit", "no_commit").help("stage instead of committing"),
             json_bare(),
