@@ -168,9 +168,17 @@ fn verified_target(root: &Path, schema: &Obj, rel: &str) -> Result<Envelope, Evi
             (Some(Value::Object(g)), Some(Value::String(k))) => g.get(k).cloned(),
             _ => None,
         };
-        let euid = crate::core::deployment::current_euid() as i64;
-        let allowed =
-            matches!(&users, Some(Value::Array(u)) if u.iter().any(|uid| raw::is_int(Some(uid)) == Some(euid)));
+        #[cfg(unix)]
+        let allowed = {
+            let euid = crate::core::deployment::current_euid() as i64;
+            matches!(&users, Some(Value::Array(u)) if u.iter().any(|uid| raw::is_int(Some(uid)) == Some(euid)))
+        };
+        // Python has no `os.geteuid` on Windows, so no grant can match there.
+        #[cfg(not(unix))]
+        let allowed = {
+            let _ = &users;
+            false
+        };
         if !allowed {
             return ev(3, "restricted evidence requires authorisation for this store and user");
         }

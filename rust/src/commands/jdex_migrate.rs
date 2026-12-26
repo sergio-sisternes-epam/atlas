@@ -584,9 +584,7 @@ pub(crate) fn dry_run(a: &DryRunArgs) -> i32 {
             .open(&p)
             .map_err(|e| crate::core::jsonutil::oserror(&e, &p))?;
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| crate::core::jsonutil::oserror(&e, &p))?;
+        crate::fsx::chmod(&p, 0o600).map_err(|e| crate::core::jsonutil::oserror(&e, &p))?;
         f.write_all(format!("{text}\n").as_bytes())
             .map_err(|e| crate::core::jsonutil::oserror(&e, &p))?;
         Ok(p)
@@ -923,22 +921,16 @@ fn apply_inner(r: &Path, a: &ApplyArgs, lock: &mut Option<StoreLock>, payload: &
     let staged = (|| -> Result<String, E> {
         migration_refs::secure_baseline(r, &mid, &base, local_only, &digest)?;
         payload.insert("baseline_tag".into(), json!(tag));
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(false)
-                .mode(0o700)
-                .create(&worktree)
-                .or_else(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        std::fs::create_dir_all(worktree.parent().unwrap_or(Path::new("/")))?;
-                        std::fs::DirBuilder::new().mode(0o700).create(&worktree)
-                    } else {
-                        Err(e)
-                    }
-                })
-                .map_err(|e| E::Os(crate::core::jsonutil::oserror(&e, &worktree)))?;
-        }
+        crate::fsx::mkdir_private(&worktree)
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    std::fs::create_dir_all(worktree.parent().unwrap_or(Path::new("/")))?;
+                    crate::fsx::mkdir_private(&worktree)
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(|e| E::Os(crate::core::jsonutil::oserror(&e, &worktree)))?;
         let wt_s = crate::core::paths::s(&worktree);
         let start = if existing.is_empty() {
             base.as_str()
@@ -1436,6 +1428,7 @@ fn strerror_os(e: &std::io::Error, p: &Path) -> String {
 }
 
 /// `_private_publish_parent(parent)`.
+#[cfg(unix)]
 fn private_publish_parent(parent: &Path) -> Result<(), E> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     let created = match std::fs::DirBuilder::new().mode(0o700).create(parent) {
@@ -1482,6 +1475,27 @@ fn private_publish_parent(parent: &Path) -> Result<(), E> {
         return Err(not_private());
     }
     Ok(())
+}
+
+/// `_private_publish_parent(parent)` without POSIX ownership: Python creates the
+/// directory, cannot `os.open` it (directories do not open on Windows) and
+/// refuses, as this does.
+#[cfg(not(unix))]
+fn private_publish_parent(parent: &Path) -> Result<(), E> {
+    match crate::fsx::mkdir_private(parent) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(E::cmd(
+                4,
+                format!("cannot create the publish worktree parent: {}", strerror_os(&e, parent)),
+            ));
+        }
+    }
+    Err(E::cmd(
+        4,
+        "publish worktree parent is not a private directory owned by this user",
+    ))
 }
 
 /// `_worktree_records(root)`.

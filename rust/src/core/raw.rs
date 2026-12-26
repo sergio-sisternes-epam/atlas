@@ -480,7 +480,7 @@ pub fn iter_raw_files(
                 && name.ends_with(".md")
             {
                 let path = here.join(name);
-                let Ok(st) = std::fs::symlink_metadata(&path) else {
+                let Ok(st) = crate::fsx::lstat(&path) else {
                     continue;
                 };
                 if !st.file_type().is_file() {

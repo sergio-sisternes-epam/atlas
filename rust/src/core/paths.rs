@@ -2,12 +2,11 @@
 //! `pathlib` semantics (`Path.resolve()`, `str(Path)`, `relative_to`).
 
 use std::cell::RefCell;
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use crate::core::xref::{self, AliasError, RawCaptures};
+use crate::fsx::{Meta, MetadataExt};
 
 pub const SCHEMA_NAME: &str = "SCHEMA.json";
 pub const CONTRACT_NAME: &str = "CONTRACT.json";
@@ -162,7 +161,7 @@ pub fn has_contract_file(root: &Path) -> bool {
 }
 
 /// A mesh walk's hard-link check for evidence aliases (`raw_alias_check`).
-pub type RawAliasCheck = Rc<dyn Fn(&Metadata) -> bool>;
+pub type RawAliasCheck = Rc<dyn Fn(&Meta) -> bool>;
 
 thread_local! {
     static MESH_WALKS: RefCell<bool> = const { RefCell::new(false) };
@@ -413,7 +412,7 @@ pub fn raw_alias(root: &Path, path: &Path, captures: Option<&RawCaptures>) -> Re
     if name.ends_with(".raw.md") || name.ends_with(".raw.blob") {
         return Ok(true);
     }
-    let info = std::fs::metadata(path).map_err(|e| AliasError::Os(crate::core::jsonutil::oserror(&e, path)))?;
+    let info = crate::fsx::stat(path).map_err(|e| AliasError::Os(crate::core::jsonutil::oserror(&e, path)))?;
     if info.nlink() > 1 {
         if let Some(mesh_alias) = MESH_RAW_ALIAS.with(|m| m.borrow().clone()) {
             return Ok(mesh_alias(&info));

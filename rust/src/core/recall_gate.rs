@@ -6,7 +6,6 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -24,6 +23,7 @@ use crate::core::raw::pyutil::{normpath_str, unquote};
 use crate::core::recall_config::schema_version;
 use crate::core::schema::{load_schema, staging_dir_name};
 use crate::core::xref::RawCaptures;
+use crate::fsx::MetadataExt;
 
 type Obj = Map<String, Value>;
 type Seen = HashSet<(String, String)>;
@@ -325,7 +325,7 @@ impl RecallGate {
         if Path::new(&rel).starts_with(&staging) || !regular_file(&target) {
             return None;
         }
-        if std::fs::metadata(&target).ok()?.nlink() != 1 {
+        if crate::fsx::stat(&target).ok()?.nlink() != 1 {
             return None;
         }
         let meta = read_header(&target, &schema_version(Some(&schema))).ok()?;
@@ -604,7 +604,7 @@ impl RecallGate {
         if spelled && raw_suffix(&rel) {
             return true;
         }
-        let info = match std::fs::metadata(&path) {
+        let info = match crate::fsx::stat(&path) {
             Ok(m) => m,
             Err(e) => return unknown(&e, strict),
         };

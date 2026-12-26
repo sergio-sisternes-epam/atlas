@@ -120,7 +120,7 @@ pub fn eligible_paths_preview(
     schema: Option<&Obj>,
     mut preview_paths: Option<&mut BTreeSet<String>>,
 ) -> Vec<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
+    use crate::fsx::MetadataExt as _;
     if skipping_symlinks() && is_symlink_entry(root) {
         return Vec::new();
     }
@@ -165,7 +165,7 @@ pub fn eligible_paths_preview(
                 let remember = if name.ends_with(".md") || name.ends_with(".raw.blob") {
                     true
                 } else {
-                    match std::fs::symlink_metadata(&entry) {
+                    match crate::fsx::lstat(&entry) {
                         Ok(info) => info.file_type().is_symlink() || info.nlink() > 1,
                         Err(_) => false,
                     }

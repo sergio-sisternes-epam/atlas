@@ -3,13 +3,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, Metadata};
-use std::os::unix::fs::MetadataExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
+
+use crate::fsx::{self, Meta, MetadataExt};
 
 use crate::core::frontmatter::{is_raw_type, read_header};
 use crate::core::graph::GraphMeshDeps;
@@ -194,7 +195,7 @@ fn raw_inodes(
                     !forbidden_path(&p) && !paths::is_symlink_entry(&p)
                 });
                 for name in files.iter().filter(|n| n.ends_with(".receipt.json")) {
-                    match fs::symlink_metadata(folder.join(name)) {
+                    match fsx::lstat(&folder.join(name)) {
                         Ok(st) if st.file_type().is_file() => {
                             ids.insert((st.dev(), st.ino()));
                         }
@@ -214,7 +215,7 @@ fn raw_inodes(
                 if !evidence && !name.ends_with(".md") {
                     continue;
                 }
-                let st = match fs::symlink_metadata(folder.join(name)) {
+                let st = match fsx::lstat(&folder.join(name)) {
                     Ok(st) => st,
                     Err(_) => {
                         incomplete = true;
@@ -309,7 +310,7 @@ impl RawCaptures {
     }
 
     /// True for hard links to evidence or hard links we cannot verify.
-    pub fn aliased_by(&self, st: &Metadata) -> Result<bool, AliasError> {
+    pub fn aliased_by(&self, st: &Meta) -> Result<bool, AliasError> {
         if st.nlink() < 2 {
             return Ok(false);
         }
@@ -447,7 +448,7 @@ pub fn refs_in(store_root: &Path, store_id: &str, opts: RefsIn<'_>) -> Result<Ve
         if is_forbidden(&path) || first == ".git" || first == ".atlas" || file_name(&path).ends_with(".raw.md") {
             continue;
         }
-        let st = match fs::symlink_metadata(&path) {
+        let st = match fsx::lstat(&path) {
             Ok(st) => st,
             Err(_) => {
                 failed()?;
@@ -751,7 +752,7 @@ mod tests {
         write(&b, "atlas-mesh.json", br#"{"version": 1, "stores": []}"#);
         write(&b, "one.md", b"plain\n");
         fs::hard_link(b.join("one.md"), b.join("two.md")).unwrap();
-        let st = fs::metadata(b.join("one.md")).unwrap();
+        let st = fsx::stat(&b.join("one.md")).unwrap();
         let unknown = RawCaptures::new(|| Ok(None), true);
         assert_eq!(unknown.aliased_by(&st), Ok(true));
         let failing = RawCaptures::new(|| Err(IncompleteScan("consumer discovery failed".into())), true);
@@ -764,7 +765,7 @@ mod tests {
         assert_eq!(known.aliased_by(&st), Ok(false));
         write(&b, "e.raw.md", b"evidence\n");
         fs::hard_link(b.join("e.raw.md"), b.join("e.md")).unwrap();
-        let st = fs::metadata(b.join("e.md")).unwrap();
+        let st = fsx::stat(&b.join("e.md")).unwrap();
         assert_eq!(RawCaptures::of(vec![b.clone()]).aliased_by(&st), Ok(true));
         assert!(paths::raw_alias(&b, &b.join("e.md"), None).unwrap());
         assert!(!paths::raw_alias(&b, &b.join("one.md"), None).unwrap());

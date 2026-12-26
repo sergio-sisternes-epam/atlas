@@ -1526,6 +1526,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn lexical_discovery_matches_python() {
         use crate::core::graph::GraphMeshDeps;

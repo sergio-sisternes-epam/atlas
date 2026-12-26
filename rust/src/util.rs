@@ -127,7 +127,7 @@ pub fn splitlines(s: &str) -> Vec<&str> {
     out
 }
 
-/// Create a unique temporary directory (`tempfile.mkdtemp(prefix=...)`).
+/// Create a unique private (0700) temporary directory (`tempfile.mkdtemp(prefix=...)`).
 pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
@@ -137,7 +137,7 @@ pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let p = base.join(format!("{prefix}{pid:x}{nanos:x}{n}"));
-        match std::fs::create_dir(&p) {
+        match crate::fsx::mkdir_private(&p) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -148,10 +148,9 @@ pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
 
 /// `tempfile.mkdtemp(prefix=..., dir=...)`: a fresh private (0700) directory under `dir`.
 pub fn mkdtemp_in(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     for _ in 0..10_000u32 {
         let p = dir.join(format!("{prefix}{}", temp_name()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+        match crate::fsx::mkdir_private(&p) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -182,6 +181,23 @@ mod tests {
         assert_eq!(splitlines("a\nb\r\nc\rd"), vec!["a", "b", "c", "d"]);
         assert_eq!(splitlines("a\n"), vec!["a"]);
         assert_eq!(splitlines(""), Vec::<&str>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkdtemp_creates_owner_only_directories() {
+        use crate::fsx::MetadataExt;
+        let first = mkdtemp("atlas-rs-mkdtemp-test-").unwrap();
+        let second = mkdtemp_in(&first, "inner-").unwrap();
+        for dir in [&first, &second] {
+            assert_eq!(
+                crate::fsx::lstat(dir).unwrap().mode() & 0o7777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
+        std::fs::remove_dir_all(&first).unwrap();
     }
 
     #[test]

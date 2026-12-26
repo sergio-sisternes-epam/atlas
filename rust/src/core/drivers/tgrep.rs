@@ -431,10 +431,7 @@ fn with_candidate_tree<T>(
     let result = (|| {
         // Only the lock holder reaches here, so leftovers belong to a dead query.
         discard_stale_corpus(&corpus)?;
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&corpus).map_err(|e| os_err(&e, &corpus))?;
+        crate::fsx::mkdir_private(&corpus).map_err(|e| os_err(&e, &corpus))?;
         let inner = write_candidates(&corpus, pages).and_then(|()| body(&corpus));
         let cleanup = std::fs::remove_dir_all(&corpus).map_err(|e| os_err(&e, &corpus));
         match (inner, cleanup) {

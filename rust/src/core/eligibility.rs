@@ -2,7 +2,6 @@
 //! which pages any recall backend may read.
 
 use std::collections::{BTreeSet, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -79,7 +78,8 @@ fn page_error(e: PageError) -> EligibilityError {
 }
 
 fn freshness_key(path: &Path) -> std::io::Result<Value> {
-    let st = std::fs::metadata(path)?;
+    use crate::fsx::MetadataExt;
+    let st = crate::fsx::stat(path)?;
     let mtime = st.mtime() as i128 * 1_000_000_000 + st.mtime_nsec() as i128;
     let ctime = st.ctime() as i128 * 1_000_000_000 + st.ctime_nsec() as i128;
     Ok(json!([st.dev(), st.ino(), st.size(), mtime as i64, ctime as i64]))
@@ -125,16 +125,14 @@ fn load_page_cache(root: &Path, header: &Value) -> Obj {
 
 /// `tempfile.mkstemp(prefix=, suffix=, dir=)`: create a unique file exclusively.
 pub(crate) fn mkstemp(dir: &Path, prefix: &str, suffix: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut last = None;
     for _ in 0..100 {
         let p = dir.join(format!("{prefix}{}{suffix}", &pyval::uuid4_hex()[..8]));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&p) {
             Ok(f) => return Ok((f, p)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(e),

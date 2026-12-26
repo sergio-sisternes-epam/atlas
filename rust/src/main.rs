@@ -9,6 +9,7 @@
 mod cli;
 mod commands;
 mod core;
+mod fsx;
 mod out;
 mod pyjson;
 mod pyyaml;
