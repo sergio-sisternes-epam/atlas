@@ -112,7 +112,7 @@ An edit that keeps the length shows up only as `RAW-HASH-MISMATCH … is corrupt
 1. If a hydrated payload was edited and the change is not committed, restore the tracked content:
 
    ```bash
-   git checkout -- notes/2026-12-01-scan-1a2b3c4d.raw.blob
+   git -C "$store" restore --source=HEAD --staged --worktree -- notes/2026-12-01-scan-1a2b3c4d.raw.blob
    ```
 
 2. If the blob is untracked and no envelope cites it, remove it. Payloads only enter a store through `atlas ingest`.
@@ -120,7 +120,7 @@ An edit that keeps the length shows up only as `RAW-HASH-MISMATCH … is corrupt
 4. For a `… is missing` finding, download the object with `git lfs fetch`, then check again:
 
    ```bash
-   git lfs fetch
+   git -C "$store" lfs fetch
    atlas compile --root "$store" --verify-payloads
    ```
 
@@ -147,11 +147,11 @@ Other forms:
 [RAW-MUTATED] PATH: published raw pointer modified in working tree
 ```
 
-**Cause.** Compile scans the whole Git history (`git log -M100% --diff-filter=MDRT`) and the working tree against `HEAD` for every `*.raw.md` and `*.raw.blob`. Any modification, deletion, type change or rename with changed bytes is a mutation. Only a byte-identical move passes, which is what `atlas mv` and `atlas jdex migrate` perform. Deleting every raw file and turning the capability off does not hide the finding, and nor does a revert: the mutating commit stays in reachable history.
+**Cause.** Compile checks envelopes, payloads and receipts in first-parent history (`git log --first-parent -M100% --diff-filter=MDRT`), the index and the working tree. Any modification, deletion, type change or rename with changed bytes is a mutation. Only a byte-identical move passes, which is what `atlas mv` and `atlas jdex migrate` perform. Deleting every raw file and turning the capability off does not hide the finding, and nor does a revert: the mutating commit stays in reachable history.
 
 **Fix.** Which fix applies depends on whether the change was committed.
 
-- **Uncommitted change:** restore the file with `git checkout -- PATH`. The finding clears.
+- **Uncommitted change:** restore the file in both the index and the working tree with `git -C "$store" restore --source=HEAD --staged --worktree -- PATH`.
 - **Moved by hand, not committed:** move it back, then use [`atlas mv`](/atlas/reference/cli/mv/), which moves the envelope with its payloads and records a redirect.
 - **Committed change:** this is an integrity incident. Do not revert, rewrite or force-push history yourself, and do not re-ingest the same source: ingest re-verifies a duplicate and refuses a damaged one. Stop and report the commit to the store steward and the trusted publisher.
 - **The capture really was wrong:** ingest a corrected capture and set `supersedes` on the new envelope. The old capture stays.

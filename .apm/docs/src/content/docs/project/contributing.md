@@ -90,7 +90,7 @@ the orphan `docs` branch.
 
 ### Run it locally
 
-You need Node.js 22.12 or newer (`.apm/docs/.nvmrc`) and npm.
+You need Node.js 22.23.4 or newer and npm. `.apm/docs/.nvmrc` selects Node.js 22.
 
 ```bash
 cd .apm/docs

@@ -133,9 +133,10 @@ The contract's raw invariants are what make the layer trustworthy:
 - **No normalisation.** No end-of-line, whitespace or Unicode normalisation
   after admission. The body starts immediately after the newline that closes
   the frontmatter.
-- **Immutable once committed.** A change to a committed capture is
-  `RAW-MUTATED`, found from Git history, so reverting the working tree does
-  not clear it. Corrections are a *new* capture that supersedes the old one.
+- **Immutable once committed.** For uncommitted edits, restore the capture
+  from `HEAD`. If the edit was committed, [report the mutation](/atlas/troubleshooting/evidence-and-lfs/#raw-mutated):
+  a revert leaves the offending commit in first-parent history, so
+  `RAW-MUTATED` persists. Corrections are a *new* capture that supersedes the old one.
   A rename that keeps the identical Git blob (for example an archival move) is
   not a mutation.
 - **Redaction precedes admission.** Rejected material is never stored, live

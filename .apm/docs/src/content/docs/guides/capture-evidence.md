@@ -97,8 +97,8 @@ Add these two lines to the **root** `.gitattributes`, exactly as written (compil
 The first line keeps envelopes byte-exact. The second sends payloads to Git LFS. Commit both files and compile:
 
 ```bash
-git add CONTRACT.json .gitattributes
-git commit -m "Enable raw evidence"
+git -C "$store" add CONTRACT.json .gitattributes
+git -C "$store" commit -m "Enable raw evidence"
 atlas compile --root "$store"
 ```
 

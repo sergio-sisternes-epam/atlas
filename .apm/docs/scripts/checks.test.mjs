@@ -30,6 +30,20 @@ test('sanitiser flags secrets and real addresses but not versions or examples', 
 	assert.deepEqual(ids('path /home/alice/project'), ['home-path']);
 });
 
+test('sanitiser detects project and service-account keys with URL-safe characters', () => {
+	for (const prefix of ['sk-proj-', 'sk-svcacct-']) {
+		const key = prefix + 'FAKE_key-123-'.repeat(2);
+		assert.deepEqual(scan(key), [{ id: 'openai-style-key', index: 0, match: key }]);
+	}
+});
+
+test('sanitiser exempts only complete example and noreply domains', () => {
+	for (const address of ['someone@example.org.company.test', 'someone@example.org-company.test', 'bot@users.noreply.github.com.test']) {
+		assert.deepEqual(scan(address), [{ id: 'email', index: 0, match: address }]);
+	}
+	assert.deepEqual(scan('Contact someone@example.org, <bot@users.noreply.github.com> or someone@example.net.'), []);
+});
+
 test('versions manifest is valid and matches the default DOCS_VERSION', () => {
 	assert.deepEqual(checkManifest(readManifest()), []);
 });
