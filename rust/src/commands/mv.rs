@@ -8,17 +8,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::cli::Matches;
 use crate::commands::validate::{self, ValidateArgs};
 use crate::core::capabilities::effective;
 use crate::core::paths::{self, has_symlink_component, store_root};
+use crate::core::recall_config::schema_version;
 use crate::core::redirects::{self, Redirects};
-use crate::core::schema::load_schema;
+use crate::core::schema::{load_schema, staging_dir_name};
 use crate::core::schema_upgrade::{acquire_store_lock, release_store_lock};
-use crate::core::{fleet_policy, gitcmd, jdex, markdown_links, pyval, raw, xref};
+use crate::core::{fleet_policy, gitcmd, jdex, markdown_links, provenance, pyval, raw, xref};
 use crate::out;
 use crate::pyjson;
 
@@ -53,8 +54,7 @@ pub const IGNORED_DIRTY: [&str; 4] = [
     ".atlas-index/",
 ];
 
-static LINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(\]\()(<[^>\n]+>|[^)\s<]+)((?:\s+"[^"]*")?\))"#).unwrap());
+static FENCE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})").unwrap());
 static SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]*:").unwrap());
 
 /// `MvError` plus the exceptions `run` distinguishes (`GitError` -> exit 4,
@@ -67,6 +67,10 @@ pub enum MvError {
         finding: Option<String>,
     },
     Git(String),
+    /// `OSError`: reported like `GitError` (exit 4).
+    Os(String),
+    /// `fleet_policy.PolicyError`: `{"ok": false, "error"}`, exit 2.
+    Policy(String),
     Other(String),
 }
 
@@ -90,7 +94,11 @@ impl MvError {
 impl std::fmt::Display for MvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MvError::Mv { msg, .. } | MvError::Git(msg) | MvError::Other(msg) => f.write_str(msg),
+            MvError::Mv { msg, .. }
+            | MvError::Git(msg)
+            | MvError::Os(msg)
+            | MvError::Policy(msg)
+            | MvError::Other(msg) => f.write_str(msg),
         }
     }
 }
@@ -152,7 +160,6 @@ pub struct Plan {
     pub redirects_flattened: usize,
     pub unresolved: Vec<Value>,
     pub mapping: OrderedMap,
-    pub redirect_appended: bool,
 }
 
 /// `_norm`.
@@ -168,7 +175,7 @@ fn today(now: Option<&str>) -> Result<String, MvError> {
     if let Some(n) = now
         && !n.is_empty()
     {
-        let t = fleet_policy::parse_now(Some(n)).map_err(|e| MvError::Other(e.to_string()))?;
+        let t = fleet_policy::parse_now(Some(n)).map_err(|e| MvError::Policy(e.to_string()))?;
         return Ok(t.date_naive().format("%Y-%m-%d").to_string());
     }
     Ok(chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string())
@@ -176,6 +183,11 @@ fn today(now: Option<&str>) -> Result<String, MvError> {
 
 /// `_check_path`.
 pub fn check_path(root: &Path, p: &str, label: &str) -> Result<(), MvError> {
+    check_path_in(root, p, label, "staging")
+}
+
+/// `_check_path(root, p, label, staging_dir)`.
+pub fn check_path_in(root: &Path, p: &str, label: &str, staging_dir: &str) -> Result<(), MvError> {
     if let Some(prob) = redirects::path_problem(&json!(p)) {
         return Err(MvError::new(
             3,
@@ -184,7 +196,8 @@ pub fn check_path(root: &Path, p: &str, label: &str) -> Result<(), MvError> {
         ));
     }
     let top = p.split('/').next().unwrap_or("");
-    if RESERVED.contains(&p) || RESERVED_DIRS.contains(&top) {
+    let staging_prefix = format!("{}/", staging_dir.trim_end_matches('/'));
+    if RESERVED.contains(&p) || RESERVED_DIRS.contains(&top) || p == staging_dir || p.starts_with(&staging_prefix) {
         return Err(MvError::new(3, format!("{label} {p} is a reserved Atlas path"), None));
     }
     let mut cur = root.to_path_buf();
@@ -359,16 +372,27 @@ impl Rewriter<'_> {
     }
 
     fn relink(&self, target: &str) -> Option<String> {
-        if SCHEME_RE.is_match(target) || target.starts_with('#') || target.starts_with('/') {
+        if SCHEME_RE.is_match(target) || target.starts_with('#') || target.starts_with("//") {
             return None;
         }
-        let (path, _, frag) = partition(target, "#");
-        if path.is_empty() {
+        let (path, fragment) = markdown_links::split_local_destination(target);
+        if path.is_empty() || path.contains('\0') {
             return None;
         }
         let trailing = if path.ends_with('/') { "/" } else { "" };
-        let mut old_target = Self::resolve_rel(path, &self.old_dir);
-        let root_target = normpath(path);
+        if path.starts_with('/') {
+            let old_target = normpath(path.trim_start_matches('/'));
+            if old_target == ".." || old_target.starts_with("../") {
+                return None;
+            }
+            let new_target = self.mapf.map(&old_target);
+            if new_target == old_target {
+                return None;
+            }
+            return Some(markdown_links::encode_local_path(&format!("/{new_target}{trailing}")) + &fragment);
+        }
+        let mut old_target = Self::resolve_rel(&path, &self.old_dir);
+        let root_target = normpath(&path);
         if !self.exists(&old_target) && self.exists(&root_target) {
             old_target = root_target;
         }
@@ -379,12 +403,9 @@ impl Rewriter<'_> {
         if new_target == old_target && self.old_dir == self.new_dir {
             return None;
         }
-        let frag = if frag.is_empty() {
-            String::new()
-        } else {
-            format!("#{frag}")
-        };
-        let out = format!("{}{trailing}{frag}", relpath(&new_target, self.new_dir_or_dot()));
+        let out =
+            markdown_links::encode_local_path(&format!("{}{trailing}", relpath(&new_target, self.new_dir_or_dot())))
+                + &fragment;
         if out != target { Some(out) } else { None }
     }
 
@@ -408,11 +429,143 @@ impl Rewriter<'_> {
     }
 }
 
-fn char_to_byte(s: &str, ci: usize) -> usize {
-    s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
+fn byte_to_char(s: &str, bi: usize) -> usize {
+    s[..bi].chars().count()
 }
 
-fn rewrite_text(text: &str, old_page: &str, new_page: &str, mapf: &Mapper, files: &HashSet<String>) -> (String, i64) {
+/// `_path_scalars(frontmatter, version)` with SCHEMA 1.x per-entry fallback.
+fn path_scalars(fm: &str, version: &str) -> Vec<mv_yaml::PathNode> {
+    if let Some(found) = mv_yaml::try_path_scalars(fm) {
+        return found;
+    }
+    if version == "2.0" {
+        return Vec::new();
+    }
+    let source_lines = markdown_links::splitlines_keepends(fm);
+    let groups = crate::core::frontmatter::legacy_entries(fm);
+    let mut found = Vec::new();
+    let mut line_index = 0usize;
+    let mut source_offset = 0usize;
+    for group in &groups {
+        let lo = line_index.min(source_lines.len());
+        let hi = (line_index + group.len()).min(source_lines.len());
+        let lines = &source_lines[lo..hi];
+        line_index += group.len();
+        let chunk: String = lines.concat();
+        let width = chunk.chars().count();
+        if let Some(nodes) = mv_yaml::try_path_scalars(&chunk) {
+            for mut n in nodes {
+                n.start += source_offset;
+                n.end += source_offset;
+                found.push(n);
+            }
+        }
+        source_offset += width;
+    }
+    found
+}
+
+/// `_mask_code_spans(text)`: same-length Markdown with fenced and inline code hidden.
+pub fn mask_code_spans(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut masked = chars.clone();
+    let blank = |m: &mut Vec<char>, i: usize| {
+        if m[i] != '\r' && m[i] != '\n' {
+            m[i] = ' ';
+        }
+    };
+    if text.starts_with("---")
+        && let Some(end) = text[3..].find("\n---").map(|i| byte_to_char(text, i + 3))
+    {
+        for i in 0..(end + 4).min(masked.len()) {
+            blank(&mut masked, i);
+        }
+    }
+    let mut fence: Option<String> = None;
+    let mut offset = 0usize;
+    for line in markdown_links::splitlines_keepends(text) {
+        let n = line.chars().count();
+        let marker = FENCE_RE.captures(line);
+        if fence.is_some() || marker.is_some() {
+            for i in offset..offset + n {
+                blank(&mut masked, i);
+            }
+            if let Some(m) = marker {
+                let run = m.get(1).unwrap().as_str().to_string();
+                let tail = &line[m.get(0).unwrap().end()..];
+                match &fence {
+                    None => fence = Some(run),
+                    Some(f) => {
+                        if run.chars().next() == f.chars().next()
+                            && run.len() >= f.len()
+                            && pyval::strip(tail).is_empty()
+                        {
+                            fence = None;
+                        }
+                    }
+                }
+            }
+        }
+        offset += n;
+    }
+    let len = masked.len();
+    let mut i = 0usize;
+    while i < len {
+        if masked[i] != '`' || (i > 0 && chars[i - 1] == '\\') {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < len && masked[end] == '`' {
+            end += 1;
+        }
+        let run = end - i;
+        let mut search = end;
+        let mut close = None;
+        while search < len {
+            let Some(found) = (search..len).find(|&k| chars[k] == '`') else {
+                break;
+            };
+            let mut stop = found + 1;
+            while stop < len && chars[stop] == '`' {
+                stop += 1;
+            }
+            if stop - found == run {
+                close = Some(stop);
+                break;
+            }
+            search = stop;
+        }
+        let Some(close) = close else {
+            i = end;
+            continue;
+        };
+        for j in i..close {
+            blank(&mut masked, j);
+        }
+        i = close;
+    }
+    masked.into_iter().collect()
+}
+
+fn splice_chars(text: &str, edits: &mut [(usize, usize, String)]) -> String {
+    edits.sort_by(|a, b| b.cmp(a));
+    let mut chars: Vec<char> = text.chars().collect();
+    for (start, end, value) in edits.iter() {
+        let (s, e) = ((*start).min(chars.len()), (*end).min(chars.len()));
+        chars.splice(s..e, value.chars());
+    }
+    chars.into_iter().collect()
+}
+
+fn rewrite_text(
+    text: &str,
+    old_page: &str,
+    new_page: &str,
+    mapf: &Mapper,
+    files: &HashSet<String>,
+    version: &str,
+) -> (String, i64) {
     let mut count = 0i64;
     let rw = Rewriter {
         old_dir: dirname(old_page).to_string(),
@@ -425,12 +578,13 @@ fn rewrite_text(text: &str, old_page: &str, new_page: &str, mapf: &Mapper, files
         && let Some(end) = text.get(3..).and_then(|t| t.find("\n---")).map(|i| i + 3)
         && end > 0
     {
-        let mut fm: Vec<char> = text[4..end + 1].chars().collect();
-        let fm_str: String = fm.iter().collect();
+        let fm_str = text[4..end + 1].to_string();
+        let fm_chars: Vec<char> = fm_str.chars().collect();
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        for node in mv_yaml::path_scalars(&fm_str) {
+        for node in path_scalars(&fm_str, version) {
             if let Some(replacement) = rw.rewrite_rel(&node.value) {
-                let span: String = fm[node.start..node.end].iter().collect();
+                let (s, e) = (node.start.min(fm_chars.len()), node.end.min(fm_chars.len()));
+                let span: String = fm_chars[s..e].iter().collect();
                 edits.push((
                     node.start,
                     node.end,
@@ -438,47 +592,50 @@ fn rewrite_text(text: &str, old_page: &str, new_page: &str, mapf: &Mapper, files
                 ));
             }
         }
-        edits.sort_by(|a, b| b.cmp(a));
-        for (start, stop, value) in edits {
-            fm.splice(start..stop, value.chars());
-            count += 1;
-        }
-        let fm: String = fm.into_iter().collect();
+        count += edits.len() as i64;
+        let fm = splice_chars(&fm_str, &mut edits);
         text = format!("---\n{fm}{}", &text[end + 1..]);
     }
-    let mut n = 0i64;
-    text = LINK_RE
-        .replace_all(&text, |c: &Captures| {
-            let dest = &c[2];
-            let angled = dest.starts_with('<');
-            let inner = if angled { &dest[1..dest.len() - 1] } else { dest };
-            match rw.relink(inner) {
-                None => c[0].to_string(),
-                Some(mut new) => {
-                    n += 1;
-                    if angled || new.contains(' ') {
-                        new = format!("<{new}>");
-                    }
-                    format!("{}{new}{}", &c[1], &c[3])
-                }
-            }
-        })
-        .into_owned();
-    count += n;
-    let dests = markdown_links::reference_destinations(&text);
-    for (start, end, dest) in dests.into_iter().rev() {
-        let angled = dest.starts_with('<');
-        let inner = if angled { &dest[1..dest.len() - 1] } else { &dest[..] };
-        if let Some(mut new) = rw.relink(inner) {
-            if angled || new.contains(' ') {
-                new = format!("<{new}>");
-            }
-            let (bs, be) = (char_to_byte(&text, start), char_to_byte(&text, end));
-            text = format!("{}{new}{}", &text[..bs], &text[be..]);
+    let visible = mask_code_spans(&text);
+    let text_chars: Vec<char> = text.chars().collect();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, dest) in markdown_links::inline_destinations(&visible) {
+        if let Some(new) = rw.relink(&markdown_links::decode_reference_destination(&dest)) {
+            count += 1;
+            edits.push((
+                start,
+                end,
+                markdown_links::encode_reference_destination(&new, dest.starts_with('<')),
+            ));
+        }
+    }
+    for (start, end, dest) in markdown_links::reference_destinations(&visible) {
+        if let Some(new) = rw.relink(&markdown_links::decode_reference_destination(&dest)) {
+            edits.push((
+                start,
+                end,
+                markdown_links::encode_reference_destination(&new, dest.starts_with('<')),
+            ));
             count += 1;
         }
     }
-    (text, count)
+    for caps in validate::checks::WIKILINK.captures_iter(&visible) {
+        let g = caps.get(1).unwrap();
+        let (start, end) = (byte_to_char(&visible, g.start()), byte_to_char(&visible, g.end()));
+        let dest = g.as_str();
+        let original: String = text_chars[start.min(text_chars.len())..end.min(text_chars.len())]
+            .iter()
+            .collect();
+        if dest != original {
+            continue;
+        }
+        if let Some(new) = rw.relink(pyval::strip(dest)).filter(|n| !n.is_empty()) {
+            let leading = dest.chars().count() - pyval::lstrip(dest).chars().count();
+            edits.push((start + leading, start + pyval::rstrip(dest).chars().count(), new));
+            count += 1;
+        }
+    }
+    (splice_chars(&text, &mut edits), count)
 }
 
 // --- planning ----------------------------------------------------------------
@@ -491,6 +648,8 @@ pub struct PlanOpts<'a> {
     pub restore_reason: &'a str,
     pub extra: Vec<(&'a str, Value)>,
     pub check_placement: bool,
+    /// A detached migration checkout still uses its live store's mesh.
+    pub mesh_root: Option<&'a Path>,
 }
 
 impl<'a> PlanOpts<'a> {
@@ -502,6 +661,7 @@ impl<'a> PlanOpts<'a> {
             restore_reason: "restored",
             extra: Vec::new(),
             check_placement: true,
+            mesh_root: None,
         }
     }
 }
@@ -516,10 +676,10 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
         redirects_flattened: 0,
         unresolved: Vec::new(),
         mapping: OrderedMap::default(),
-        redirect_appended: true,
     };
-    check_path(root, src, "<src>")?;
-    check_path(root, dst, "<dst>")?;
+    let staging_dir = staging_dir_name(Some(schema));
+    check_path_in(root, src, "<src>", &staging_dir)?;
+    check_path_in(root, dst, "<dst>", &staging_dir)?;
     if src == dst || dst.starts_with(&format!("{src}/")) {
         return Err(MvError::new(
             3,
@@ -608,21 +768,46 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
         mapping.insert(f.clone(), format!("{dst}{}", &f[src.len()..]));
     }
     for f in &moved {
-        check_path(root, f, "<src>")?;
+        check_path_in(root, f, "<src>", &staging_dir)?;
     }
     let safe_files: Vec<String> = files
         .iter()
         .filter(|f| !has_symlink_component(root, &[f]))
         .cloned()
         .collect();
+    let captures = paths::store_raw_captures(root, true);
+    let mut pages: Vec<String> = Vec::new();
+    for f in &safe_files {
+        if !f.ends_with(".md") || raw::is_raw_path(f) {
+            continue;
+        }
+        let aliased = paths::raw_alias(root, &root.join(f), Some(&captures)).map_err(|e| match e {
+            xref::AliasError::Os(m) => MvError::Os(m),
+            other => MvError::Other(other.to_string()),
+        })?;
+        if !aliased {
+            pages.push(f.clone());
+        }
+    }
+    // Exclusive raw payloads travel with their envelope (same-folder rule).
     let owners = payload_owners(root, &safe_files);
     for f in &moved {
         let new_folder = dirname(mapping.get(f).unwrap()).to_string();
-        if !f.ends_with(".raw.md") || dirname(f) == new_folder {
+        if !f.ends_with(".raw.md") {
             continue;
         }
-        let env = raw::read_envelope(root, f)
-            .map_err(|e| MvError::Other(crate::core::jsonutil::oserror(&e, &root.join(f))))?;
+        let env =
+            raw::read_envelope(root, f).map_err(|e| MvError::Os(crate::core::jsonutil::oserror(&e, &root.join(f))))?;
+        if pyval::truthy_opt(env.meta.get("payload")) && basename(mapping.get(f).unwrap()) != basename(f) {
+            return Err(MvError::new(
+                3,
+                "renaming this envelope would break its immutable payload stem",
+                None,
+            ));
+        }
+        if dirname(f) == new_folder {
+            continue;
+        }
         for value in payload_values(&env) {
             let Some(prel) = raw::payload_rel(f, value) else {
                 continue;
@@ -659,6 +844,34 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
             None,
         ));
     }
+    let version = schema_version(Some(schema));
+    let envelopes: HashSet<&String> = moved.iter().filter(|f| f.ends_with(".raw.md")).collect();
+    if !envelopes.is_empty() && o.reason != "jdex-migration" {
+        let mut consumers: Vec<(String, HashSet<String>)> = Vec::new();
+        for page in &pages {
+            let meta = provenance::page_meta(&root.join(page), &version);
+            for edge in provenance::raw_edges(root, page, &meta) {
+                let Some(resolved) = edge.resolved.filter(|r| envelopes.contains(r)) else {
+                    continue;
+                };
+                match consumers.iter_mut().find(|(c, _)| *c == resolved) {
+                    Some((_, refs)) => {
+                        refs.insert(page.clone());
+                    }
+                    None => consumers.push((resolved, HashSet::from([page.clone()]))),
+                }
+            }
+        }
+        for (capture, references) in &consumers {
+            if references.len() > 1 && references.iter().any(|r| !mapping.contains(r)) {
+                return Err(MvError::new(
+                    3,
+                    format!("shared raw {capture} must stay at its canonical home"),
+                    None,
+                ));
+            }
+        }
+    }
     for (old, new) in &mapping.items {
         check_path(root, old, "<src>")?;
         check_path(root, new, "<dst>")?;
@@ -683,7 +896,7 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
     let inbound: Vec<xref::Ref> = if atlas_id.is_empty() {
         Vec::new()
     } else {
-        xref::inbound(root, &atlas_id)
+        xref::inbound(o.mesh_root.unwrap_or(root), &atlas_id)
             .map_err(|_| {
                 MvError::new(
                     3,
@@ -713,10 +926,7 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
         dst,
     };
     let mut counts: HashMap<String, i64> = HashMap::new();
-    for f in &safe_files {
-        if !f.ends_with(".md") || f.ends_with(".raw.md") {
-            continue;
-        }
+    for f in &pages {
         let new_page = mapping.get(f).cloned().unwrap_or_else(|| f.clone());
         let Ok(bytes) = std::fs::read(root.join(f)) else {
             continue;
@@ -725,7 +935,7 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
             continue;
         };
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let (new_text, n) = rewrite_text(&text, f, &new_page, &mapf, &file_set);
+        let (new_text, n) = rewrite_text(&text, f, &new_page, &mapf, &file_set, &version);
         if n != 0 && new_text != text {
             plan.rewrites.insert(new_page.clone(), new_text);
             counts.insert(new_page, n);
@@ -765,8 +975,9 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
         let lines: String = names
             .iter()
             .map(|n| {
-                let target = if n.contains(' ') { format!("<{n}>") } else { n.clone() };
-                format!("- [{}]({target})\n", splitext(n))
+                let path = markdown_links::encode_local_path(n).replace(' ', "%20");
+                let destination = markdown_links::encode_reference_destination(&path, false);
+                format!("- [{}]({destination})\n", splitext(n))
             })
             .collect();
         plan.rewrites.insert(idx.clone(), format!("# {title}\n\n{lines}"));
@@ -789,16 +1000,10 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
             }
         }
     }
-    if redirects::is_inbox_path(dst) {
-        // A .01 Inbox address is never published through a redirect (LINK-INTO-INBOX);
-        // only items without inbound cross-store references reach this point.
-        plan.redirect_appended = false;
-    } else {
-        let reason = if o.restore { o.restore_reason } else { o.reason };
-        let (r2, flattened) = redirects::append(Some(red), src, dst, o.moved_at, reason, &o.extra);
-        red = r2;
-        plan.redirects_flattened = flattened;
-    }
+    let reason = if o.restore { o.restore_reason } else { o.reason };
+    let (r2, flattened) = redirects::append(Some(red), src, dst, o.moved_at, reason, &o.extra);
+    red = r2;
+    plan.redirects_flattened = flattened;
     // Inbound cross-store references must resolve to the new address via the redirect.
     let mapping_red = redirects::map_entries(&red.active());
     for r in &inbound {
@@ -818,7 +1023,8 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
 }
 
 /// `_compile_exit`: run `validate --json --dry-run --migration-check` with
-/// stdout captured; returns the exit code and the `critical` findings.
+/// stdout captured; returns the exit code plus the `critical` findings and
+/// any blocking warnings.
 pub fn compile_exit(root: &Path, fleet_policy: Option<&str>, now: Option<&str>) -> (i32, Vec<Value>) {
     let (code, text) = out::capture(|| {
         validate::run_args(&ValidateArgs {
@@ -832,16 +1038,25 @@ pub fn compile_exit(root: &Path, fleet_policy: Option<&str>, now: Option<&str>) 
         })
     });
     let data: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
-    let critical = match data.get("critical") {
+    let mut critical = match data.get("critical") {
         Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),
     };
+    if let Some(Value::Array(warnings)) = data.get("warnings") {
+        critical.extend(
+            warnings
+                .iter()
+                .filter(|f| !validate::non_blocking_warning(&f.get("id").map(pyval::str_).unwrap_or_default()))
+                .cloned(),
+        );
+    }
     (code, critical)
 }
 
 fn prune_empty_dirs(root: &Path, dirs: impl IntoIterator<Item = String>) {
     let mut dirs: Vec<String> = dirs.into_iter().collect::<HashSet<_>>().into_iter().collect();
-    dirs.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    dirs.sort();
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
     for start in dirs {
         let mut rel = start;
         loop {
@@ -861,17 +1076,61 @@ fn prune_empty_dirs(root: &Path, dirs: impl IntoIterator<Item = String>) {
     }
 }
 
-fn restore_base(root: &Path, base: Option<&str>, created: &[String]) {
-    if let Some(base) = base {
-        let _ = gitcmd::git(root, &["reset", "-q", "--hard", base], false, None);
+fn os_err(e: &std::io::Error, p: &Path) -> MvError {
+    MvError::Os(crate::core::jsonutil::oserror(e, p))
+}
+
+type Originals = Vec<(String, Option<Vec<u8>>)>;
+
+/// `_restore_base`: undo a failed `execute` without touching concurrent work.
+fn restore_base(root: &Path, plan: &Plan, originals: &Originals, index_tree: &str) -> Result<(), MvError> {
+    if gitcmd::head_commit(root) != plan.base_revision {
+        return Err(MvError::new(
+            4,
+            "HEAD changed during move; refusing to overwrite concurrent changes",
+            None,
+        ));
     }
-    for rel in created {
-        let p = root.join(rel);
-        if p.is_file() && !matches!(gitcmd::blob_oid_head(root, rel), Ok(Some(_))) {
-            let _ = std::fs::remove_file(&p);
+    for m in plan.moves.iter().rev() {
+        let (src, dst) = (root.join(pyval::str_(&m["from"])), root.join(pyval::str_(&m["to"])));
+        if dst.exists() && !src.exists() {
+            if let Some(parent) = src.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| os_err(&e, parent))?;
+            }
+            std::fs::rename(&dst, &src).map_err(|e| {
+                MvError::Os(format!(
+                    "[Errno {}] {}: '{}' -> '{}'",
+                    e.raw_os_error().unwrap_or(0),
+                    crate::core::owned_lock::strerror(&e),
+                    dst.display(),
+                    src.display()
+                ))
+            })?;
         }
     }
-    prune_empty_dirs(root, created.iter().map(|c| dirname(c).to_string()));
+    for (rel, original) in originals {
+        let p = root.join(rel);
+        match original {
+            None => match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(os_err(&e, &p)),
+                _ => {}
+            },
+            Some(bytes) => std::fs::write(&p, bytes).map_err(|e| os_err(&e, &p))?,
+        }
+    }
+    gitcmd::git(
+        root,
+        &["restore", "--staged", &format!("--source={index_tree}"), "--", "."],
+        true,
+        None,
+    )?;
+    let dirs = plan
+        .mapping
+        .values()
+        .map(|v| dirname(v).to_string())
+        .chain(originals.iter().map(|(rel, _)| dirname(rel).to_string()));
+    prune_empty_dirs(root, dirs);
+    Ok(())
 }
 
 /// Keyword options of Python's `execute`.
@@ -891,8 +1150,7 @@ pub fn execute(
     red: &Redirects,
     o: &ExecOpts,
 ) -> Result<Option<String>, MvError> {
-    let base = plan.base_revision.clone();
-    if plan.redirect_appended && has_symlink_component(root, &[redirects::REDIRECTS_FILE]) {
+    if has_symlink_component(root, &[redirects::REDIRECTS_FILE]) {
         return Err(MvError::new(
             3,
             format!("{} crosses a symlink", redirects::REDIRECTS_FILE),
@@ -901,31 +1159,35 @@ pub fn execute(
     }
     let to_of = |m: &Obj| pyval::str_(&m["to"]);
     let from_of = |m: &Obj| pyval::str_(&m["from"]);
-    let mut created: Vec<String> = plan.moves.iter().map(to_of).collect();
-    created.extend(
-        plan.rewrites
-            .items
-            .iter()
-            .filter(|(p, _)| !root.join(p).exists())
-            .map(|(p, _)| p.clone()),
-    );
-    if plan.redirect_appended && !root.join(redirects::REDIRECTS_FILE).exists() {
-        created.push(redirects::REDIRECTS_FILE.to_string());
+    // A migration can already have staged a registry or an earlier move.
+    let index_tree = gitcmd::out(root, &["write-tree"], true)?;
+    let reverse: HashMap<&String, &String> = plan.mapping.items.iter().map(|(s, d)| (d, s)).collect();
+    let mut touched: Vec<String> = plan.rewrites.items.iter().map(|(p, _)| p.clone()).collect();
+    touched.push(redirects::REDIRECTS_FILE.to_string());
+    touched.sort();
+    touched.dedup();
+    let mut originals: Originals = Vec::new();
+    for path in &touched {
+        let rel = reverse.get(path).map(|s| s.to_string()).unwrap_or_else(|| path.clone());
+        let p = root.join(&rel);
+        let original = if p.exists() {
+            Some(std::fs::read(&p).map_err(|e| os_err(&e, &p))?)
+        } else {
+            None
+        };
+        match originals.iter_mut().find(|(r, _)| *r == rel) {
+            Some(slot) => slot.1 = original,
+            None => originals.push((rel, original)),
+        }
     }
-    let pre_code = if o.validate {
-        compile_exit(root, o.fleet_policy, o.now).0
-    } else {
-        0
-    };
     let res = (|| -> Result<Option<String>, MvError> {
         for m in &plan.moves {
             let (from, to) = (from_of(m), to_of(m));
             let dest = root.join(&to);
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| MvError::Other(crate::core::jsonutil::oserror(&e, parent)))?;
+                std::fs::create_dir_all(parent).map_err(|e| os_err(&e, parent))?;
             }
-            gitcmd::git(root, &["mv", "-k", "--", &from, &to], true, None)?;
+            gitcmd::git(root, &["mv", "--", &from, &to], true, None)?;
             if !dest.exists() {
                 return Err(MvError::new(4, format!("git mv failed for {from}"), None));
             }
@@ -933,20 +1195,12 @@ pub fn execute(
         prune_empty_dirs(root, plan.moves.iter().map(|m| dirname(&from_of(m)).to_string()));
         for (page, text) in &plan.rewrites.items {
             let p = root.join(page);
-            std::fs::write(&p, text).map_err(|e| MvError::Other(crate::core::jsonutil::oserror(&e, &p)))?;
+            std::fs::write(&p, text).map_err(|e| os_err(&e, &p))?;
         }
-        let mut staged: Vec<String> = plan.rewrites.items.iter().map(|(p, _)| p.clone()).collect();
-        if plan.redirect_appended {
-            redirects::save(root, red).map_err(|e| MvError::new(4, e.to_string(), Some("REDIRECT-MALFORMED")))?;
-            staged.push(redirects::REDIRECTS_FILE.to_string());
-        }
-        staged.sort();
-        staged.dedup();
-        if !staged.is_empty() {
-            let mut args: Vec<&str> = vec!["add", "--"];
-            args.extend(staged.iter().map(String::as_str));
-            gitcmd::git(root, &args, true, None)?;
-        }
+        redirects::save(root, red).map_err(|e| MvError::new(4, e.to_string(), Some("REDIRECT-MALFORMED")))?;
+        let mut args: Vec<&str> = vec!["add", "--"];
+        args.extend(touched.iter().map(String::as_str));
+        gitcmd::git(root, &args, true, None)?;
         for m in &plan.moves {
             if m.get("raw") == Some(&Value::Bool(true))
                 && let Some(Value::String(oid)) = m.get("blob_oid")
@@ -964,7 +1218,18 @@ pub fn execute(
         }
         if o.validate {
             let (code, critical) = compile_exit(root, o.fleet_policy, o.now);
-            if code == 2 || code > pre_code.max(0) {
+            if code != 0 {
+                let unresolved = critical.iter().any(|f| {
+                    let v = f.get("code").or_else(|| f.get("id"));
+                    v == Some(&json!("JDEX-LINK-UNRESOLVED"))
+                });
+                if unresolved {
+                    return Err(MvError::new(
+                        3,
+                        "unresolved migration reference",
+                        Some("JDEX-LINK-UNRESOLVED"),
+                    ));
+                }
                 let mut detail = critical
                     .iter()
                     .take(3)
@@ -994,7 +1259,7 @@ pub fn execute(
         Ok(gitcmd::head_commit(root))
     })();
     if res.is_err() {
-        restore_base(root, base.as_deref(), &created);
+        restore_base(root, plan, &originals, &index_tree)?;
     }
     res
 }
@@ -1050,7 +1315,14 @@ pub fn run_args(a: &Args, root: Option<&str>, as_json: bool) -> i32 {
             emit(&payload, as_json);
             code
         }
-        Err(MvError::Git(msg)) => {
+        Err(MvError::Policy(msg)) => {
+            let mut p = Obj::new();
+            p.insert("ok".into(), json!(false));
+            p.insert("error".into(), json!(msg));
+            emit(&p, as_json);
+            2
+        }
+        Err(MvError::Git(msg) | MvError::Os(msg)) => {
             payload.insert("ok".into(), json!(false));
             payload.insert("error".into(), json!(msg));
             payload.insert("exit".into(), json!(4));
@@ -1099,7 +1371,7 @@ fn run_inner(
                 return Err(MvError::new(5, "store writer lock is busy", None));
             }
             Err(e) => {
-                return Err(MvError::Other(crate::core::jsonutil::oserror(
+                return Err(MvError::Os(crate::core::jsonutil::oserror(
                     &e,
                     &r.join(crate::core::schema_upgrade::LOCK_NAME),
                 )));
@@ -1128,10 +1400,7 @@ fn run_inner(
                 .collect(),
         ),
     );
-    payload.insert(
-        "redirects_appended".into(),
-        json!(if plan.redirect_appended { 1 } else { 0 }),
-    );
+    payload.insert("redirects_appended".into(), json!(1));
     payload.insert("redirects_flattened".into(), json!(plan.redirects_flattened));
     payload.insert("unresolved".into(), Value::Array(plan.unresolved.clone()));
     payload.insert("commit".into(), Value::Null);
@@ -1239,11 +1508,35 @@ mod tests {
         };
         let files: HashSet<String> = ["a/x.md", "a/y.md"].iter().map(|s| s.to_string()).collect();
         let text = "---\nrelates_to:\n  - path: a/x.md\n    rel: r\n  - {path: 'a/x.md#h'}\n---\nSee [x](x.md) and [z](<x.md>).\n\n[ref]: x.md\n";
-        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &mapf, &files);
+        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &mapf, &files, "2.0");
         assert_eq!(
             out,
             "---\nrelates_to:\n  - path: b/x.md\n    rel: r\n  - {path: 'b/x.md#h'}\n---\nSee [x](../b/x.md) and [z](<../b/x.md>).\n\n[ref]: ../b/x.md\n"
         );
         assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn rewrites_skip_code_and_follow_absolute_and_wikilinks() {
+        let mut mapping = OrderedMap::default();
+        mapping.insert("a/x.md".into(), "b/x.md".into());
+        let mapf = Mapper {
+            mapping: &mapping,
+            src: "a/x.md",
+            dst: "b/x.md",
+        };
+        let files: HashSet<String> = ["a/x.md", "a/y.md"].iter().map(|s| s.to_string()).collect();
+        let text = "See [x](/a/x.md#h) and `[c](x.md)` and [[x.md|X]] and [[ x.md ]].\n\n```\n[f](x.md)\n```\n[s](x%20y.md) [q](x.md)\n";
+        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &mapf, &files, "2.0");
+        assert_eq!(
+            out,
+            "See [x](/b/x.md#h) and `[c](x.md)` and [[../b/x.md|X]] and [[ ../b/x.md ]].\n\n```\n[f](x.md)\n```\n[s](x%20y.md) [q](../b/x.md)\n"
+        );
+        assert_eq!(n, 4);
+        let legacy = "---\ntitle: a: b\nrelates_to:\n  - path: a/x.md\n---\nbody\n";
+        let (out, n) = rewrite_text(legacy, "a/y.md", "a/y.md", &mapf, &files, "1.0");
+        assert_eq!(out, "---\ntitle: a: b\nrelates_to:\n  - path: b/x.md\n---\nbody\n");
+        assert_eq!(n, 1);
+        assert_eq!(rewrite_text(legacy, "a/y.md", "a/y.md", &mapf, &files, "2.0").1, 0);
     }
 }

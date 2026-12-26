@@ -100,6 +100,8 @@ impl From<MvError> for E {
     fn from(e: MvError) -> E {
         match e {
             MvError::Git(m) => E::Git(m),
+            MvError::Os(m) => E::Os(m),
+            MvError::Policy(m) => E::Policy(m),
             MvError::Other(m) => E::Other(m),
             e => E::Mv(e),
         }

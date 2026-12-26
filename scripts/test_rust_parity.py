@@ -339,6 +339,57 @@ def setup_git_store(ws: Path) -> dict[str, str]:
     return {}
 
 
+MV_LINKS_BODY = (
+    "Links: [abs](/notes/alpha.md#top), [rel](alpha.md), <https://example.org/x>, [[alpha.md|Alpha]], [[ alpha.md ]].\n"
+    "Code `[skip](alpha.md)` and ``[skip2](alpha.md)`` stay put; [space](<my page.md>) and [enc](my%20page.md).\n\n"
+    "```\n[fenced](alpha.md)\n```\n\n[ref]: alpha.md \"Alpha\"\n"
+)
+
+
+def setup_mv_links(ws: Path) -> dict[str, str]:
+    """#84 mv link forms: store-absolute, wikilinks, code spans, payload stems, shared raw, custom staging."""
+    import v015_testlib as lib
+
+    root = lib.make_store(ws, "store", raw=True, commit=False)
+    c = lib.contract(root)
+    c["structure"]["staging_dir"] = "drafts"
+    lib.set_contract(root, c)
+    lib.write(root, "notes/my page.md", lib.page("My page"))
+    lib.write(root, "notes/links.md", lib.page("Links", body=MV_LINKS_BODY))
+    lib.write(root, "other/index.md", "# Other\n\n- [Links](../notes/links.md)\n")
+    lib.write(root, "notes/legacy.md", "---\ntitle: Legacy: page\ntype: memory\ncreated: 2026-12-01\nrelates_to:\n  - path: notes/alpha.md\n---\n" + lib.MEMORY_BODY)
+    shared = lib.synthetic_capture(root, "notes", "shared", b"shared evidence line\n")
+    lib.derived_page(root, "notes/d1.md", shared["envelope"], shared["content_hash"], title="D1")
+    lib.derived_page(root, "other/d2.md", shared["envelope"], shared["content_hash"], title="D2")
+    single = lib.synthetic_capture(root, "notes", "single", b"single evidence line\n")
+    lib.derived_page(root, "notes/d3.md", single["envelope"], single["content_hash"], title="D3")
+    blob = lib.synthetic_capture(root, "notes", "blob", b"", representation="none", payload=b"%PDF-1.4 synthetic\n")
+    lib.write(
+        root,
+        "notes/index.md",
+        "# Notes\n\n- [Alpha](alpha.md)\n- [My page](<my page.md>)\n- [Links](links.md)\n- [Legacy](legacy.md)\n- [D1](d1.md)\n- [D3](d3.md)\n",
+    )
+    lib.write(root, "other/index.md", "# Other\n\n- [D2](d2.md)\n")
+    lib.commit_all(root, "mv link forms")
+    return {"shared": shared["envelope"], "single": single["envelope"], "blob": blob["envelope"], "blob_name": blob["envelope"].rsplit("/", 1)[1]}
+
+
+def setup_mv_plain(ws: Path) -> dict[str, str]:
+    """A compile-clean store whose pages use every link form ``mv`` rewrites."""
+    import v015_testlib as lib
+
+    root = lib.make_store(ws, "store", commit=False)
+    body = "Links: [abs](/notes/alpha.md#top), [rel](alpha.md), [[alpha.md|Alpha]], [[ alpha.md ]], [ext](https://example.org/x).\n\n[ref]: alpha.md \"Alpha\"\n"
+    lib.write(root, "notes/my page.md", lib.page("My page", body=lib.MEMORY_BODY + "See [alpha](alpha.md) and [links](links.md).\n"))
+    lib.write(root, "notes/links.md", lib.page("Links", body=lib.MEMORY_BODY + body))
+    lib.write(root, "notes/legacy.md", "---\ntitle: Legacy: page\ntype: memory\ncreated: 2026-12-01\nrelates_to:\n  - path: notes/alpha.md\n---\n" + lib.MEMORY_BODY)
+    lib.write(root, "other/see.md", lib.page("See", body=lib.MEMORY_BODY + "Up: [links](../notes/links.md), [space](<../notes/my page.md>), [enc](../notes/my%20page.md).\n"))
+    lib.write(root, "other/index.md", "# Other\n\n- [See](see.md)\n")
+    lib.write(root, "notes/index.md", "# Notes\n\n- [Alpha](alpha.md)\n- [My page](<my page.md>)\n- [Links](links.md)\n- [Legacy](legacy.md)\n")
+    lib.commit_all(root, "mv link forms")
+    return {}
+
+
 def setup_contrib(ws: Path) -> dict[str, str]:
     _init(ws, ws / "store", "1.0")
     _copy_fixture("contributions", ws / "contrib")
@@ -399,6 +450,8 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "jdex": setup_jdex,
     "jdex-legacy": setup_jdex_legacy,
     "git-store": setup_git_store,
+    "mv-links": setup_mv_links,
+    "mv-plain": setup_mv_plain,
     "contrib": setup_contrib,
     "contrib-installed": setup_contrib_installed,
     "legacy-source": setup_legacy_source,
@@ -657,6 +710,19 @@ MV = [
     C("mv-jdex-into-id", "mv", "10 Projects/10.11 Alpha/plan.md", "10 Projects/10.12 Beta/plan.md", "--root", S, "--now", NOW, "--no-commit", "--json", setup="jdex"),
     C("mv-missing-source", "mv", "notes/nope.md", "notes/x.md", "--root", S, "--json", setup="git-store"),
     C("mv-bad-reason", "mv", "notes/alpha.md", "x.md", "--reason", "bogus", "--root", S, setup="git-store"),
+    C("mv-bad-now", "mv", "notes/alpha.md", "notes/beta.md", "--root", S, "--now", "yesterday", "--dry-run", "--json", setup="git-store"),
+    C("mv-links-dry-run", "mv", "notes/alpha.md", "archive/alpha.md", "--root", S, "--now", NOW, "--dry-run", "--json", setup="mv-links"),
+    C("mv-links-rollback", "mv", "notes/alpha.md", "archive/alpha.md", "--root", S, "--now", NOW, "--json", setup="mv-links"),
+    C("mv-plain-commit", "mv", "notes/alpha.md", "archive/alpha.md", "--root", S, "--now", NOW, "--json", setup="mv-plain"),
+    C("mv-plain-space-name", "mv", "notes/my page.md", "kb/my page.md", "--root", S, "--now", NOW, "--no-commit", "--json", setup="mv-plain"),
+    C("mv-plain-folder-text", "mv", "notes", "kb/notes", "--root", S, "--now", NOW, setup="mv-plain"),
+    C("mv-links-folder", "mv", "notes", "kb/notes", "--root", S, "--now", NOW, "--no-commit", "--json", setup="mv-links"),
+    C("mv-links-space-name", "mv", "notes/my page.md", "kb/my page.md", "--root", S, "--now", NOW, "--json", setup="mv-links"),
+    C("mv-staging-dir-refused", "mv", "notes/alpha.md", "drafts/alpha.md", "--root", S, "--now", NOW, "--json", setup="mv-links"),
+    C("mv-payload-stem-refused", "mv", "{blob}", "notes/renamed.raw.md", "--root", S, "--now", NOW, "--json", setup="mv-links"),
+    C("mv-payload-travels", "mv", "{blob}", "kb/{blob_name}", "--root", S, "--now", NOW, "--no-commit", "--json", setup="mv-links"),
+    C("mv-shared-raw-refused", "mv", "{shared}", "other/shared.raw.md", "--root", S, "--now", NOW, "--json", setup="mv-links"),
+    C("mv-single-raw-rename", "mv", "{single}", "kb/single.raw.md", "--root", S, "--now", NOW, "--json", setup="mv-links"),
 ]
 
 SCHEMA = [

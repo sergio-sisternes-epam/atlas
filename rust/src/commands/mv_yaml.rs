@@ -250,6 +250,12 @@ fn is_str_tag(handle: &str, suffix: &str) -> bool {
 
 /// `_path_scalars`: scalar `path` values (resolving to `str`) in any mapping.
 pub fn path_scalars(frontmatter: &str) -> Vec<PathNode> {
+    try_path_scalars(frontmatter).unwrap_or_default()
+}
+
+/// `_collect_path_scalars(yaml.compose(frontmatter))`; `None` when PyYAML's
+/// composer would raise.
+pub fn try_path_scalars(frontmatter: &str) -> Option<Vec<PathNode>> {
     let src = Src {
         c: frontmatter.chars().collect(),
     };
@@ -260,7 +266,7 @@ pub fn path_scalars(frontmatter: &str) -> Vec<PathNode> {
     let plain_opts = LoadOpts::default();
     loop {
         let Ok((ev, mark)) = parser.next_token() else {
-            return Vec::new();
+            return None;
         };
         let mut completed: Option<Option<(String, usize, usize)>> = None;
         match ev {
@@ -268,7 +274,7 @@ pub fn path_scalars(frontmatter: &str) -> Vec<PathNode> {
             Event::DocumentStart => {
                 docs += 1;
                 if docs > 1 {
-                    return Vec::new();
+                    return None;
                 }
             }
             Event::MappingStart(..) => {
@@ -341,7 +347,7 @@ pub fn path_scalars(frontmatter: &str) -> Vec<PathNode> {
             }
         }
     }
-    found
+    Some(found)
 }
 
 /// Whether `index` sits inside an open `[` flow sequence on the same line
