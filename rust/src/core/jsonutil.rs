@@ -123,7 +123,7 @@ fn json_has_constant(text: &str, c: &str) -> bool {
             }
         } else if b == b'"' {
             in_str = true;
-        } else if text[i..].starts_with(c) {
+        } else if bytes[i..].starts_with(c.as_bytes()) {
             return true;
         }
         i += 1;
@@ -215,5 +215,17 @@ mod tests {
         assert!(loads_strict(r#"{"a": "NaN"}"#).is_ok());
         let v = loads_strict(r#"{"b": 1.0, "a": [1]}"#).unwrap();
         assert_eq!(crate::pyjson::dumps(&v), r#"{"b": 1.0, "a": [1]}"#);
+    }
+
+    #[test]
+    fn strict_reports_unquoted_multibyte_text_instead_of_panicking() {
+        for text in ["{\"a\": é}", "[1, ü]", "é", "{\"k\": \"v\", ☃: 1}"] {
+            let err = loads_strict(text).unwrap_err().0;
+            assert!(err.starts_with("Expecting "), "{text:?}: {err}");
+        }
+        assert_eq!(
+            loads_strict("{\"é\": NaN}").unwrap_err().0,
+            "non-standard constant 'NaN'"
+        );
     }
 }
