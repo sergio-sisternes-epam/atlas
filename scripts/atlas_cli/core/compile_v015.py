@@ -75,7 +75,8 @@ def link_findings(
     try:
         mounted, inbound = xref.scan_inbound(mesh_root, store_key, strict=migration_check)
         outbound = xref.refs_in(root, store_key, strict=migration_check,
-                                raw_captures=xref.RawCaptures(lambda: [root, *mounted.values()]))
+                                raw_captures=xref.RawCaptures(lambda: [root, *mounted.values()]),
+                                mesh_root=mesh_root)
     except (xref.IncompleteScan, OSError, UnicodeError):
         if migration_check:
             out.append(caps_core.finding("JDEX-LINK-UNRESOLVED", "critical", "",

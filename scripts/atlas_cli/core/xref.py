@@ -234,6 +234,7 @@ def refs_in(
     withhold_restricted: bool = False,
     raw_captures: RawCaptures | None = None,
     strict: bool = False,
+    mesh_root: Path | None = None,
 ) -> list[Ref]:
     """``atlas://`` references in the published pages of one store.
 
@@ -265,6 +266,27 @@ def refs_in(
     except (OSError, RuntimeError, ValueError) as e:
         failed(e)
         return out
+    boundary_root = Path(mesh_root) if mesh_root is not None else base
+    try:
+        _, forbidden = _mesh_roots(boundary_root)
+        live_store = member_root(boundary_root, store_id) or boundary_root
+        forbidden = [
+            Path(os.path.abspath(base / path.relative_to(live_store)))
+            for path in forbidden
+            if path == live_store or path.is_relative_to(live_store)
+        ]
+    except (IncompleteScan, OSError, RuntimeError, ValueError) as e:
+        failed(e)
+        return out
+
+    forbidden = [Path(os.path.abspath(path)) for path in forbidden]
+
+    def is_forbidden(path: Path) -> bool:
+        candidate = Path(os.path.abspath(path))
+        return any(candidate == root or candidate.is_relative_to(root) for root in forbidden)
+
+    if is_forbidden(base):
+        return out
     version = schema_version(schema)
     paths = []
     for folder, dirs, files in os.walk(base, followlinks=False, onerror=failed):
@@ -276,14 +298,19 @@ def refs_in(
             if d not in WALK_SKIPPED
             and not d.startswith(INGEST_WORKSPACE_PREFIX)
             and real / d not in staging
+            and not is_forbidden(directory / d)
             and not (directory / d).is_symlink()
         )
-        paths.extend(directory / f for f in files if f.endswith(".md") and not (directory / f).is_symlink())
+        paths.extend(
+            directory / f
+            for f in files
+            if f.endswith(".md") and not is_forbidden(directory / f) and not (directory / f).is_symlink()
+        )
     if raw_captures is None:
         raw_captures = RawCaptures(lambda: [base, *(m for _, m in members(base))])
     for path in sorted(paths):
         parts = path.relative_to(base).parts
-        if parts and parts[0] in (".git", ".atlas") or path.name.endswith(".raw.md"):
+        if is_forbidden(path) or (parts and parts[0] in (".git", ".atlas")) or path.name.endswith(".raw.md"):
             continue
         try:
             st = os.lstat(path)
