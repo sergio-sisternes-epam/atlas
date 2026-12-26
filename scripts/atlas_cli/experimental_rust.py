@@ -33,10 +33,12 @@ classified:
   (the outermost of the target store, its ``atlas-mesh.json`` project and its
   git work tree), with ``--root``/``--cwd`` rewritten into the copy, absolute
   in-store paths (``mount --target``, ``migrate --into``) and
-  ``ATLAS_INDEX_ROOT`` rebased into it, git discovery stopped at it, and
-  output directories (``--out``, ``--staging``) and the fleet-policy
-  freshness state redirected; the resulting file trees are compared as well
-  as the outputs;
+  ``ATLAS_INDEX_ROOT`` rebased into it, git discovery stopped at it, git
+  hooks (``.git/hooks`` and any ``core.hooksPath``) and ``core.fsmonitor``
+  disabled for the Rust run, and output directories (``--out``,
+  ``--staging``) and the fleet-policy freshness state redirected; the
+  resulting file trees are compared as well as the outputs (a hook that
+  changes what Python commits therefore shows up as a divergence);
 * commands with effects outside any copyable tree (remote pushes, the user's
   credential configuration, including ``auth status``, external admission
   services) or whose isolation cannot be established (for example a symbolic
@@ -594,6 +596,30 @@ def contain_git_env(env: Mapping[str, str], source: Path, copy: Path) -> dict[st
     return out
 
 
+def _sq_quote(value: str) -> str:
+    """Single-quote ``value`` the way git's ``sq_dequote`` reads ``GIT_CONFIG_PARAMETERS``."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def contain_git_programs(env: Mapping[str, str], workdir: Path) -> dict[str, str]:
+    """The Rust run's environment, with repository-configured git programs switched off.
+
+    The copy keeps executable hooks, and ``core.hooksPath`` (repository, user or
+    environment configuration) may name live or absolute hook directories, so a
+    ``git commit`` in the copy would run them a second time. ``core.hooksPath``
+    is pointed at an empty directory and ``core.fsmonitor`` is disabled by
+    entries appended to ``GIT_CONFIG_PARAMETERS``: command-scope configuration
+    outranks every configuration file, and git reads ``GIT_CONFIG_PARAMETERS``
+    after ``GIT_CONFIG_COUNT``, so the appended entries win over inherited ones,
+    which are kept as they are. Python's environment is never changed.
+    """
+    hooks = workdir / "no-hooks"
+    hooks.mkdir(exist_ok=True)
+    ours = " ".join(_sq_quote(f"{key}={value}") for key, value in (("core.hooksPath", str(hooks)), ("core.fsmonitor", "false")))
+    inherited = env.get("GIT_CONFIG_PARAMETERS", "").strip()
+    return {**env, "GIT_CONFIG_PARAMETERS": f"{inherited} {ours}" if inherited else ours}
+
+
 INDEX_ROOT_ENV = "ATLAS_INDEX_ROOT"
 
 
@@ -740,6 +766,8 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
         check = parse_invocation(new_argv)
         if check.command != inv.command or check.params != expected:
             raise NotIsolatable("argv rewrite could not be verified")
+        if rust_env is not None:
+            rust_env = contain_git_programs(rust_env, workdir)
         return Isolation(workdir, source, copy, new_argv, rust_cwd, outs, rust_env)
     except NotIsolatable:
         shutil.rmtree(workdir, ignore_errors=True)

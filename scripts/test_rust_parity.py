@@ -1686,6 +1686,64 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertIn("ATLAS_INDEX_ROOT points outside the isolation root", rep["reason"])
         self.assertEqual(self.engine_calls(), [])
 
+    def test_isolated_rust_git_runs_no_repository_configured_programs(self) -> None:
+        user = self.store()
+        fired = self.tmp / "fired.log"
+        quiet = {
+            **os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e",
+        }
+        quiet = {k: v for k, v in quiet.items() if not k.startswith("GIT_CONFIG_") or k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=quiet)
+        external = self.tmp / "external-hooks"
+        external.mkdir()
+        for hooks, label in ((user / ".git" / "hooks", "default"), (external, "external")):
+            (hooks / "post-commit").write_text(f"#!/bin/sh\necho {label} >> '{fired}'\n", encoding="utf-8")
+            (hooks / "post-commit").chmod(0o755)
+
+        def fires(cwd: Path, env: dict[str, str]) -> list[str]:
+            fired.unlink(missing_ok=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "x"], cwd=cwd, env=env, check=True)
+            subprocess.run(["git", "status", "--porcelain"], cwd=cwd, env=env, check=True, capture_output=True)
+            return fired.read_text(encoding="utf-8").split() if fired.exists() else []
+
+        argv = ["validate", "--root", str(user), "--json"]
+        by_count = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": str(external)}
+        by_params = {"GIT_CONFIG_PARAMETERS": f"'core.hooksPath'='{external}' 'safe.directory'='*'"}
+        for label, repo_config, extra in (
+            ("default", None, {}),
+            ("external", str(external), {}),
+            ("external", None, by_count),
+            ("external", None, by_params),
+        ):
+            config = ["git", "-C", str(user), "config"]
+            subprocess.run([*config, "core.hooksPath", repo_config] if repo_config else [*config, "--unset-all", "core.hooksPath"], env=quiet)
+            env = {**quiet, **extra}
+            before = dict(env)
+            with self.subTest(hooks=label, repo_config=repo_config, env=sorted(extra)):
+                self.assertEqual(fires(user, env), [label])
+                iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env)
+                try:
+                    assert iso.env is not None
+                    self.assertEqual(env, before)
+                    self.assertEqual({k: iso.env.get(k) for k in by_count}, {k: env.get(k) for k in by_count})
+                    self.assertTrue(iso.env["GIT_CONFIG_PARAMETERS"].startswith(env.get("GIT_CONFIG_PARAMETERS", "")))
+                    self.assertEqual(fires(iso.copy, iso.env), [])
+                finally:
+                    shutil.rmtree(iso.workdir)
+        monitor = self.tmp / "fsmonitor"
+        monitor.write_text(f"#!/bin/sh\necho fsmonitor >> '{fired}'\nexit 1\n", encoding="utf-8")
+        monitor.chmod(0o755)
+        subprocess.run(["git", "-C", str(user), "config", "--unset-all", "core.hooksPath"], env=quiet)
+        subprocess.run(["git", "-C", str(user), "config", "core.fsmonitor", str(monitor)], check=True, env=quiet)
+        self.assertIn("fsmonitor", fires(user, quiet))
+        iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, quiet)
+        try:
+            assert iso.env is not None
+            self.assertEqual(fires(iso.copy, iso.env), [])
+        finally:
+            shutil.rmtree(iso.workdir)
+
     def test_parallel_with_real_binary_matches_on_implemented_commands(self) -> None:
         found = binary()
         if found is None:
