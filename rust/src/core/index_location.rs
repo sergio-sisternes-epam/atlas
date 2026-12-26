@@ -462,6 +462,24 @@ pub fn indexes_base(store: &Path) -> Result<PathBuf, IndexLocationError> {
     Ok(resolve(store)?.project_root.join(INDEXES_REL))
 }
 
+/// `external_project_root(store)`: new derived artifacts cannot use an
+/// in-store standalone index root.
+pub fn external_project_root(store: &Path) -> Result<PathBuf, IndexLocationError> {
+    let loc = resolve(store)?;
+    let mut project = resolve_path(&loc.project_root);
+    if project == loc.store {
+        project = loc
+            .store
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| loc.store.clone());
+    }
+    if project.starts_with(&loc.store) {
+        return Err(IndexLocationError::new("project root must be outside the store"));
+    }
+    Ok(project)
+}
+
 /// Lexical `PurePath.relative_to` returning the parts.
 fn rel_parts(path: &Path, anchor: &Path) -> Option<Vec<String>> {
     let rest = path.strip_prefix(anchor).ok()?;

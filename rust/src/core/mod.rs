@@ -5,6 +5,7 @@ pub mod authstore;
 pub mod capabilities;
 pub mod claimtext;
 pub mod compile_v015;
+pub mod deployment;
 pub mod driver_overlay;
 pub mod drivers;
 pub mod eligibility;

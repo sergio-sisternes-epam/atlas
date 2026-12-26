@@ -8,6 +8,8 @@ pub const SCHEMA_NAME: &str = "SCHEMA.json";
 pub const CONTRACT_NAME: &str = "CONTRACT.json";
 pub const CONTRACT_FILENAMES: [&str; 2] = [SCHEMA_NAME, CONTRACT_NAME];
 pub const DEFAULT_STAGING: &str = "staging";
+/// `atlas ingest` private workspaces (unpublished bundles); never store content.
+pub const INGEST_WORKSPACE_PREFIX: &str = ".atlas-ingest-";
 pub const RESERVED: [&str; 2] = ["index.md", "log.md"];
 pub const SKIP_DIRS: [&str; 7] = [
     "staging",
