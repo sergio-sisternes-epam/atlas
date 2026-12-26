@@ -331,6 +331,53 @@ def setup_jdex_legacy(ws: Path) -> dict[str, str]:
     return {}
 
 
+def _migration_atlas(ws: Path, *args: str) -> dict[str, Any]:
+    proc = subprocess.run([sys.executable, str(ATLAS), *args, "--root", str(ws / "store"), "--now", NOW, "--json"],
+                          capture_output=True, text=True, env=run_env(ws), cwd=ws, timeout=RUN_TIMEOUT)
+    data = json.loads(proc.stdout)
+    if proc.returncode != 0 or not data.get("ok"):
+        raise AssertionError(f"fixture step atlas {' '.join(args)} exited {proc.returncode}: {proc.stdout}{proc.stderr}")
+    return data
+
+
+def setup_jdex_migration(ws: Path) -> dict[str, str]:
+    """#84 coordinated JDex migration: a pinned checker, an origin remote and a plan ready for --apply."""
+    import v015_testlib as lib
+
+    lib.configure_checker(ws / "home" / ".config")
+    root = lib.make_store(ws, "store")
+    lib.write(root, "inbox-item.md", lib.page("Loose", body="A loose page that the steward could not place yet in tests.\n"))
+    lib.write(root, "index.md", "# Store\n\n- [Notes](notes/index.md)\n- [Loose](inbox-item.md)\n")
+    lib.commit_all(root, "legacy layout")
+    (ws / "draft-jdex.md").write_text(lib.registry_text(closed=False), encoding="utf-8")
+    (ws / "mapping.jsonl").write_text(
+        json.dumps({"src": "notes", "id": "10.11", "legacy": True}) + "\n" + json.dumps({"src": "inbox-item.md", "inbox": "10"}) + "\n",
+        encoding="utf-8",
+    )
+    bare = ws / "remote" / "store.git"
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    env = run_env(ws)
+    _git(ws, "init", "-q", "--bare", "--initial-branch=atlas", str(bare), env=env)
+    _git(root, "remote", "add", "origin", str(bare), env=env)
+    _git(root, "push", "-q", "origin", "atlas", env=env)
+    plan = _migration_atlas(ws, "jdex", "migrate", "--dry-run", "--jdex", str(ws / "draft-jdex.md"), "--mapping", str(ws / "mapping.jsonl"), "--out", str(ws / "plans"))
+    shutil.move(plan["plan_path"], ws / "plan.json")
+    shutil.rmtree(ws / "plans")
+    return {"mid": plan["migration_id"]}
+
+
+def setup_jdex_migration_applied(ws: Path) -> dict[str, str]:
+    found = setup_jdex_migration(ws)
+    _migration_atlas(ws, "jdex", "migrate", "--apply", str(ws / "plan.json"), "--approved-by", "steward")
+    return found
+
+
+def setup_jdex_migration_published(ws: Path) -> dict[str, str]:
+    found = setup_jdex_migration_applied(ws)
+    _migration_atlas(ws, "jdex", "migrate", "--publish", found["mid"])
+    return found
+
+
 def setup_git_store(ws: Path) -> dict[str, str]:
     """A committed (non-raw) v0.15.0 store for ``mv``."""
     import v015_testlib as lib
@@ -450,6 +497,9 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "jdex": setup_jdex,
     "jdex-legacy": setup_jdex_legacy,
     "git-store": setup_git_store,
+    "jdex-migration": setup_jdex_migration,
+    "jdex-migration-applied": setup_jdex_migration_applied,
+    "jdex-migration-published": setup_jdex_migration_published,
     "mv-links": setup_mv_links,
     "mv-plain": setup_mv_plain,
     "contrib": setup_contrib,
@@ -700,6 +750,33 @@ JDEX = [
     C("jdex-archive-no-commit", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--no-commit", "--json", setup="jdex"),
     C("jdex-archive-commit", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--json", setup="jdex"),
     C("jdex-verify-unknown", "jdex", "verify", "01JUNKNOWNRECEIPT0000000000", "--root", S, "--json", setup="jdex"),
+    C("jdex-archive-close-no-commit", "jdex", "archive", "--close", "10.11", "--root", S, "--now", NOW, "--no-commit", "--json", setup="jdex"),
+    C("jdex-migrate-plan-checked", "jdex", "migrate", "--dry-run", "--root", S, "--jdex", "{ws}/draft-jdex.md", "--mapping", "{ws}/mapping.jsonl", "--out", "{ws}/plans", "--now", NOW, "--json", setup="jdex-migration"),
+    C("jdex-migrate-plan-local-only-text", "jdex", "migrate", "--dry-run", "--local-only", "--root", S, "--jdex", "{ws}/draft-jdex.md", "--mapping", "{ws}/mapping.jsonl", "--out", "{ws}/plans", "--now", NOW, setup="jdex-migration"),
+    C("jdex-migrate-plan-out-inside-store", "jdex", "migrate", "--dry-run", "--root", S, "--jdex", "{ws}/draft-jdex.md", "--mapping", "{ws}/mapping.jsonl", "--out", "{store}/plans", "--now", NOW, "--json", setup="jdex-migration"),
+    C("jdex-migrate-apply", "jdex", "migrate", "--apply", "{ws}/plan.json", "--approved-by", "steward", "--root", S, "--now", NOW, "--json", setup="jdex-migration"),
+    C("jdex-migrate-apply-text", "jdex", "migrate", "--apply", "{ws}/plan.json", "--approved-by", "steward", "--root", S, "--now", NOW, setup="jdex-migration"),
+    C("jdex-migrate-apply-local-only", "jdex", "migrate", "--apply", "{ws}/plan.json", "--approved-by", "steward", "--local-only", "--staging", "{ws}/staging", "--root", S, "--now", NOW, "--json", setup="jdex-migration"),
+    C("jdex-migrate-apply-staging-inside", "jdex", "migrate", "--apply", "{ws}/plan.json", "--approved-by", "steward", "--staging", "{store}/tmp", "--root", S, "--now", NOW, "--json", setup="jdex-migration"),
+    C("jdex-migrate-apply-no-approver", "jdex", "migrate", "--apply", "{ws}/plan.json", "--root", S, "--now", NOW, "--json", setup="jdex-migration"),
+    C("jdex-migrate-apply-resume", "jdex", "migrate", "--apply", "{ws}/plan.json", "--approved-by", "steward", "--root", S, "--now", NOW, "--json", setup="jdex-migration-applied"),
+    C("jdex-migrate-publish", "jdex", "migrate", "--publish", "{mid}", "--root", S, "--now", NOW, "--json", setup="jdex-migration-applied"),
+    C("jdex-migrate-publish-local-only", "jdex", "migrate", "--publish", "{mid}", "--local-only", "--root", S, "--now", NOW, "--json", setup="jdex-migration-applied"),
+    C("jdex-migrate-rollback-staged-dry-run", "jdex", "migrate", "--rollback", "{mid}", "--dry-run", "--root", S, "--now", NOW, "--json", setup="jdex-migration-applied"),
+    C("jdex-migrate-rollback-staged", "jdex", "migrate", "--rollback", "{mid}", "--root", S, "--now", NOW, "--json", setup="jdex-migration-applied"),
+    C("jdex-migrate-rollback-staged-local-only", "jdex", "migrate", "--rollback", "{mid}", "--local-only", "--root", S, "--now", NOW, "--json", setup="jdex-migration-applied"),
+    C("jdex-verify-staged", "jdex", "verify", "{mid}", "--root", S, "--json", setup="jdex-migration-applied"),
+    C("jdex-verify-published", "jdex", "verify", "{mid}", "--root", S, "--json", setup="jdex-migration-published"),
+    C("jdex-verify-published-text", "jdex", "verify", "{mid}", "--root", S, setup="jdex-migration-published"),
+    C("jdex-migrate-publish-again", "jdex", "migrate", "--publish", "{mid}", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("jdex-migrate-rollback-published-dry-run", "jdex", "migrate", "--rollback", "{mid}", "--dry-run", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("jdex-migrate-rollback-published", "jdex", "migrate", "--rollback", "{mid}", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("jdex-compliance-published", "jdex", "compliance", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("jdex-compliance-published-attest", "jdex", "compliance", "--root", S, "--now", NOW, "--attest", "--json", setup="jdex-migration-published"),
+    C("jdex-check-published", "jdex", "check", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("jdex-archive-close-migrated", "jdex", "archive", "--close", "10.12", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("jdex-archive-move-migrated", "jdex", "archive", "10 Projects/10.11 Alpha/alpha.md", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
+    C("mv-jdex-migrated-page", "mv", "10 Projects/10.11 Alpha/alpha.md", "10 Projects/10.11 Alpha/alpha-renamed.md", "--root", S, "--now", NOW, "--json", setup="jdex-migration-published"),
 ]
 
 MV = [
