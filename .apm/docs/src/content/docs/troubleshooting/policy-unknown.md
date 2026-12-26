@@ -49,8 +49,20 @@ readable and classifies the store as managed.
 
 ```bash
 atlas compile --root "$store" --dry-run --json | jq '.policy'
-atlas jdex compliance --root "$store" --json
+rc=0
+report="$(atlas jdex compliance --root "$store" --json)" || rc=$?
+printf '%s\n' "$report"
+case "$rc" in
+  0) ;;
+  2)
+    test -n "$report" || exit "$rc"
+    jq -e '.findings == ["JDEX-POLICY-UNKNOWN"]' <<<"$report" >/dev/null || exit "$rc" ;;
+  *) exit "$rc" ;;
+esac
 ```
+
+This diagnostic block lets you continue investigating exit `2` only for
+`JDEX-POLICY-UNKNOWN` alone. The store still fails compliance.
 
 The compile `policy` block shows:
 

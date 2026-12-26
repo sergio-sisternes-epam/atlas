@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveUrl } from './check-links.mjs';
 import { scan } from './check-sanitise.mjs';
+import { SITE_DIR } from './lib.mjs';
 import { checkManifest, readManifest } from './versions.mjs';
 import {
+	DEFAULTS,
+	SITE_ORIGIN,
 	isCrossVersionRoot,
 	rebaseHref,
 	rebaseLinksHastPlugin,
@@ -18,6 +25,49 @@ test('relative and anchored links resolve against the page URL', () => {
 		hash: 'exit-codes',
 	});
 	assert.deepEqual(resolveUrl('#top', '/atlas/'), { path: '/atlas/', hash: 'top' });
+});
+
+test('dist checks same-origin pages, assets and fragments but skips other origins and version roots', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'atlas-docs-links-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const files = [
+		'scripts/check-links.mjs', 'scripts/lib.mjs', 'scripts/versions.mjs',
+		'src/lib/versioning.mjs', 'public/versions.json',
+	];
+	for (const file of files) {
+		cpSync(join(SITE_DIR, file), join(dir, file));
+	}
+	mkdirSync(join(dir, 'dist'));
+	writeFileSync(join(dir, 'dist/icon.svg'), '<svg/>');
+	const check = (html, env = {}) => {
+		writeFileSync(join(dir, 'dist/index.html'), html);
+		return spawnSync(process.execPath, ['scripts/check-links.mjs'], {
+			cwd: dir, encoding: 'utf8', env: { ...process.env, ...DEFAULTS, ...env },
+		});
+	};
+	const host = new URL(SITE_ORIGIN).host;
+	const broken = check(`
+		<a href="${SITE_ORIGIN}/atlas/missing/">Missing</a>
+		<img src="//${host}/atlas/missing.svg">
+		<a href="${SITE_ORIGIN}/atlas/#absent">Missing anchor</a>
+		<a href="//${host}/outside/">Outside the base</a>`);
+	assert.equal(broken.status, 1, broken.stderr);
+	assert.match(broken.stderr, /\/atlas\/missing\/ does not exist/);
+	assert.match(broken.stderr, /\/atlas\/missing\.svg does not exist/);
+	assert.match(broken.stderr, /#absent is not an id/);
+	assert.match(broken.stderr, /leaves the site base/);
+
+	const snapshot = check(`
+		<a id="top" href="//${host}/atlas/v0.14/#top">Top</a>
+		<img src="${SITE_ORIGIN}/atlas/v0.14/icon.svg">
+		<a href="${SITE_ORIGIN}/atlas/">Latest</a>
+		<a href="https://${host}:8443/missing/">Other port</a>
+		<a href="http://${host}/missing/">Other scheme</a>
+		<a href="//example.org/">External</a>
+		<a href="mailto:docs@example.org">Email</a>`,
+		{ DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' });
+	assert.equal(snapshot.status, 0, snapshot.stderr);
+	assert.match(snapshot.stdout, /2 internal links and assets/);
 });
 
 test('sanitiser flags secrets and real addresses but not versions or examples', () => {

@@ -21,23 +21,42 @@ The plan records the Git tip and the sha256 of every file each task touches. Com
 
 In `path` mode (the default), in `full` mode and in `custom` mode without `--since-hours`, uncommitted pages are **not** left out: an uncommitted edit to a parent page is used as evidence and can be quoted into a new gist. Only `incremental` mode, and `custom` mode with `--since-hours`, leave uncommitted parents out of fill. A clean tree is the only way to be sure that every fill quotes reviewed text.
 
-From the project root:
+Run the blocks in the same Bash shell, starting at the project root. The `review` function prints the command's JSON and uses `jq` to check a non-zero result. It lets the walkthrough continue only for the specified exit code **and** finding. A refusal, an unexpected finding or a missing report still stops the shell.
 
 ```bash
 set -euo pipefail
 store="$(atlas resolve github.com/example-org/example-atlas)"
 test -n "$store"
 cd "$store"
-test -z "$(git status --porcelain)"
-atlas compile --root . --dry-run
+changes="$(git status --porcelain)"
+test -z "$changes"
+
+review() {
+  local expected=$1 filter=$2 result rc=0
+  shift 2
+  result="$("$@")" || rc=$?
+  printf '%s\n' "$result"
+  case "$rc" in
+    0) ;;
+    "$expected")
+      test -n "$result" || return "$rc"
+      jq -e "$filter" <<<"$result" >/dev/null || return "$rc" ;;
+    *) return "$rc" ;;
+  esac
+}
+
+review 2 '[.critical[] | [.id, .path]] == [["stale_upper_page", "retries/backoff.gist.md"]]' \
+  atlas compile --root . --dry-run --json
 ```
+
+This store starts with one critical finding: the stale description on `backoff.gist.md` (compile exit 2). Review the report before planning. A clean compile exits 0; blocking warnings alone (exit 1) or any other critical findings need attention first.
 
 The examples below run inside the store and write the plan to `../optimise-out`. `--out-dir` only has to be outside the store root. If the store is mounted inside a project, `../optimise-out` is inside that project's work tree; pick a directory outside every repository instead, and use the same path in the `apply` step.
 
 ## Step 2: Plan (dry run)
 
 ```bash
-python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" plan \
+review 1 '.counts.tasks > 0' python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" plan \
   --root . --target retries --out-dir ../optimise-out
 ```
 
@@ -87,7 +106,7 @@ Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs 
 
 `helper 0.14.2` is the helper's package version. `0.13.0` is the contract's base stamp, written by `atlas init`.
 
-Plan exits 0 when there are no tasks, 1 when tasks are listed, and 2 when refused.
+Plan exits 0 when there are no tasks (skip review and apply), 1 when tasks are listed, and 2 when refused.
 
 ### What the plan reads
 
@@ -206,7 +225,7 @@ Excerpt of `plan.json`: the evidence behind the gist fill (`hashes`, `sources` a
 Apply applies every `auto` task in the plan, plus the tasks you name. In this run, confirming two tasks also applied the `auto` stale-description fix:
 
 ```bash
-python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" apply \
+review 1 '.residual_counts.tasks > 0' python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" apply \
   --root . --target retries --plan ../optimise-out/plan.json \
   --confirm missing-gist-fill:retries/jitter.memory.md \
   --confirm gist-body-enrich:retries/ceiling.gist.md
@@ -258,18 +277,23 @@ Apply follows these rules:
 
 ## Step 5: Verify, then re-plan
 
-A successful apply does not mean the store compiles. Always finish with a compile:
+A successful apply does not mean the store compiles. This apply left two tasks (exit 1). Compile again to see what still needs repair:
 
 ```bash
-atlas compile --root . --dry-run
+review 2 '[.critical[] | [.id, .path]] == [["schema_folder", "retries/jitter.gist.md"]]' \
+  atlas compile --root . --dry-run --json
 ```
 
-One fill can create the next task. Here the new gist was not yet listed by the folder schema:
+One fill can create the next task. Here compile exited 2 because the folder schema did not yet list the new gist. Excerpt:
 
-```text
-CRITICAL (1):
-  [schema_folder] retries/jitter.gist.md: gist retries/jitter.gist.md is not listed by any same-folder type=schema page via relates_to kind=related
-FAIL — critical issues present
+```json
+{
+  "critical": [{
+    "id": "schema_folder",
+    "path": "retries/jitter.gist.md",
+    "msg": "gist retries/jitter.gist.md is not listed by any same-folder type=schema page via relates_to kind=related"
+  }]
+}
 ```
 
 Plan again into a fresh out-dir (for example `../optimise-out-2`). This time the plan lists an `auto` task:
@@ -279,7 +303,11 @@ Plan again into a fresh out-dir (for example `../optimise-out-2`). This time the
   - add retries/jitter.gist.md to relates_to (kind related) of the only folder schema retries/retries.schema.md
 ```
 
-Apply that plan (no `--confirm` is needed for `auto`) and compile again:
+Review and apply that plan using the new out-dir and the task IDs from the new plan. No `--confirm` is needed for `auto`. Once the repairs are complete, run the final compile **without** `review`: it must exit 0.
+
+```bash
+atlas compile --root . --dry-run
+```
 
 ```text
 ok — informational findings only

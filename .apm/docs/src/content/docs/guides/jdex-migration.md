@@ -65,18 +65,35 @@ WORK="$(mktemp -d)"
 
 ## Step 1: Assess
 
+Use `jq` to distinguish a store that needs migration from a failed
+assessment. Only the two migration findings below are expected here. The
+checks after publication must pass without either finding.
+
 ```bash
-atlas jdex compliance --root "$store"
+rc=0
+assessment="$(atlas jdex compliance --root "$store" --json)" || rc=$?
+printf '%s\n' "$assessment"
+if (( rc != 0 )); then
+  test -n "$assessment" || exit "$rc"
+  jq -e --argjson rc "$rc" '
+    ($rc == 1 and .findings == ["JDEX-MIGRATION-PENDING"]) or
+    ($rc == 2 and .findings == ["JDEX-REQUIRED"])
+  ' <<<"$assessment" >/dev/null || exit "$rc"
+fi
 atlas jdex check --root "$store"
 ```
 
+Excerpt from the unmanaged example:
+
 ```text
-atlas jdex compliance — github.com/example-org/example-atlas (unmanaged): ok
+  "management_classification": "unmanaged",
+  "findings": [],
+  "ok": true
 atlas jdex check — ok
 ```
 
-The label in brackets is the store's `management_classification` from the
-fleet policy: `unknown` when it cannot be established, and `unmanaged` when no
+The store's `management_classification` comes from the fleet policy:
+`unknown` when it cannot be established, and `unmanaged` when no
 policy covers the store. With a policy
 bound, a managed store that has not migrated reports
 `JDEX-MIGRATION-PENDING` (exit 1) before enforcement and `JDEX-REQUIRED`
@@ -164,8 +181,22 @@ already validly placed becomes a triage item with the reason
 ## Step 3: Plan with a dry run
 
 ```bash
-atlas jdex migrate --dry-run --root "$store" \
-  --jdex "$WORK/jdex.md" --mapping "$WORK/mapping.jsonl" --out "$WORK/plans"
+plan_migration() {
+  local summary
+  unset MIGRATION_ID PLAN
+  plan_rc=0
+  summary="$(atlas jdex migrate --dry-run "$@" --root "$store" \
+    --jdex "$WORK/jdex.md" --mapping "$WORK/mapping.jsonl" --out "$WORK/plans")" || plan_rc=$?
+  printf '%s\n' "$summary"
+  case "$plan_rc" in
+    0) ;;
+    1)
+      [[ "$summary" == *"plan_path: $WORK/plans/"* ]] || return "$plan_rc"
+      echo 'Blocked: fix the mapping or registry and repeat the dry run.' >&2 ;;
+    *) return "$plan_rc" ;;
+  esac
+}
+plan_migration
 ```
 
 ```text
@@ -182,13 +213,14 @@ atlas jdex migrate --dry-run — ok
     {"src": "meeting-scratch.md", "to": "10.01", "reason": "owner files it after review"}
 ```
 
-Every dry run mints a new migration ID and writes a new plan, even when the
-plan is blocked. Carry the ID you are about to review through the rest of the
-procedure:
+Every completed dry run mints a new migration ID and writes a new plan, even
+when the plan is blocked. Only carry a successful dry run's ID forward:
 
 ```bash
-MIGRATION_ID="01MAR2MSN3YSBAKSRVNQGB28EZ"   # the migration_id printed above
-PLAN="$WORK/plans/$MIGRATION_ID.plan.json"
+if (( plan_rc == 0 )); then
+  MIGRATION_ID="01MAR2MSN3YSBAKSRVNQGB28EZ"   # the migration_id printed above
+  PLAN="$WORK/plans/$MIGRATION_ID.plan.json"
+fi
 ```
 
 The plan file is created with mode `0600`. It contains the full registry
@@ -451,14 +483,15 @@ Clean up the plan directory when the migration is complete:
 
 Use `--local-only` for a store on the `confidential_local_only` boundary
 (required) or when a steward decides the migration must not contact
-`origin`. Follow Steps 1–4 with `--local-only` added to the dry run, set
-`MIGRATION_ID` and `PLAN` from that dry run's output as in Step 3, then apply
-with the flag again:
+`origin`. Follow Steps 1–4, replacing the call to `plan_migration` in Step 3
+with this call to the same function:
 
 ```bash
-atlas jdex migrate --dry-run --local-only --root "$store" \
-  --jdex "$WORK/jdex.md" --mapping "$WORK/mapping.jsonl" --out "$WORK/plans"
+plan_migration --local-only
 ```
+
+Set `MIGRATION_ID` and `PLAN` from that successful dry run as in Step 3,
+then apply the approved plan with the flag again:
 
 ```bash
 atlas jdex migrate --apply "$PLAN" --local-only --root "$store" --approved-by docs-steward

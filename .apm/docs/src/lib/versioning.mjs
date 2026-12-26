@@ -5,6 +5,7 @@
 // release is a snapshot built from its git tag into /atlas/<version>/, so the
 // Markdown is never duplicated on main. public/versions.json lists them all.
 
+export const SITE_ORIGIN = 'https://sergio-sisternes-epam.github.io';
 /** URL prefix every Atlas docs build lives under. */
 export const SITE_ROOT = '/atlas/';
 
