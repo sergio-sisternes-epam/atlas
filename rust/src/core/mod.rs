@@ -33,6 +33,8 @@ pub mod owned_lock;
 pub mod paths;
 pub mod projection;
 pub mod provenance;
+pub mod pycasefold;
+pub mod pyhtml;
 pub mod pyval;
 pub mod raw;
 pub mod recall;
