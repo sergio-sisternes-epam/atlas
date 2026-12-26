@@ -91,18 +91,14 @@ pub fn checkpoint(workspace: &Path, store: &str, envelope: &str, phase: &str) ->
         Map::new(),
     );
     let doc = json!({"phase": phase, "findings": [Value::Object(staged)]});
-    let tmp = crate::util::mkdtemp_in(workspace, "tmp").map_err(|e| os(&e, workspace))?;
-    let file = tmp.join("manifest");
-    let res = (|| -> Result<(), IngestWsError> {
-        let mut out = std::fs::File::create(&file).map_err(|e| os(&e, &file))?;
-        out.write_all(crate::pyjson::dumps(&doc).as_bytes())
-            .map_err(|e| os(&e, &file))?;
-        out.sync_all().map_err(|e| os(&e, &file))?;
-        let dest = workspace.join("manifest.json");
-        std::fs::rename(&file, &dest).map_err(|e| os(&e, &file))
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    res
+    // tempfile.NamedTemporaryFile(dir=workspace, delete=False): mode 0600, then os.replace.
+    let (mut out, file) = crate::core::meshfile::mkstemp(workspace, "tmp", "").map_err(|e| os(&e, workspace))?;
+    out.write_all(crate::pyjson::dumps(&doc).as_bytes())
+        .map_err(|e| os(&e, &file))?;
+    out.sync_all().map_err(|e| os(&e, &file))?;
+    drop(out);
+    let dest = workspace.join("manifest.json");
+    std::fs::rename(&file, &dest).map_err(|e| os(&e, &file))
 }
 
 /// Per-path `(st_ino, st_mode, st_size, st_ctime_ns)`.
@@ -174,11 +170,11 @@ fn copy_tree(
     links: &mut HashMap<(u64, u64), PathBuf>,
 ) -> Result<(), IngestWsError> {
     std::fs::create_dir_all(dst).map_err(|e| os(&e, dst))?;
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+    // os.scandir order, like shutil.copytree: a refusal leaves the same partial copy.
+    let entries: Vec<PathBuf> = std::fs::read_dir(src)
         .map_err(|e| os(&e, src))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
-    entries.sort();
     for path in entries {
         let name = path.file_name().unwrap_or_default();
         let target = dst.join(name);
