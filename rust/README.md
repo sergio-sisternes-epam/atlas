@@ -117,7 +117,7 @@ release surfaces, then builds:
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-musl` | `ubuntu-latest` | `cargo zigbuild` | `atlas-rs-<version>-x86_64-unknown-linux-musl.tar.gz` |
 | `aarch64-unknown-linux-musl` | `ubuntu-latest` | `cargo zigbuild` | `atlas-rs-<version>-aarch64-unknown-linux-musl.tar.gz` |
-| `aarch64-apple-darwin` | `macos-14` | `cargo build` | `atlas-rs-<version>-aarch64-apple-darwin.tar.gz` |
+| `aarch64-apple-darwin` | `macos-15` | `cargo build` | `atlas-rs-<version>-aarch64-apple-darwin.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `cargo build` | `atlas-rs-<version>-x86_64-pc-windows-msvc.zip` |
 
 The musl builds use `cargo-zigbuild`, with Zig as the C compiler and linker,
