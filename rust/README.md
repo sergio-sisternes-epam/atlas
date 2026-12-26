@@ -11,7 +11,7 @@ The crate version in `Cargo.toml` always equals the package version in
 
 ## Build
 
-You need a Rust toolchain (1.85 or newer, edition 2024). SQLite is compiled
+You need a Rust toolchain (1.89 or newer, edition 2024). SQLite is compiled
 from the bundled sources, so a C compiler is also needed.
 
 ```bash

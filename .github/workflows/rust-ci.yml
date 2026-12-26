@@ -42,6 +42,23 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
+  msrv:
+    name: Rust minimum version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install the rust-version toolchain from Cargo.toml
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' rust/Cargo.toml)"
+          if [ -z "$msrv" ]; then
+            echo "::error title=rust-version missing::rust/Cargo.toml declares no rust-version."
+            exit 1
+          fi
+          rustup toolchain install "$msrv" --profile minimal
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - name: cargo check on the declared minimum
+        run: cargo "+$MSRV" check --manifest-path rust/Cargo.toml --workspace --all-targets --locked
+
   test:
     name: Rust tests
     runs-on: ubuntu-latest

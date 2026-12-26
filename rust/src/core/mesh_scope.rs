@@ -327,12 +327,13 @@ fn unquote(s: &str) -> String {
     let hexval = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hexval(bytes[i + 1]), hexval(bytes[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hexval(bytes[i + 1]), hexval(bytes[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -372,12 +373,12 @@ pub fn parse_node_id(uri: &str, hosts: Option<&BTreeSet<String>>) -> Result<(Str
             "{r} is not a canonical atlas://<host>/<org>/<repo>/<path> node id"
         )));
     }
-    if let Some(h) = hosts {
-        if !is_canonical_host(text, Some(h)) {
-            return Err(MeshScopeError(format!(
-                "{r} is a short form, not a canonical atlas://<host>/<org>/<repo>/<path> node id"
-            )));
-        }
+    if let Some(h) = hosts
+        && !is_canonical_host(text, Some(h))
+    {
+        return Err(MeshScopeError(format!(
+            "{r} is a short form, not a canonical atlas://<host>/<org>/<repo>/<path> node id"
+        )));
     }
     let parsed = parse_pointer(text).map_err(|e| MeshScopeError(format!("{r} is not a canonical node id: {e}")))?;
     let path = clean_in_store(&decode_path(&parsed.in_store));
@@ -1365,10 +1366,10 @@ pub fn build_view(deps: &dyn MeshDeps, mesh: &Mesh) -> Result<Value, MeshScopeEr
                 rec.insert("kind".into(), json!(kind));
                 rec.extend(resolver.classify(member, &target));
                 edges.push(ordered(&rec));
-                if let Some(Value::String(reason)) = rec.get("reason") {
-                    if let Some(c) = counts.iter_mut().find(|(r, _)| r == reason) {
-                        c.1 += 1;
-                    }
+                if let Some(Value::String(reason)) = rec.get("reason")
+                    && let Some(c) = counts.iter_mut().find(|(r, _)| r == reason)
+                {
+                    c.1 += 1;
                 }
                 if rec.get("resolution").and_then(Value::as_str) == Some(RESOLUTION_MESH_PATH)
                     && rec.get("resolved") == Some(&Value::Bool(true))

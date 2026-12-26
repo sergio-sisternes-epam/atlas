@@ -223,10 +223,10 @@ pub fn run_install(m: &Matches) -> i32 {
 
 fn copy2(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst)?;
-    if let Ok(mtime) = std::fs::metadata(src).and_then(|m| m.modified()) {
-        if let Ok(f) = std::fs::File::options().write(true).open(dst) {
-            let _ = f.set_modified(mtime);
-        }
+    if let Ok(mtime) = std::fs::metadata(src).and_then(|m| m.modified())
+        && let Ok(f) = std::fs::File::options().write(true).open(dst)
+    {
+        let _ = f.set_modified(mtime);
     }
     Ok(())
 }
@@ -246,14 +246,14 @@ fn install_locked(
         if !cerrs.is_empty() {
             return Ok(fail(as_json, r, &cerrs.join("; "), Some(cid)));
         }
-        if let Some(ext) = extension_key(cid) {
-            if ov.get(&ext).is_some_and(Value::is_object) {
-                notes.push(format!(
-                    "note: extension slot '{ext}' accepted. While this overlay is installed, \
+        if let Some(ext) = extension_key(cid)
+            && ov.get(&ext).is_some_and(Value::is_object)
+        {
+            notes.push(format!(
+                "note: extension slot '{ext}' accepted. While this overlay is installed, \
                      this SCHEMA 2.0 store needs Atlas >= 0.13.1 to compile. Before using an older \
                      Atlas, reinstall a slot-free overlay or uninstall it (see path schema)."
-                ));
-            }
+            ));
         }
     }
     let dest = overlay_path(r, cid);
@@ -306,10 +306,10 @@ fn install_locked(
         }
         if tmpl_src.is_dir() {
             let tmpl_dst = r.join("templates");
-            if let Err(e) = std::fs::create_dir(&tmpl_dst) {
-                if e.kind() != std::io::ErrorKind::AlreadyExists || !tmpl_dst.is_dir() {
-                    return Err(Crash(oserror(&e, &tmpl_dst)));
-                }
+            if let Err(e) = std::fs::create_dir(&tmpl_dst)
+                && (e.kind() != std::io::ErrorKind::AlreadyExists || !tmpl_dst.is_dir())
+            {
+                return Err(Crash(oserror(&e, &tmpl_dst)));
             }
             for tname in &add {
                 let src_f = tmpl_src.join(format!("{tname}.md"));
@@ -392,15 +392,15 @@ fn uninstall_locked(r: &Path, cid: &str, as_json: bool) -> Result<i32, Crash> {
     }
     let (rec, rec_err) = load_receipt(r, cid);
     let mut notes: Vec<String> = Vec::new();
-    if let Some(rec_err) = &rec_err {
-        if receipt_path(r, cid).is_file() {
-            return Ok(fail(
-                as_json,
-                r,
-                &format!("receipt unreadable; refusing uninstall so files are not silently left: {rec_err}"),
-                Some(cid),
-            ));
-        }
+    if let Some(rec_err) = &rec_err
+        && receipt_path(r, cid).is_file()
+    {
+        return Ok(fail(
+            as_json,
+            r,
+            &format!("receipt unreadable; refusing uninstall so files are not silently left: {rec_err}"),
+            Some(cid),
+        ));
     }
     let rec = match rec {
         Some(rec) => rec,
@@ -490,10 +490,10 @@ fn uninstall_locked(r: &Path, cid: &str, as_json: bool) -> Result<i32, Crash> {
             deleted.push(parts.join("/"));
         }
     }
-    if let Err(e) = std::fs::remove_file(&dest) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(Crash(oserror(&e, &dest)));
-        }
+    if let Err(e) = std::fs::remove_file(&dest)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(Crash(oserror(&e, &dest)));
     }
     deleted.push(format!("{SCHEMA_D}/{cid}.json"));
     let rp = receipt_path(r, cid);

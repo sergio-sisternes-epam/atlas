@@ -217,7 +217,7 @@ gh attestation verify atlas-rs-<version>-x86_64-unknown-linux-musl.tar.gz \
 
 ### Build from source
 
-With a Rust toolchain (1.85 or newer) in a clone of the repository:
+With a Rust toolchain (1.89 or newer) in a clone of the repository:
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --release

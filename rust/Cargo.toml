@@ -8,7 +8,9 @@ name = "atlas-rs"
 # (scripts/release_readiness.py checks this surface).
 version = "0.14.2"
 edition = "2024"
-rust-version = "1.85"
+# The oldest toolchain that builds the locked dependencies (rusqlite 0.44 needs 1.89);
+# rust-ci.yml checks the crate with exactly this version.
+rust-version = "1.89"
 description = "Experimental native Rust port of the Atlas CLI (coexists with the Python CLI)"
 license = "Apache-2.0"
 repository = "https://github.com/sergio-sisternes-epam/atlas"

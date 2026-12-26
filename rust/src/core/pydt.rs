@@ -246,7 +246,7 @@ pub fn b64encode(data: &[u8]) -> String {
 /// `base64.b64decode(text, validate=True)`; `None` on `binascii.Error`.
 pub fn b64decode_strict(text: &str) -> Option<Vec<u8>> {
     let b = text.as_bytes();
-    if b.len() % 4 != 0 {
+    if !b.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(b.len() / 4 * 3);

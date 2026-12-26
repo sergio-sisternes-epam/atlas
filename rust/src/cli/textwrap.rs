@@ -96,17 +96,16 @@ pub fn fill(text: &str, width: usize, initial: &str, subsequent: &str) -> String
                 break;
             }
         }
-        if let Some(c) = ch.last()
+        if let Some(c) = ch.last_mut()
             && clen(c) > w
         {
-            // break_long_words
+            // break_long_words: the chunk's tail stays next in line.
             let space_left = if w < 1 { 1 } else { w - cur_len };
             if cur.is_empty() || space_left > 0 {
-                let c = ch.pop().unwrap();
                 let cs: Vec<char> = c.chars().collect();
                 let take = space_left.min(cs.len());
                 cur.push(cs[..take].iter().collect());
-                ch.push(cs[take..].iter().collect());
+                *c = cs[take..].iter().collect();
             }
         }
         while cur.last().map(|c| c.trim().is_empty()).unwrap_or(false) {

@@ -169,12 +169,11 @@ pub fn run(m: &Matches) -> i32 {
 
 fn copy2(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst)?;
-    if let Ok(meta) = std::fs::metadata(src) {
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(f) = std::fs::File::options().write(true).open(dst) {
-                let _ = f.set_modified(mtime);
-            }
-        }
+    if let Ok(meta) = std::fs::metadata(src)
+        && let Ok(mtime) = meta.modified()
+        && let Ok(f) = std::fs::File::options().write(true).open(dst)
+    {
+        let _ = f.set_modified(mtime);
     }
     Ok(())
 }
@@ -197,17 +196,18 @@ fn init_locked(r: &Path, version: &str, force: bool, as_json: bool) -> i32 {
     if let Err(e) = std::fs::write(&contract_path, pyjson::dumps2(&schema) + "\n") {
         return crash(oserror(&e, &contract_path));
     }
-    if force && schema_path.is_file() {
-        if let Err(e) = std::fs::remove_file(&schema_path) {
-            return crash(oserror(&e, &schema_path));
-        }
+    if force
+        && schema_path.is_file()
+        && let Err(e) = std::fs::remove_file(&schema_path)
+    {
+        return crash(oserror(&e, &schema_path));
     }
     let tmpl_src = skill_root().join("references").join("templates");
     let tmpl_dst = r.join("templates");
-    if let Err(e) = std::fs::create_dir(&tmpl_dst) {
-        if e.kind() != std::io::ErrorKind::AlreadyExists || !tmpl_dst.is_dir() {
-            return crash(oserror(&e, &tmpl_dst));
-        }
+    if let Err(e) = std::fs::create_dir(&tmpl_dst)
+        && (e.kind() != std::io::ErrorKind::AlreadyExists || !tmpl_dst.is_dir())
+    {
+        return crash(oserror(&e, &tmpl_dst));
     }
     let mut copied: Vec<String> = Vec::new();
     if tmpl_src.is_dir() {
@@ -224,16 +224,16 @@ fn init_locked(r: &Path, version: &str, force: bool, as_json: bool) -> i32 {
     }
     let atlas_id = schema["atlas_id"].as_str().unwrap_or_default().to_string();
     let index = r.join("index.md");
-    if !index.is_file() || force {
-        if let Err(e) = std::fs::write(&index, format!("# {atlas_id}\n\nInitialised by atlas init.\n")) {
-            return crash(oserror(&e, &index));
-        }
+    if (!index.is_file() || force)
+        && let Err(e) = std::fs::write(&index, format!("# {atlas_id}\n\nInitialised by atlas init.\n"))
+    {
+        return crash(oserror(&e, &index));
     }
     let log = r.join("log.md");
-    if !log.is_file() || force {
-        if let Err(e) = std::fs::write(&log, "# Log\n\n- init\n") {
-            return crash(oserror(&e, &log));
-        }
+    if (!log.is_file() || force)
+        && let Err(e) = std::fs::write(&log, "# Log\n\n- init\n")
+    {
+        return crash(oserror(&e, &log));
     }
     if as_json {
         out::json2(&json!({"ok": true, "root": paths::s(r), "schema": CONTRACT_NAME, "templates": copied}));

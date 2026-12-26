@@ -42,10 +42,10 @@ fn rglob_sorted(src: &Path) -> Vec<PathBuf> {
 
 fn copy2(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst)?;
-    if let Ok(mtime) = std::fs::metadata(src).and_then(|m| m.modified()) {
-        if let Ok(f) = std::fs::File::options().write(true).open(dst) {
-            let _ = f.set_modified(mtime);
-        }
+    if let Ok(mtime) = std::fs::metadata(src).and_then(|m| m.modified())
+        && let Ok(f) = std::fs::File::options().write(true).open(dst)
+    {
+        let _ = f.set_modified(mtime);
     }
     Ok(())
 }

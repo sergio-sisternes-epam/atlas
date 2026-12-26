@@ -76,14 +76,14 @@ pub fn cwd() -> PathBuf {
 
 /// `os.path.expanduser`.
 pub fn expanduser(p: &str) -> PathBuf {
-    if p == "~" || p.starts_with("~/") {
-        if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            let mut b = PathBuf::from(h);
-            if p.len() > 2 {
-                b.push(&p[2..]);
-            }
-            return b;
+    if (p == "~" || p.starts_with("~/"))
+        && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        let mut b = PathBuf::from(h);
+        if p.len() > 2 {
+            b.push(&p[2..]);
         }
+        return b;
     }
     PathBuf::from(p)
 }

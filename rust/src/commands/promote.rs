@@ -235,10 +235,10 @@ fn run_inner(m: &Matches) -> Result<i32, String> {
     let index_touched = ensure_index_stub(&r, &target, &title_guess)?;
 
     let mut removed = vec![rel(&r, &src)];
-    if let Err(e) = std::fs::remove_file(&src) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(oserror(&e, &src));
-        }
+    if let Err(e) = std::fs::remove_file(&src)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(oserror(&e, &src));
     }
     let prov = PathBuf::from(format!("{}.provenance.json", paths::s(&src)));
     if prov.exists() {

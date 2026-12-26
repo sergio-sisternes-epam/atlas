@@ -73,11 +73,11 @@ pub fn adjacent(
             ));
         }
     }
-    if direction == "both" || direction == "in" {
-        if let Some(rows) = incoming.get(&page.page_id) {
-            for (src, kind) in rows {
-                steps.push((src.clone(), kind.clone(), "incoming".to_string()));
-            }
+    if (direction == "both" || direction == "in")
+        && let Some(rows) = incoming.get(&page.page_id)
+    {
+        for (src, kind) in rows {
+            steps.push((src.clone(), kind.clone(), "incoming".to_string()));
         }
     }
     if let Some(k) = kinds
