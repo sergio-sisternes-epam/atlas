@@ -11,11 +11,14 @@ receipt schema at runtime.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
 import sys
 import unittest
+from functools import partial
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,6 +35,8 @@ from v015_testlib import (  # noqa: E402
     write,
 )
 
+atlas = partial(atlas, fleet_host=True)
+atlas_json = partial(atlas_json, fleet_host=True)
 SRC = admission_src()
 if SRC is not None and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -68,6 +73,8 @@ def _store_key() -> str:
 
 @unittest.skipIf(SRC is None, "ws2-admission package not present (cross-verification runs on the box only)")
 class AdmissionCrossVerify(TmpCase):
+    fleet_host = True
+
     def setUp(self) -> None:
         super().setUp()
         from atlas_raw_admission.constants import SIGNATURE_PRINCIPAL
@@ -105,8 +112,16 @@ class AdmissionCrossVerify(TmpCase):
         self.root = make_store(self.tmp, atlas_id=self.store_key, raw=True)
         self.source = self.tmp / "inbox" / "meeting-notes.txt"
         write(self.tmp, "inbox/meeting-notes.txt", SOURCE_TEXT)
-        self.admission_cmd = f"{sys.executable} -m atlas_raw_admission.cli"
-        self.env = {"PYTHONPATH": str(SRC)}
+        executable = write(self.tmp, "admission", f"#!{sys.executable}\nimport runpy\nrunpy.run_module('atlas_raw_admission.cli', run_name='__main__')\n")
+        executable.chmod(0o700)
+        self.admission_cmd = str(executable)
+        write(self.tmp, "atlas/deployment.json", json.dumps({
+            "receipt_host": self.store_key.split("/")[0],
+            "raw_ingest_stores": {self.store_key: "test-domain"},
+            "raw_admission": {"path": str(executable), "sha256": hashlib.sha256(executable.read_bytes()).hexdigest()},
+            "admission_allowed_signers": str(self.allowed),
+        }))
+        self.env = {"PYTHONPATH": str(SRC), "XDG_CONFIG_HOME": str(self.tmp)}
 
     def _ingest(self, *extra: str) -> tuple[int, dict]:
         return atlas_json(
@@ -147,14 +162,16 @@ class AdmissionCrossVerify(TmpCase):
         self.assertRegex(env_rel, r"^notes/2026-12-20-meeting-notes-[0-9a-f]{8}\.raw\.md$")
         self.assertRegex(rec_rel, r"^\.atlas/receipts/[0-9]{4}/[0-9A-HJKMNP-TV-Z]{26}\.receipt\.json$")
         self.assertEqual(git(self.root, "status", "--porcelain"), "")
-        self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").splitlines(), sorted([env_rel, rec_rel, "notes/summary.md"]))
+        self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").splitlines(),
+                         sorted([env_rel, rec_rel, "notes/summary.md", "notes/summary.gist.md", "notes/summary.schema.md", "notes/index.md"]))
         receipt = json.loads((self.root / rec_rel).read_text(encoding="utf-8"))
 
         # 2. Schema match: the admission schema and Atlas's shipped schema agree on the receipt.
         import jsonschema
 
         jsonschema.Draft202012Validator(RECEIPT_SCHEMA, format_checker=jsonschema.FormatChecker()).validate(receipt)
-        self.assertEqual(atlas_receipts.schema_errors(receipt), [])
+        with patch.dict("os.environ", self.env):
+            self.assertEqual(atlas_receipts.schema_errors(receipt, self.root), [])
         self.assertEqual(set(RECEIPT_SCHEMA["required"]), set(atlas_receipts.schema()["required"]))
         self.assertEqual(set(RECEIPT_SCHEMA["properties"]), set(atlas_receipts.schema()["properties"]))
         from atlas_cli.core.capabilities import locked_contract
@@ -166,7 +183,8 @@ class AdmissionCrossVerify(TmpCase):
         self.assertTrue(set(rc["required_fields"]) <= set(receipt))
         self.assertIn(receipt["verdict"], rc["verdict_enum"])
         self.assertEqual(receipt["receipt_version"], rc["receipt_version"])
-        self.assertEqual(rec_rel, f".atlas/receipts/{receipt['issued_at'][:4]}/{receipt['receipt_id']}.receipt.json")
+        year = atlas_receipts.timestamp(receipt["issued_at"]).year
+        self.assertEqual(rec_rel, f".atlas/receipts/{year:04d}/{receipt['receipt_id']}.receipt.json")
         self.assertLessEqual(len((self.root / rec_rel).read_bytes()), rc["max_bytes"])
         self.assertEqual((sc["namespace"], sc["principal"], sc["algorithm"]), (SIGNATURE_NAMESPACE, SIGNATURE_PRINCIPAL, receipt["signer"]["algorithm"]))
         self.assertEqual(receipt["signer"]["namespace"], sc["namespace"])
@@ -198,20 +216,20 @@ class AdmissionCrossVerify(TmpCase):
         self.assertTrue(bundle.valid, f"{bundle.code}: {bundle.message}")
 
         # 5. atlas evidence: inspect (receipt + signature + backlink) and a bounded passage.
-        code, insp = atlas_json("evidence", "inspect", env_rel, "--root", str(self.root), "--allowed-signers", str(self.allowed))
+        code, insp = atlas_json("evidence", "inspect", env_rel, "--root", str(self.root), "--allowed-signers", str(self.allowed), env=self.env)
         self.assertEqual(code, 0, insp)
         self.assertTrue(insp["receipt"]["signature"]["verified"])
         self.assertEqual(insp["backlinks"][0]["page"], "notes/summary.md")
-        code, ev = atlas_json("evidence", "notes/summary.md", "--edge", "1", "--max-tokens", "2000", "--root", str(self.root))
+        code, ev = atlas_json("evidence", "notes/summary.md", "--edge", "1", "--max-tokens", "2000", "--root", str(self.root), env=self.env)
         self.assertEqual(code, 0, ev)
         self.assertTrue(ev["untrusted_content"])
         self.assertIn("XVERIFY-SENTINEL", ev["text"])
-        code, ver = atlas_json("evidence", "verify", "--root", str(self.root), "--verify-payloads", "--allowed-signers", str(self.allowed))
+        code, ver = atlas_json("evidence", "verify", "--root", str(self.root), "--verify-payloads", "--allowed-signers", str(self.allowed), env=self.env)
         self.assertEqual(code, 0, ver)
         self.assertEqual(ver["signatures"], {"checked": 1, "verified": 1})
 
         # 6. atlas compile --verify-payloads exits 0 and raw never leaks into recall.
-        proc = atlas("compile", "--root", str(self.root), "--verify-payloads")
+        proc = atlas("compile", "--root", str(self.root), "--verify-payloads", env=self.env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for engine in ("grep", "bm25"):
             code, rec = atlas_json("recall", "run", "XVERIFY-SENTINEL", "--root", str(self.root), "--engine", engine)
@@ -251,7 +269,7 @@ class AdmissionCrossVerify(TmpCase):
                     self.assertTrue(p.endswith(".raw.blob"))
                     self.assertEqual(git(self.root, "check-attr", "filter", "--", p), f"{p}: filter: lfs")
                 self.assertEqual(git(self.root, "check-attr", "filter", "--", out["envelope"]), f"{out['envelope']}: filter: unset")
-        proc = atlas("compile", "--root", str(self.root), "--verify-payloads")
+        proc = atlas("compile", "--root", str(self.root), "--verify-payloads", env=self.env)
         self.assertEqual(proc.returncode, 0, proc.stdout)
 
     def test_transformed_verdict_is_disclosed(self) -> None:
@@ -264,7 +282,7 @@ class AdmissionCrossVerify(TmpCase):
         self.assertIn("redaction: transformed", env)
         self.assertNotIn("attendee@example.com", env)
         self.assertIn(out["content_hash"][7:15], out["envelope"], "filename hash8 binds the admitted (transformed) bytes")
-        proc = atlas("compile", "--root", str(self.root), "--verify-payloads")
+        proc = atlas("compile", "--root", str(self.root), "--verify-payloads", env=self.env)
         self.assertEqual(proc.returncode, 0, proc.stdout)
 
     def test_admission_denial_fails_closed(self) -> None:

@@ -21,9 +21,9 @@ from v015_testlib import (
     make_store,
     page,
     status,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import synthetic_capture
 
 NOW_DT = dt.datetime(2026, 12, 20, 10, tzinfo=dt.timezone.utc)
 ARCHIVED = "10 Projects/10.09 Archive/2026/10.11 retired.md"
@@ -97,19 +97,21 @@ class PolicyCacheSymlinks(TmpCase):
 
 
 class LegacyArchiveEligibility(TmpCase):
-    def test_archive_folder_stays_default_without_jdex(self):
+    def test_archive_folder_is_historical_without_jdex(self):
         root = make_store(self.tmp, capabilities=False)
         write(root, ARCHIVED, page("Retired", body="LEGACYARCHIVE appears in a legacy archive-shaped folder of this store.\n"))
         commit_all(root, "legacy archive folder")
         manifest = eligibility.compute(root, contract(root))
-        self.assertIn(ARCHIVED, manifest["default"])
-        self.assertEqual(manifest["historical_extra"], [])
-        self.assertEqual(manifest["excluded_counts"]["archive"], 0)
-        self.assertFalse(eligibility.is_active(root, contract(root), manifest))
+        self.assertNotIn(ARCHIVED, manifest["default"])
+        self.assertEqual(manifest["historical_extra"], [ARCHIVED])
+        self.assertEqual(manifest["excluded_counts"]["archive"], 1)
         code, data = atlas_json("recall", "run", "LEGACYARCHIVE", "--root", str(root), "--engine", "grep")
         self.assertEqual(code, 0, data)
-        self.assertIn(ARCHIVED, [h["path"] for h in data.get("hits") or []])
-        self.assertNotIn("eligibility", data)
+        self.assertEqual(data["hits"], [])
+        self.assertEqual(data["eligibility"]["mode"], "default")
+        code, data = atlas_json("recall", "run", "LEGACYARCHIVE", "--include-archived", "--root", str(root), "--engine", "grep")
+        self.assertEqual(code, 0, data)
+        self.assertEqual([h["path"] for h in data["hits"] if h.get("historical")], [ARCHIVED])
 
     def test_archive_folder_is_historical_with_jdex(self):
         root = make_store(self.tmp, jdex=dict(JDEX_CAP))

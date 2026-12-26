@@ -1,9 +1,12 @@
 """Regression tests for PR 84 review fixes."""
 
 import datetime as dt
+import io
 import json
+import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,10 +33,11 @@ from v015_testlib import (
     page,
     registry_text,
     set_contract,
+    sha256,
     status,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import synthetic_capture
 
 
 class ReviewRegressions(TmpCase):
@@ -181,7 +185,7 @@ class ReviewRegressions(TmpCase):
         linked.mkdir()
         (root / "10 Linked").symlink_to(linked, target_is_directory=True)
         with self.assertRaisesRegex(jdex_cmd.JdexCmdError, "JDex ID index.*symlink"):
-            jdex_cmd._stage_migration(root, {"migration_id": "test", "registry_path": reg.name},
+            jdex_cmd._stage_migration(root, {"migration_id": "test", "registry_path": reg.name, "jdex_registry_digest": sha256(reg.read_bytes())},
                                       "steward", fleet_policy.parse_now(NOW), [], "tag", "branch")
         self.assertEqual(list(linked.iterdir()), [])
 
@@ -204,6 +208,7 @@ class ReviewRegressions(TmpCase):
     def test_checker_failures_are_critical_for_each_command(self):
         root = make_store(self.tmp, jdex=dict(JDEX_CAP))
         jdex_tree(root)
+        commit_all(root, "tracked JDex")
         for command, output, exit_code in (
             ("check-index", "", 1), ("check-index", "{}", 0),
             ("check-tree", "not-json", 0), ("check-tree", '{"findings":[null]}', 0),
@@ -269,6 +274,71 @@ class ReviewRegressions(TmpCase):
         mv.execute(root, contract(root), plan, red, no_commit=False, message="move page", validate=False)
         self.assertEqual(linked.read_text(), original)
         self.assertTrue((root / "notes/link.md").is_symlink())
+
+    def test_move_rewrites_wikilink_destinations_without_touching_labels_or_code(self):
+        root = make_store(self.tmp)
+        body = (
+            "These pages track the documents cited by the current working notes.\n\n"
+            "See [[alpha.md]], [[ alpha.md#part | alpha.md ]] and [[notes/alpha.md|Root link]].\n\n"
+            "Also `[[alpha.md]]` or [[`alpha.md`]].\n\n"
+            "```markdown\n[[alpha.md#part|Example]]\n```\n"
+        )
+        path = write(root, "notes/consumer.md", page("Consumer", body=body))
+        commit_all(root, "wikilink references")
+        code, data = atlas_json("mv", "notes/alpha.md", "notes/beta guide.md", "--root", str(root))
+        self.assertEqual(code, 0, data)
+        self.assertEqual(path.read_text(), page("Consumer", body=body.replace(
+            "[[alpha.md]], [[ alpha.md#part | alpha.md ]] and [[notes/alpha.md|Root link]]",
+            "[[beta guide.md]], [[ beta guide.md#part | alpha.md ]] and [[beta guide.md|Root link]]",
+        )))
+
+    def test_move_updates_wikilink_only_schema_cue_before_compile(self):
+        root = make_store(self.tmp)
+        write(root, "notes/topics.schema.md", page("Topics", type_="schema"))
+        index = write(root, "notes/index.md", "# Notes\n\n- [[alpha.md]]\n- [[topics.schema.md#topics|Schema]]\n")
+        commit_all(root, "wikilink-only schema cue")
+        code, data = atlas_json("compile", "--root", str(root))
+        self.assertEqual(code, 0, data)
+        code, data = atlas_json("mv", "notes/topics.schema.md", "notes/records.schema.md", "--root", str(root))
+        self.assertEqual(code, 0, data)
+        self.assertEqual(index.read_text(), "# Notes\n\n- [[alpha.md]]\n- [[records.schema.md#topics|Schema]]\n")
+
+    def test_move_never_opens_local_or_mesh_raw_aliases(self):
+        root = make_store(self.tmp)
+        member_id = "example.org/test-owner/permitted"
+        member = make_store(self.tmp, "permitted", atlas_id=member_id)
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": STORE_ID, "path": root.name},
+            {"id": member_id, "path": member.name},
+        ]}))
+        with (root / ".gitignore").open("a", encoding="utf-8") as ignores:
+            ignores.write("/templates/capture.raw.blob\n")
+        original = page("Raw payload", body="See [Alpha](alpha.md) and [[alpha.md]] in the captured text.\n").encode()
+        payloads, aliases = [], []
+        for store in (root, member):
+            payload = write(store, "templates/capture.raw.blob", original)
+            hard = root / "notes" / f"{store.name}-hard.md"
+            sym = root / "notes" / f"{store.name}-sym.md"
+            os.link(payload, hard)
+            sym.symlink_to(payload)
+            payloads.append(payload)
+            aliases.extend((hard, sym))
+        commit_all(root, "raw payload aliases")
+        original_open = Path.open
+
+        def without_evidence(path, *args, **kwargs):
+            self.assertNotIn(path, payloads + aliases)
+            return original_open(path, *args, **kwargs)
+
+        output = io.StringIO()
+        with patch.object(Path, "open", without_evidence), redirect_stdout(output):
+            code = mv.run("notes/alpha.md", "notes/moved.md", str(root), dry_run=False,
+                          reason="renamed", restore=False, no_commit=False, fleet_policy=None, now=NOW, as_json=True)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["rewrites"], [{"page": "notes/index.md", "count": 1}])
+        for path in payloads + aliases:
+            self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(status(root), "")
 
     def test_move_refuses_linked_redirect_metadata(self):
         root = make_store(self.tmp)
@@ -354,7 +424,8 @@ class ReviewRegressions(TmpCase):
         p.write_bytes(p.read_bytes().replace(b"size 4\n", b"size 104857601\n"))
         report = raw.validate_store(root, contract(root))
         codes = {f["id"] for f in report.critical}
-        self.assertIn("RAW-OVERSIZE", codes)
+        self.assertIn("ADM-RECEIPT-INVALID", codes)
+        self.assertNotIn("RAW-OVERSIZE", codes)
         self.assertIn("RAW-HASH-MISMATCH", codes)
 
     def test_excluded_mesh_members_not_read(self):
@@ -368,6 +439,64 @@ class ReviewRegressions(TmpCase):
         self.assertEqual(xref.inbound(root, "example.org/test-owner/test-store"), [])
         with self.assertRaises(fleet_policy.PolicyError):
             fleet_policy._load_document("atlas://example.org/test-owner/excluded/notes/alpha.md", self.tmp)
+
+    def test_raw_inode_inventory_includes_templates_and_permitted_mesh_members(self):
+        root = make_store(self.tmp, "store")
+        member_id = "example.org/test-owner/permitted"
+        member = make_store(self.tmp, "permitted", atlas_id=member_id)
+        uri = f"atlas://{contract(root)['atlas_id']}/notes/alpha.md"
+        raw_body = page("Payload alias", body=f"This evidence mentions {uri}.", type_="memory")
+        local_raw = write(root, "templates/local.raw.blob", raw_body)
+        os.link(local_raw, root / "notes/local-leak.md")
+        member_raw = write(member, "templates/member.raw.blob", raw_body)
+        os.link(member_raw, member / "notes/member-leak.md")
+        write(member, "notes/valid.md", page("Valid", body=f"See {uri}."))
+        write(self.tmp, "atlas-mesh.json", json.dumps({"version": 1, "stores": [
+            {"id": contract(root)["atlas_id"], "path": "store"},
+            {"id": member_id, "path": "permitted"},
+        ]}))
+        refs = xref.inbound(root, contract(root)["atlas_id"])
+        self.assertEqual([(ref.store, ref.page, ref.target_path) for ref in refs], [
+            (member_id, "notes/valid.md", "notes/alpha.md"),
+        ])
+
+    def test_unmounted_atlas_uri_warnings_never_read_raw_evidence_aliases(self):
+        root = make_store(self.tmp, "store")
+
+        def uri(name: str) -> str:
+            return f"atlas://example.org/test-owner/{name}/notes/x.md"
+
+        blob = write(root, "notes/capture.raw.blob", f"evidence {uri('hard-blob')}\n")
+        os.link(blob, root / "notes/hard.md")
+        template = write(root, "templates/payload.raw.blob", f"evidence {uri('template-blob')}\n")
+        os.link(template, root / "notes/template.md")
+        envelope = write(root, "notes/capture.raw.md", f"evidence {uri('symlinked-envelope')}\n")
+        (root / "notes/alias.md").symlink_to(envelope)
+        typed = write(root, "notes/typed.md", page("Typed", body=f"evidence {uri('typed-raw')}\n", type_="raw"))
+        (root / "notes/typed-alias.md").symlink_to(typed)
+        write(root, "notes/ordinary.md", page("Ordinary", body=f"See {uri('ordinary')}.\n"))
+        evidence = {root / name for name in (
+            "notes/hard.md", "notes/template.md", "notes/alias.md", "notes/typed.md", "notes/typed-alias.md",
+        )}
+        opened = []
+        real_open = Path.open
+
+        def spy(path, mode="r", *args, **kwargs):
+            if path in evidence:
+                opened.append((path.name, mode))
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", spy):
+            issues = validate._unknown_atlas_uri_warnings(root)
+        self.assertEqual(
+            [(issue["path"], issue["msg"]) for issue in issues],
+            [("notes/ordinary.md", "atlas:// id not in atlas-mesh.json: example.org/test-owner/ordinary")],
+        )
+        self.assertTrue(all(mode == "rb" for _, mode in opened), opened)
+        self.assertFalse({"hard.md", "template.md", "alias.md"} & {name for name, _ in opened}, opened)
+        code, data = atlas_json("validate", "--root", str(root))
+        unmounted = [w["msg"] for w in data.get("warnings", []) if w.get("id") == "atlas_uri_unmounted"]
+        self.assertEqual(unmounted, ["atlas:// id not in atlas-mesh.json: example.org/test-owner/ordinary"], data)
 
     def test_external_angle_link(self):
         root = make_store(self.tmp)

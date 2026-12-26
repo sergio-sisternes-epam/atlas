@@ -37,11 +37,12 @@ from v015_testlib import (
     git,
     lfs_pointer,
     make_store,
+    synthetic_host,
     page,
     set_contract,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import configure_admission, synthetic_capture
 
 
 def test_system_qualified_placement_and_checker(tmp_path):
@@ -94,10 +95,10 @@ def test_staging_target_and_alias_are_ineligible(tmp_path):
 
 def test_eligibility_rejects_symlinked_base(tmp_path):
     for base in (".atlas", ".atlas/indexes"):
-        root = make_store(tmp_path, "store-" + base.replace("/", "-"))
+        root = make_store(tmp_path / base.replace("/", "-"))
         outside = tmp_path / ("outside-" + base.replace("/", "-"))
         outside.mkdir()
-        target = root / base
+        target = root.parent / base
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(outside, target_is_directory=True)
         with unittest.TestCase().assertRaises(index_location.IndexLocationError):
@@ -142,7 +143,7 @@ def test_selector_authorisation_before_read(tmp_path):
     root = make_store(tmp_path, raw=True)
     cap = synthetic_capture(root, "notes", "secret", b"private\n", sensitivity="restricted")
     env = {k: v for k, v in os.environ.items() if k != "ATLAS_EVIDENCE_AUTHORISED"}
-    with patch.dict(os.environ, env, clear=True), patch.object(raw, "representation_text", side_effect=AssertionError("must not read")):
+    with synthetic_host(), patch.dict(os.environ, env, clear=True), patch.object(raw, "representation_text", side_effect=AssertionError("must not read")):
         assert evidence.selector(cap["envelope"], str(root), "1", None, "private", True) == 3
         path = root / cap["envelope"]
         path.write_bytes(path.read_bytes().replace(b"sensitivity: restricted", b"sensitivity: internal"))
@@ -209,6 +210,7 @@ def test_move_rewrites_reference_definitions_and_validate_checks_them(tmp_path):
 
 
 def test_ingest_respects_and_releases_writer_lock(tmp_path):
+    configure_admission()
     root = make_store(tmp_path, raw=True)
     lock = acquire_store_lock(root, "test")
     try:
@@ -408,7 +410,7 @@ def test_ingest_failure_cleans_new_but_preserves_shared_lfs_objects(tmp_path):
     shared.parent.mkdir(parents=True, exist_ok=True)
     shared.write_bytes(b"source")
     new = gitcmd.lfs_object_path(root, hashlib.sha256(b"extract").hexdigest())
-    with patch.object(raw, "validate_store", side_effect=OSError("synthetic post-write failure")), \
+    with synthetic_host(), patch.object(raw, "validate_store", side_effect=OSError("synthetic post-write failure")), \
          unittest.TestCase().assertRaises(OSError):
         ingest._run(root, None, **opts)
     assert shared.read_bytes() == b"source"
@@ -431,7 +433,7 @@ def test_ingest_failure_preserves_new_object_if_referenced(tmp_path):
         write(root, "notes/other.raw.blob", pointer)
         raise OSError("synthetic post-write failure")
 
-    with patch.object(raw, "validate_store", side_effect=fail_after_reference), \
+    with synthetic_host(), patch.object(raw, "validate_store", side_effect=fail_after_reference), \
          unittest.TestCase().assertRaises(OSError):
         ingest._run(root, None, **opts)
     assert obj.read_bytes() == b"source"

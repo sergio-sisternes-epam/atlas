@@ -17,7 +17,7 @@ from ..core.ignore_guard import ensure_index_ignored, ensure_indexes_ignored
 from ..core.recall_index import IndexError_, publish_generation
 from ..core.engine_preference import refresh_preferred
 from ..core.capabilities import NON_BLOCKING_CODES
-from ..core import compile_v015
+from ..core import compile_v015, eligibility, markdown_links
 from ..core.fleet_policy import PolicyError, parse_now
 from ..core.schema import (
     by_type_map,
@@ -209,41 +209,37 @@ def _ignores_in(text: str) -> set[str]:
     return {m.group(1).lower() for m in IGNORE_RE.finditer(text)}
 
 
-def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
-    from ..core.markdown_links import reference_destinations
+def _inline_destinations(text: str) -> list[str]:
+    return [
+        markdown_links.decode_reference_destination(destination)
+        for _, _, destination in markdown_links.inline_destinations(text)
+    ]
 
+
+def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
     issues: list[dict] = []
     parent = path.parent
-    targets = [m.group(2).strip() for m in MD_LINK.finditer(body)]
-    targets.extend(destination for _, _, destination in reference_destinations(body))
-    for target in targets:
-        if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
+    targets = _inline_destinations(body)
+    targets.extend(
+        markdown_links.decode_reference_destination(destination)
+        for _, _, destination in markdown_links.reference_destinations(body)
+    )
+    for destination in targets:
+        if destination.startswith(("http://", "https://", "mailto:", "atlas://")):
             continue
-        if target.startswith("<") and ">" in target:
-            # CommonMark angle-bracket destination (JDex folder names contain spaces).
-            target = target[1 : target.index(">")].split("#", 1)[0]
-            if not target:
-                continue
-        else:
-            # strip optional title
-            target = target.split()[0].strip("\"'")
-            target = target.split("#", 1)[0]
-            if not target:
-                continue
-        if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
+        target, _ = markdown_links.split_local_destination(destination)
+        if not target:
             continue
-        cand = (parent / target).resolve()
-        if not cand.exists():
-            # try as root-relative
-            cand2 = (root / target.lstrip("/")).resolve()
-            if not cand2.exists():
-                issues.append(
-                    {
-                        "id": "internal_links",
-                        "path": rel(root, path),
-                        "msg": f"broken link: {target}",
-                    }
-                )
+        invalid = "\0" in target
+        if not invalid and (
+            (parent / target).resolve().exists() or (root / target.lstrip("/")).resolve().exists()
+        ):
+            continue
+        issues.append({
+            "id": "internal_links",
+            "path": rel(root, path),
+            "msg": f"broken link: {destination if invalid else target}",
+        })
     return issues
 
 
@@ -537,15 +533,38 @@ def _finding_in_focus(
     return True
 
 
+def _raw_evidence_page(root: Path, path: Path, version: str, captures) -> bool:
+    """True when ``path`` is raw evidence or an alias of it. Reads at most a bounded header.
+
+    A symlink or hard link to an envelope or payload is evidence by name or
+    inode; a ``type: raw`` header is evidence under any name. A header that
+    cannot be classified is not read further.
+    """
+    from ..core.frontmatter import is_raw_type, read_header
+    from ..core.paths import raw_alias
+
+    try:
+        if not path.is_file() or raw_alias(root, path, captures):
+            return True
+        return is_raw_type(read_header(path, version))
+    except (FrontmatterError, OSError, RuntimeError, UnicodeError, ValueError):
+        return True
+
+
 def _unknown_atlas_uri_warnings(root: Path) -> list[dict]:
+    from ..core.paths import store_raw_captures
+
     issues: list[dict] = []
     try:
         ids = known_ids(find_project_root(root))
     except MeshFileError:
         ids = set()
     seen: set[str] = set()
+    schema, _ = load_schema(root)
+    version = schema_version(schema) if schema else "1.0"
+    captures = store_raw_captures(root)
     for path in root.rglob("*.md"):
-        if path.name.endswith(".raw.md"):
+        if path.name.endswith(".raw.md") or _raw_evidence_page(root, path, version, captures):
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -949,10 +968,7 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
             index_body = index_path.read_text(encoding="utf-8")
         except OSError:
             index_body = ""
-        index_targets = [
-            match.group(2).strip().split()[0].strip("\"'")
-            for match in MD_LINK.finditer(index_body)
-        ]
+        index_targets = _inline_destinations(index_body)
         index_targets.extend(match.group(1).strip() for match in WIKILINK.finditer(index_body))
         for target in index_targets:
             if target.startswith(("http://", "https://", "atlas://", "#")):
@@ -1082,8 +1098,7 @@ def _schema_cue_findings(root: Path, schema: dict | None, staging_name: str) -> 
     for index in indexes:
         for number, line in _visible_cue_items(index.read_text(encoding="utf-8", errors="replace")):
             targets = [
-                m.group(2).strip().split()[0].strip("\"'")
-                for m in MD_LINK.finditer(line) if m.group(2).strip()
+                target for target in _inline_destinations(line) if target.strip()
             ]
             targets.extend(m.group(1).strip() for m in WIKILINK.finditer(line))
             for target in targets:
@@ -1393,11 +1408,23 @@ def run(
         fleet_compliance=fleet_compliance,
         migration_check=migration_check,
         now=now_dt,
+        write_cache=not dry_run and now is None,
         schema_v2_validated=bool(raw_contract is not None and schema_version(raw_contract) == "2.0"),
     )
     critical.extend(v015.critical)
     warnings.extend(v015.warnings)
     info.extend(v015.info)
+
+    eligibility_info = None
+    if not dry_run and not critical:
+        try:
+            eligibility.guard_publication(r)
+            eligibility_info = compile_v015.write_eligibility(r, schema, v015.extras.get("_policy_digest"))
+        except Exception as e:
+            critical.append({
+                "id": "recall_index", "path": ".atlas/indexes/eligibility",
+                "msg": f"failed to publish eligibility manifest: {e}",
+            })
 
     index_info = None
     if not focused and not critical and recall_enabled(schema):
@@ -1418,21 +1445,6 @@ def run(
                         "msg": f"failed to publish recall generation: {e}",
                     }
                 )
-
-    eligibility_info = None
-    v015_active = False
-    if schema is not None:
-        try:
-            from ..core.eligibility import is_active as _v015_is_active
-
-            v015_active = bool(fleet_policy) or _v015_is_active(r, schema)
-        except Exception:  # noqa: BLE001 - activity probe never blocks compile
-            v015_active = True
-    if v015_active and not dry_run and not focused and not critical:
-        try:
-            eligibility_info = compile_v015.write_eligibility(r, schema, v015.extras.get("_policy_digest"))
-        except Exception as e:  # noqa: BLE001 - recall recomputes eligibility; never fatal here
-            info.append({"id": "eligibility_manifest", "path": ".atlas/indexes/eligibility", "msg": f"eligibility manifest not written: {e}", "severity": "info"})
 
     if not dry_run and not focused and not critical:
         for item in refresh_preferred(r, schema):
@@ -1464,17 +1476,12 @@ def run(
         "recall_index": index_info,
         "dry_run": dry_run,
         "memory_rung": memory_rung,
+        "capabilities": v015.extras.get("capabilities"),
+        "policy": v015.extras.get("policy"),
+        "jdex": v015.extras.get("jdex"),
+        "raw": v015.extras.get("raw"),
+        "eligibility": eligibility_info,
     }
-    if v015_active:
-        result.update(
-            {
-                "capabilities": v015.extras.get("capabilities"),
-                "policy": v015.extras.get("policy"),
-                "jdex": v015.extras.get("jdex"),
-                "raw": v015.extras.get("raw"),
-                "eligibility": eligibility_info,
-            }
-        )
 
     if as_json:
         print(json.dumps(result, indent=2))

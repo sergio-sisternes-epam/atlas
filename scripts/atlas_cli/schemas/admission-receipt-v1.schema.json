@@ -31,7 +31,7 @@
     "store_key": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9.-]*/[a-z0-9-]+/[a-z0-9-]+$",
-      "description": "Canonical store key. The locked contract pins the fleet host; Atlas checks the shape and that store_key equals the store atlas_id."
+      "description": "Canonical store key. Validation also requires the exact host pinned by the deployment's receipt_host and equality with the store atlas_id."
     },
     "security_domain": {
       "type": "string",

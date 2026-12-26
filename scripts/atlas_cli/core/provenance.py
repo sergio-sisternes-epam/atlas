@@ -7,6 +7,11 @@ Selectors address 1-based inclusive line ranges of the declared representation
 
 from __future__ import annotations
 
+import codecs
+import hashlib
+import io
+import posixpath
+import re
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -15,7 +20,8 @@ from typing import Any
 import yaml
 
 from .capabilities import finding
-from .raw import DEFERRED, HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_text, sha256_tag
+from .frontmatter import legacy_entries, split_fm
+from .raw import DEFERRED, HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_source, sha256_tag
 
 
 class SelectorError(ValueError):
@@ -35,32 +41,55 @@ class RawEdge:
     raw_item: dict[str, Any]
 
 
-def page_meta(path: Path) -> dict[str, Any]:
-    """Full YAML frontmatter of a Markdown page (nested selectors included)."""
+def page_meta(path: Path, version: str = "1.0") -> dict[str, Any]:
+    """Page frontmatter with nested provenance, including SCHEMA 1.x scalars."""
     text = path.read_text(encoding="utf-8", errors="replace")
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 3)
     if end < 0:
         return {}
+    block = text[3:end].strip("\n")
     try:
-        meta = load_yaml(text[3:end])
+        meta = load_yaml(block)
     except yaml.YAMLError:
-        return {}
+        if version == "2.0":
+            return {}
+        # The legacy reader handles plain scalars with colons, but flattens
+        # selectors. Load the provenance field separately as nested YAML.
+        meta, _ = split_fm(text)
+        relations = "\n".join(
+            "\n".join(lines) for lines in legacy_entries(block)
+            if re.match(r"^ *relates_to\s*:", lines[0])
+        )
+        if relations:
+            try:
+                parsed = load_yaml(relations)
+            except yaml.YAMLError:
+                return {}
+            if isinstance(parsed, dict) and "relates_to" in parsed:
+                meta["relates_to"] = parsed["relates_to"]
     return meta if isinstance(meta, dict) else {}
 
 
-def resolve_target(root: Path, page_rel: str, target: str) -> str | None:
+def local_targets(page_rel: str, target: str, *, markdown: bool = False) -> tuple[str, ...]:
+    """Provenance tries the root first; Markdown tries the page's directory first."""
     t = target.strip().replace("\\", "/")
     while t.startswith("./"):
         t = t[2:]
     if t.startswith("/") or not t:
-        return None
+        return ()
+    local = posixpath.join(posixpath.dirname(page_rel), t)
+    if local == t:
+        return (t,)
+    return (local, t) if markdown else (t, local)
+
+
+def resolve_target(root: Path, page_rel: str, target: str) -> str | None:
     root_r = root.resolve()
-    candidates = [root / t, (root / page_rel).parent / t]
-    for cand in candidates:
+    for candidate in local_targets(page_rel, target):
         try:
-            rel = cand.resolve().relative_to(root_r).as_posix()
+            rel = (root / candidate).resolve().relative_to(root_r).as_posix()
         except (OSError, ValueError):
             continue
         if (root / rel).is_file():
@@ -116,7 +145,7 @@ def raw_edges(root: Path, page_rel: str, meta: dict[str, Any]) -> list[RawEdge]:
 
 def _int(sel: dict[str, Any], key: str) -> int | None:
     v = sel.get(key)
-    if v is None:
+    if key not in sel:
         return None
     if isinstance(v, bool) or not isinstance(v, int):
         raise SelectorError(f"selector.{key} must be an integer")
@@ -127,15 +156,22 @@ def _int(sel: dict[str, Any], key: str) -> int | None:
 
 def line_range(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, int]:
     """Validated (line_start, line_end) for a selector over ``text`` (whole text when absent)."""
+    return _bounds(env, sel, len(line_spans(text)))
+
+
+def _bounds(env: Envelope, sel: dict[str, Any], total: int | None) -> tuple[int, int]:
+    """Check all structural rules even when pointer-only compile has no line count."""
     if "__invalid__" in sel:
         raise SelectorError("selector must be a mapping")
-    lines = line_spans(text)
-    total = len(lines)
+    if "heading" in sel and not isinstance(sel["heading"], str):
+        raise SelectorError("selector.heading must be a string")
+    if "quote_hash" in sel and (not isinstance(sel["quote_hash"], str) or not HASH_RE.fullmatch(sel["quote_hash"])):
+        raise SelectorError("quote_hash must be sha256:<64 lowercase hex>")
     ls, le = _int(sel, "line_start"), _int(sel, "line_end")
     ps, pe = _int(sel, "page_start"), _int(sel, "page_end")
     any_range = any(v is not None for v in (ls, le, ps, pe))
     rep = sel.get("representation")
-    if any_range:
+    if any_range or "representation" in sel:
         if rep not in ("verbatim", "extracted"):
             raise SelectorError("selector.representation (verbatim|extracted) is required with a range")
         if rep != env.representation and not (rep == "extracted" and env.representation == "none"):
@@ -147,7 +183,7 @@ def line_range(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, in
     if ls is not None and le is not None:
         if ls > le:
             raise SelectorError(f"inverted line range {ls}-{le}")
-        if le > total:
+        if total is not None and le > total:
             raise SelectorError(f"line_end {le} > line count {total}")
     if ps is not None and pe is not None:
         if ps > pe:
@@ -163,7 +199,7 @@ def line_range(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, in
             page, start, end = (row.get(key) for key in ("page", "line_start", "line_end"))
             if any(type(value) is not int or value < 1 for value in (page, start, end)):
                 raise SelectorError("extraction.page_map needs positive integer page, line_start and line_end")
-            if page in pages or not start <= end <= total:
+            if page in pages or start > end or (total is not None and end > total):
                 raise SelectorError("extraction.page_map needs unique pages and ordered, in-bounds line ranges")
             pages[page] = (start, end)
         ranges = [pages[page] for page in sorted(pages)]
@@ -181,6 +217,77 @@ def line_range(env: Envelope, text: bytes, sel: dict[str, Any]) -> tuple[int, in
     if ls is None:
         return (1, total) if total else (0, 0)
     return ls, int(le or ls)
+
+
+@dataclass
+class Selection:
+    start: int
+    end: int
+    text: bytes
+    truncated: bool
+    quote_hash: str
+
+
+def select(env: Envelope, source: bytes | Path, sel: dict[str, Any], limit: int = 0) -> Selection:
+    """Hash the whole representation and selection, retaining only complete lines within budget."""
+    start, end = _bounds(env, sel, None)
+    expected = env.content_hash if env.representation == "verbatim" else env.meta["extraction"]["content_hash"]
+    full, quote = hashlib.sha256(), hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    heading = sel.get("heading", "").encode()
+    found = not heading
+    tail = b""
+    output = bytearray()
+    complete = total = selected = 0
+    pending_cr = unfinished = False
+
+    def consume(part: bytes, newline: bool) -> None:
+        nonlocal found, tail, selected, complete, total, unfinished
+        if not start or start <= total + 1 <= end:
+            quote.update(part)
+            selected += len(part)
+            if not found:
+                combined = tail + part
+                found = heading in combined
+                tail = combined[-(len(heading) - 1):] if len(heading) > 1 else b""
+            if selected <= limit:
+                output.extend(part)
+                if newline:
+                    complete = len(output)
+        unfinished = not newline
+        if newline:
+            total += 1
+
+    try:
+        with (source.open("rb") if isinstance(source, Path) else io.BytesIO(source)) as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                full.update(chunk)
+                decoder.decode(chunk)
+                if pending_cr:
+                    chunk = b"\r" + chunk
+                pending_cr = chunk.endswith(b"\r")
+                if pending_cr:
+                    chunk = chunk[:-1]
+                offset = 0
+                for match in re.finditer(rb"\r\n?|\n", chunk):
+                    consume(chunk[offset:match.end()], True)
+                    offset = match.end()
+                if offset < len(chunk):
+                    consume(chunk[offset:], False)
+            decoder.decode(b"", final=True)
+    except (OSError, UnicodeDecodeError) as e:
+        raise SelectorError("representation is corrupt or unreadable") from e
+    if pending_cr or unfinished:
+        consume(b"\r" if pending_cr else b"", True)
+    if "sha256:" + full.hexdigest() != expected:
+        raise SelectorError("representation hash is corrupt")
+    start, end = _bounds(env, sel, total)
+    if not found:
+        raise SelectorError("heading does not occur within the selected range")
+    digest = "sha256:" + quote.hexdigest()
+    if sel.get("quote_hash", digest) != digest:
+        raise SelectorError("quote_hash does not match the selected lines")
+    return Selection(start, end, bytes(output[:complete]), selected > limit, digest)
 
 
 def selected_bytes(text: bytes, start: int, end: int) -> bytes:
@@ -211,18 +318,19 @@ def check_store(
     envelopes: dict[str, Envelope],
     store_key: str | None = None,
     verify_payloads: bool = False,
+    *,
+    page_schema_version: str = "1.0",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     """(critical, warnings, referenced envelope paths) for every raw edge in the store.
 
-    Extraction-object selectors are only checked when ``verify_payloads`` is set;
-    pointer-only runs never open LFS objects.
+    Pointer-only runs check selector structure but never open LFS objects.
     """
     critical: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     referenced: set[str] = set()
     for page in pages:
         page_rel = page.resolve().relative_to(root.resolve()).as_posix()
-        meta = page_meta(page)
+        meta = page_meta(page, page_schema_version)
         if not meta:
             continue
         ranges: dict[str, list[tuple[int, int, int]]] = {}
@@ -256,15 +364,17 @@ def check_store(
             sel = edge.selector or {}
             if not sel:
                 continue
-            text, why = representation_text(root, env, verify_lfs=verify_payloads)
-            if text is None:
-                # Un-hydrated or unverified extraction payloads are checked by --verify-payloads / evidence.
-                if "not hydrated" in str(why) or DEFERRED in str(why):
-                    continue
-                bad(str(why))
-                continue
+            source, why = representation_source(root, env, verify_lfs=verify_payloads)
             try:
-                start, end, _ = validate_selector(env, text, sel)
+                if source is None:
+                    if DEFERRED not in str(why):
+                        raise SelectorError(str(why))
+                    start, end = _bounds(env, sel, None)
+                elif isinstance(source, Path):
+                    selection = select(env, source, sel)
+                    start, end = selection.start, selection.end
+                else:
+                    start, end, _ = validate_selector(env, source, sel)
             except SelectorError as e:
                 bad(str(e))
                 continue

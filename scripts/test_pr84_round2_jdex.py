@@ -31,6 +31,7 @@ from v015_testlib import (  # noqa: E402
     git,
     jdex_tree,
     make_store,
+    migration_origin,
     page,
     registry_text,
     status,
@@ -86,6 +87,7 @@ class PublishRetry(TmpCase):
         super().setUp()
         self.root = make_store(self.tmp)
         commit_all(self.root, "legacy layout")
+        self.remote = migration_origin(self.root)
         draft = self.tmp / "draft-jdex.md"
         draft.write_text(registry_text(closed=False), encoding="utf-8")
         mapping = self.tmp / "mapping.jsonl"
@@ -103,15 +105,14 @@ class PublishRetry(TmpCase):
         code, applied = self.apply(plan["plan_path"])
         self.assertEqual(code, 0, applied)
         base = git(self.root, "rev-parse", "HEAD")
-        git(self.root, "remote", "add", "origin", str(self.tmp / "missing-remote.git"))
+        hook = write(self.remote, "hooks/pre-receive", "#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
         code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))
         self.assertEqual(code, 4, result)
         self.assertIn("push failed", result["error"])
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), base)
         self.assertEqual(status(self.root), "")
-        remote = self.tmp / "remote.git"
-        git(self.tmp, "init", "-q", "--bare", str(remote))
-        git(self.root, "remote", "set-url", "origin", str(remote))
+        hook.unlink()
         code, result = atlas_json("jdex", "migrate", "--publish", plan["migration_id"], "--root", str(self.root))
         self.assertEqual(code, 0, result)
         self.assertTrue(result["pushed"])

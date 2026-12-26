@@ -92,7 +92,7 @@ class Round2Raw(TmpCase):
         self.assertEqual(receipts, {})
         self.assertTrue(any(p["path"] == cap["receipt"] and raw.UNSAFE_PATH in p["msg"] for p in problems), problems)
         report = raw.validate_store(self.root, contract(self.root))
-        self.assertTrue(self.unsafe(report.critical, cap["receipt"], "RAW-RECEIPT-MISSING"), report.critical)
+        self.assertTrue(self.unsafe(report.critical, cap["receipt"], "ADM-RECEIPT-INVALID"), report.critical)
 
     def test_symlinked_receipts_directory_is_rejected(self) -> None:
         synthetic_capture(self.root, "notes", "cap", b"body\n")
@@ -117,7 +117,7 @@ class Round2Raw(TmpCase):
                 report = raw.validate_store(self.root, contract(self.root))
                 for cap in (verbatim, pointer):
                     self.assertTrue(
-                        any(f.get("path") == cap["envelope"] and f.get("code") == "RAW-RECEIPT-MISSING" and "payloads" in f["msg"] for f in report.critical),
+                        any(f.get("path") == cap["envelope"] and f.get("code") == "ADM-RECEIPT-INVALID" and "payloads" in f["msg"] for f in report.critical),
                         report.critical,
                     )
                 self.assertIn(
@@ -125,7 +125,7 @@ class Round2Raw(TmpCase):
                     " ".join(f["msg"] for f in report.critical if f.get("path") == pointer["envelope"]),
                 )
         _, data = atlas_json("evidence", "inspect", pointer["envelope"], "--root", str(self.root))
-        self.assertIn("RAW-RECEIPT-MISSING", [f["code"] for f in data["findings"]], data)
+        self.assertIn("ADM-RECEIPT-INVALID", [f["code"] for f in data["findings"]], data)
         code, data = atlas_json("evidence", "verify", "--root", str(self.root))
         self.assertNotEqual(code, 0, data)
         self.assertFalse(data["ok"])

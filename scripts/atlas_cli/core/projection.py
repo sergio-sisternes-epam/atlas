@@ -18,19 +18,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .frontmatter import FrontmatterError, read_page
+from .frontmatter import CLASSIFYING_KEYS, FrontmatterError, is_raw_type, read_header, split_fm, split_fm_v2
 from .overlay import overlay_files
 from .paths import (
     CONTRACT_NAME,
     SCHEMA_NAME,
     is_symlink_entry,
     note_skipped_symlink,
+    raw_alias,
     rel,
     skipping_symlinks,
+    store_raw_captures,
     store_root,
 )
 from .recall_config import schema_version
@@ -41,7 +44,7 @@ SKIP_TOP = frozenset({"templates", ".atlas-index", ".atlas", "mesh", "schema.d",
 OVERLAY_DIR = "schema.d"
 # Bump whenever projection logic (parsing, roles, edges, eligibility) changes:
 # it is part of the corpus digest, so every existing generation rebuilds once.
-PROJECTION_VERSION = 3
+PROJECTION_VERSION = 5
 
 
 class ProjectionError(ValueError):
@@ -74,7 +77,9 @@ def _contained(root: Path, path: Path) -> bool:
         return False
 
 
-def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
+def eligible_paths(
+    root: Path, schema: dict[str, Any] | None, *, preview_paths: set[str] | None = None,
+) -> list[Path]:
     root = Path(root)
     # Mesh scope: do not open a symlinked root, and do not follow a symlink
     # into another store. Store scope (the default) is unchanged, including
@@ -82,11 +87,12 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
     if skipping_symlinks() and is_symlink_entry(root):
         return []
     staging = staging_dir_name(schema)
-    skip = set(SKIP_TOP) | {staging}
+    skip = set(SKIP_TOP) | {"staging", staging}
     out: list[Path] = []
     root_r = root.resolve()
     staging_r = (root / staging).resolve()
     mesh = skipping_symlinks()
+    captures = store_raw_captures(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         try:
@@ -97,10 +103,22 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
         if parts and parts[0] in skip:
             dirnames[:] = []
             continue
+        if preview_paths is not None:
+            preview_paths.update(
+                (here / d).relative_to(root).as_posix() + "/" for d in dirnames
+                if d in skip or is_symlink_entry(here / d)
+            )
         dirnames[:] = [d for d in dirnames if d not in skip]
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         for name in filenames:
+            if preview_paths is not None:
+                # Remember even *excluded* spellings for this query only. A
+                # symlink or hard link to evidence can have any extension.
+                entry = here / name
+                info = None if name.endswith((".md", ".raw.blob")) else entry.lstat()
+                if info is None or stat.S_ISLNK(info.st_mode) or info.st_nlink > 1:
+                    preview_paths.add(entry.relative_to(root).as_posix())
             # Raw envelopes (*.raw.md) are evidence, never recall content.
             if not name.endswith(".md") or name.endswith(".raw.md"):
                 continue
@@ -108,13 +126,13 @@ def eligible_paths(root: Path, schema: dict[str, Any] | None) -> list[Path]:
             if mesh and is_symlink_entry(path):
                 continue
             target = path.resolve()
-            if target.name.endswith((".raw.md", ".raw.blob")) or target.is_relative_to(staging_r):
+            if target.is_relative_to(staging_r):
                 continue
             if target.is_relative_to(root_r):
                 target_parts = target.relative_to(root_r).parts
                 if any(part in skip for part in target_parts[:-1]):
                     continue
-            if path.is_file():
+            if path.is_file() and (not target.is_relative_to(root_r) or not raw_alias(root, path, captures)):
                 out.append(path)
     return sorted(out)
 
@@ -236,6 +254,8 @@ def content_digest(root: Path, schema: dict[str, Any] | None, paths: list[Path] 
     such a corpus is incomplete and never matches a complete generation.
     """
     entries: list[tuple[str, str]] = _input_entries(root)
+    version = schema_version(schema)
+    seen_page_ids: set[str] = set()
     for path in eligible_paths(root, schema) if paths is None else paths:
         if skipping_symlinks() and is_symlink_entry(path):
             note_skipped_symlink(path, "page")
@@ -243,10 +263,16 @@ def content_digest(root: Path, schema: dict[str, Any] | None, paths: list[Path] 
         if not _contained(root, path):
             return None
         try:
+            if path.name.endswith((".raw.md", ".raw.blob")) or is_raw_type(read_header(path, version)):
+                continue
             raw = path.read_bytes()
-        except OSError:
+        except (OSError, FrontmatterError):
             return None
-        entries.append((rel(root, path), _sha256_bytes(raw)))
+        page_id = rel(root, path)
+        if page_id in seen_page_ids:
+            continue
+        seen_page_ids.add(page_id)
+        entries.append((page_id, _sha256_bytes(raw)))
     return _corpus_digest(entries)
 
 
@@ -278,12 +304,16 @@ def project_store(
     root: Path,
     schema: dict[str, Any] | None,
     allow_partial: bool = False,
+    *,
+    gate: Callable[[str], bool] | None = None,
+    withhold: Callable[[dict], bool] | None = None,
 ) -> dict[str, Any]:
     version = schema_version(schema)
     pages: list[ProjectedPage] = []
     omitted: list[dict[str, str]] = []
     entries: list[tuple[str, str]] = _input_entries(root)
     paths = eligible_paths(root, schema)
+    seen_page_ids: set[str] = set()
     for path in paths:
         if skipping_symlinks() and is_symlink_entry(path):
             note_skipped_symlink(path, "page")
@@ -291,25 +321,34 @@ def project_store(
         if not _contained(root, path):
             omitted.append({"path": rel(root, path), "reason": "root_escape"})
             continue
-        try:
-            raw = path.read_bytes()
-        except OSError as e:
-            omitted.append({"path": rel(root, path), "reason": f"unreadable:{e}"})
+        if gate is not None and not gate(rel(root, path)):
             continue
-        digest = _sha256_bytes(raw)
-        entries.append((rel(root, path), digest))
-        role = "navigation" if path.name == "index.md" else "concept"
-        if path.name == "log.md":
-            role = "log"
         try:
-            meta, body = read_page(path, version)
+            header = read_header(path, version)
+            if is_raw_type(header) or (withhold is not None and withhold(header)):
+                continue
+            raw = path.read_bytes()
+            text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            meta, body = split_fm_v2(text) if version == "2.0" else split_fm(text)
         except FrontmatterError as e:
             omitted.append({"path": rel(root, path), "reason": f"parse:{e}"})
             continue
         except OSError as e:
             omitted.append({"path": rel(root, path), "reason": f"unreadable:{e}"})
             continue
+        if is_raw_type(meta):
+            continue
+        # Engines withhold on page meta: keep the bounded header's conservative classification.
+        meta = {**meta, **{k: header[k] for k in CLASSIFYING_KEYS if k in header}}
         page_id = rel(root, path)
+        if page_id in seen_page_ids:
+            continue
+        seen_page_ids.add(page_id)
+        digest = _sha256_bytes(raw)
+        entries.append((page_id, digest))
+        role = "navigation" if path.name == "index.md" else "concept"
+        if path.name == "log.md":
+            role = "log"
         pages.append(
             ProjectedPage(
                 page_id=page_id,

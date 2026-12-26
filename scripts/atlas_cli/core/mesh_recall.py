@@ -35,7 +35,8 @@ whitespace is percent-encoded and round-trips through
 from __future__ import annotations
 
 import functools
-
+import hashlib
+import json
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from typing import Any, Callable
 
 from . import index_location, mesh_scope, meshfile
 from .paths import mesh_walks
+from .xref import RawCaptures
 
 SCOPES = meshfile.SCOPES
 DEFAULT_SCOPE = "store"
@@ -182,7 +184,8 @@ def fuse(lists: list[RankedList], k: int, limit: int) -> list[dict[str, Any]]:
                     "atlas_id": ranked.atlas_id,
                     "path": path,
                     "uri": mesh_scope.node_id(ranked.atlas_id, path),
-                    "title": str(hit.get("title") or Path(path).stem),
+                    # An explicitly empty title may have been redacted by recall.
+                    "title": str(hit.get("title", Path(path).stem) or ""),
                     "member_rank": rank,
                     "tier": ranked.tier,
                     "rrf_score": 0.0,
@@ -220,6 +223,7 @@ class MemberAnswer:
     engine_used: str | None
     driver_note: str | None
     path_rejected: bool = False
+    eligibility: dict[str, Any] | None = None
 
 
 MemberSearch = Callable[..., MemberAnswer]
@@ -237,6 +241,7 @@ def store_search(
     engine_override: str | None,
     include_exits: bool,
     include_archived: bool = False,
+    fleet_policy: str | None = None,
 ) -> MemberAnswer:
     """Run one member's own ``recall run`` pipeline in process (P23, P26 unchanged).
 
@@ -258,6 +263,7 @@ def store_search(
         False,
         withhold=withhold,
         include_archived=include_archived,
+        fleet_policy=fleet_policy,
     )
     payload = outcome.payload
     if outcome.render in ("critical", "fail", "partial") or payload.get("ok") is False or outcome.code != 0:
@@ -270,6 +276,7 @@ def store_search(
         engine_used=payload.get("engine_used"),
         driver_note=payload.get("driver_note"),
         path_rejected=rejected,
+        eligibility=payload.get("eligibility"),
     )
 
 
@@ -315,6 +322,7 @@ def federate(
     include_exits: bool = False,
     search: MemberSearch | None = None,
     include_archived: bool = False,
+    fleet_policy: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Ask every included member for ``2 x limit`` hits, fuse, and build the M12 payload.
 
@@ -325,29 +333,39 @@ def federate(
         raise MeshRecallError("federated recall needs mesh scope")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise MeshRecallError(LIMIT_ERROR)
-    run_member = search or functools.partial(store_search, include_archived=include_archived)
+    run_member = search or functools.partial(store_search, include_archived=include_archived, fleet_policy=fleet_policy)
     per_member = limit * OVERFETCH
     records: list[dict[str, Any]] = []
     lists: list[RankedList] = []
+    digests: list[tuple[str, str]] = []
+    excluded = dict.fromkeys(("raw", "staging", "closed_id", "archive", "exits", "log"), 0)
+    warnings = []
     complete = True
-    for member in mesh_scope.members(settings.mesh):
+    members = mesh_scope.members(settings.mesh)
+    captures = RawCaptures(lambda: (m.root for m in members if m.status == mesh_scope.STATUS_OK))
+    for member in members:
         if member.status != mesh_scope.STATUS_OK:
             # excluded, unmounted or invalid: reported, never read
             records.append(_member_record(member, member.status))
             continue
         record = _member_record(member, mesh_scope.STATUS_OK)
         try:
-            with _pinned(member, settings.mesh), mesh_walks():
+            with _pinned(member, settings.mesh), mesh_walks(captures.aliased_by):
                 answer = run_member(member.root, query, per_member, engine_override, include_exits)
         except Exception as e:  # noqa: BLE001 - one broken member must not sink the others
             complete = False
             record["status"] = STATUS_ERROR
             record["error"] = _short(e)
+            warnings.append(f"{member.atlas_id}: {record['error']}")
             records.append(record)
             continue
         # A rejected path: filter yields no hits for this member. Other members are unchanged.
         member_hits = [] if answer.path_rejected else answer.hits
         hits = member_hits[:per_member] if per_member else member_hits
+        if answer.eligibility:
+            digests.append((member.atlas_id, answer.eligibility["manifest_digest"]))
+            for key in excluded:
+                excluded[key] += answer.eligibility["excluded_counts"].get(key, 0)
         record.update(
             engine_requested=answer.engine_requested,
             engine_used=answer.engine_used,
@@ -370,7 +388,14 @@ def federate(
         "count": len(fused),
         "hits": fused,
         "members": records,
+        "eligibility": {
+            "mode": "historical" if include_archived else "default",
+            "manifest_digest": "sha256:" + hashlib.sha256(json.dumps(digests).encode()).hexdigest(),
+            "excluded_counts": excluded,
+        },
     }
+    if warnings:
+        payload["warnings"] = warnings
     return payload, 0 if complete else 1
 
 

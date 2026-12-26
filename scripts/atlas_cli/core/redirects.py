@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from . import gitcmd
 from .capabilities import finding
 from .paths import has_symlink_component
 
@@ -64,8 +65,15 @@ def load(root: Path) -> tuple[Redirects | None, str | None]:
     if not path.is_file():
         return None, None
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (yaml.YAMLError, UnicodeDecodeError, OSError) as e:
+        return _parse(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError) as e:
+        return None, f"unparseable redirects file: {str(e).splitlines()[0]}"
+
+
+def _parse(text: str) -> tuple[Redirects | None, str | None]:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
         return None, f"unparseable redirects file: {str(e).splitlines()[0]}"
     if data is None:
         data = {"version": 1, "entries": []}
@@ -164,6 +172,22 @@ def validate(root: Path, store_key: str | None = None) -> tuple[list[dict[str, A
     if err:
         critical.append(finding("REDIRECT-MALFORMED", "critical", REDIRECTS_FILE, err, store_key))
         return critical, warnings
+    if gitcmd.head_commit(root):
+        revisions = gitcmd.out(root, "log", "--format=%H", "--", REDIRECTS_FILE).splitlines()
+        for rev in revisions:
+            previous, _ = _parse(gitcmd.out(root, "show", f"{rev}:{REDIRECTS_FILE}", check=False))
+            if previous is None:
+                continue
+            for i, old in enumerate(previous.entries):
+                current = red.entries[i] if red and i < len(red.entries) else None
+                if isinstance(old, dict) and (not isinstance(current, dict) or any(
+                    old.get(k) != current.get(k) for k in ("from", "moved_at", "reason", "migration_id")
+                )):
+                    critical.append(finding("REDIRECT-MALFORMED", "critical", REDIRECTS_FILE,
+                                            f"committed redirect entries[{i}] was removed or changed", store_key))
+                    break
+            if critical:
+                break
     if red is None:
         return critical, warnings
 
@@ -203,8 +227,6 @@ def validate(root: Path, store_key: str | None = None) -> tuple[list[dict[str, A
     root = Path(root)
     mapping = _map(red.active())
     for src, dst in mapping.items():
-        if is_inbox_path(dst):
-            crit("LINK-INTO-INBOX", f"redirect {src} -> {dst} publishes a .01 Inbox address")
         if (root / src).exists():
             crit("REDIRECT-ADDRESS-REUSE", f"historical address {src} is reused by a live artifact")
         try:

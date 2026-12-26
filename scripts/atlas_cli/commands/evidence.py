@@ -19,13 +19,13 @@ from typing import Any
 import yaml
 
 from ..core import eligibility, gitcmd, provenance, raw, receipts
-from ..core.capabilities import effective
+from ..core.capabilities import effective, finding, validate
+from ..core.deployment import deployment
 from ..core.paths import regular_file, store_root
+from ..core.recall_config import schema_version
 from ..core.schema import load_schema, staging_dir_name
 
 HARD_MAX_ENV = "ATLAS_EVIDENCE_HARD_MAX_TOKENS"
-RESTRICTED_ENV = "ATLAS_EVIDENCE_AUTHORISED"
-SIGNERS_ENV = "ATLAS_ADMISSION_ALLOWED_SIGNERS"
 DEFAULT_HARD_MAX_TOKENS = 8000
 DEFAULT_MAX_EVIDENCE_BYTES = 65536
 
@@ -83,33 +83,72 @@ def _page_rel(root: Path, page: str) -> str:
     return rel
 
 
-def _truncate(text: bytes, budget_tokens: int) -> tuple[bytes, bool]:
-    limit = budget_tokens * 4
-    if len(text) <= limit:
-        return text, False
-    out = b""
-    for line in raw.line_spans(text):
-        if len(out) + len(line) > limit:
-            break
-        out += line
-    return out, True
-
-
-def _require_signature(rec: raw.Receipt) -> None:
-    """Configured admission signers bind the receipt before its sensitivity or payloads are trusted."""
-    signers = os.environ.get(SIGNERS_ENV)
-    if not signers:
-        return
-    ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
+def _verified_target(root: Path, schema: dict[str, Any], rel: str) -> raw.Envelope:
+    caps = effective(schema)["raw"]
+    if not caps["enabled"] or validate(schema, "CONTRACT.json"):
+        raise EvidenceError(3, "raw evidence is not enabled under a valid contract")
+    if (root / rel).resolve().is_relative_to((root / staging_dir_name(schema)).resolve()):
+        raise EvidenceError(3, "staging evidence is not eligible")
+    header = raw.read_envelope(root, rel, header_only=True)
+    if header.error:
+        raise EvidenceError(4, f"target envelope invalid: {header.error}")
+    adm = header.meta.get("admission") if isinstance(header.meta.get("admission"), dict) else {}
+    recs, problems = raw.load_receipts(root)
+    rec = recs.get(str(adm.get("receipt_id") or ""))
+    if problems or rec is None or not raw.receipt_location_matches(root, header, rec) or receipts.schema_errors(rec.data, root):
+        raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
+    store = schema.get("atlas_id")
+    if not store or store != rec.data["store_key"] or header.meta.get("sensitivity") != rec.data["sensitivity"]:
+        raise EvidenceError(4, "receipt store or sensitivity mismatch")
+    if rec.data["sensitivity"] == "restricted":
+        try:
+            grants = deployment(root).get("restricted_evidence")
+        except ValueError:
+            grants = None
+        users = grants.get(store) if isinstance(grants, dict) else None
+        if not isinstance(users, list) or not any(type(uid) is int and uid == os.geteuid() for uid in users):
+            raise EvidenceError(3, "restricted evidence requires authorisation for this store and user")
+    try:
+        signers = receipts.trusted_signers(root)
+    except ValueError as e:
+        raise EvidenceError(4, f"receipt signature unchecked: {e}") from e
+    ok, code, msg = receipts.verify_signature(rec.data, signers)
     if not ok:
         raise EvidenceError(4, f"target receipt signature is not trusted ({code}: {msg})")
+    env = raw.read_envelope(root, rel)
+    if env.error or env.frontmatter != header.frontmatter:
+        raise EvidenceError(4, "target envelope changed while verifying")
+    checks = raw.check_envelope_fields(env, caps) + raw.check_receipt(
+        env, recs, schema, raw.invalid_receipt_ids(problems),
+    )
+    checks += raw.check_payloads(root, env, False, raw.RawReport(), rec, caps)
+    for _, severity, message in checks:
+        if severity == "critical":
+            raise EvidenceError(4, message)
+    return env
+
+
+def _select(root: Path, env: raw.Envelope, sel: dict[str, Any], limit: int = 0, fetch: bool = False) -> provenance.Selection:
+    source, why = raw.representation_source(root, env)
+    if source is None and why and "not hydrated" in why and fetch:
+        _hydrate(root, env)
+        source, why = raw.representation_source(root, env)
+    if source is None:
+        if why and "not hydrated" in why:
+            raise EvidenceError(5, f"{why}; pass --fetch to download this single object")
+        raise EvidenceError(4, str(why))
+    try:
+        return provenance.select(env, source, sel, limit)
+    except provenance.SelectorError as ex:
+        msg = str(ex)
+        raise EvidenceError(4 if "quote_hash" in msg or "corrupt" in msg else 2, f"selector: {msg}") from ex
 
 
 def _hydrate(root: Path, env: raw.Envelope) -> None:
     """Fetch only the single extraction object this edge needs (``--fetch``)."""
     extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else {}
     rel = raw._payload_rel(env.path, extraction.get("payload"))
-    if not rel:
+    if not rel or any(c in rel for c in "*?[],!\n"):
         raise EvidenceError(5, "no extraction payload to fetch")
     proc = subprocess.run(
         ["git", "lfs", "fetch", "--include", rel, "--exclude", ""],
@@ -147,7 +186,7 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
     allowed, _ = eligibility.allowed_paths(manifest, include_archived=True)
     if page_rel not in allowed:
         raise EvidenceError(3, f"page {page_rel} is not eligible for recall")
-    meta = provenance.page_meta(r / page_rel)
+    meta = provenance.page_meta(r / page_rel, schema_version(schema))
     edges = provenance.raw_edges(r, page_rel, meta)
     if n > len(edges):
         raise EvidenceError(2, f"edge {n} out of range ({len(edges)} raw derived_from edges)")
@@ -156,57 +195,13 @@ def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, f
         raise EvidenceError(3, "cross-store raw edges are invalid in v0.15.0")
     if e.resolved is None:
         raise EvidenceError(4, f"edge target {e.path} does not exist")
-    if (r / e.resolved).resolve().is_relative_to((r / staging_dir_name(schema)).resolve()):
-        raise EvidenceError(3, "staging evidence is not eligible")
-    env = raw.read_envelope(r, e.resolved)
-    if env.error:
-        raise EvidenceError(4, f"target envelope invalid: {env.error}")
-    recs, _ = raw.load_receipts(r)
-    adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
-    rec = recs.get(str(adm.get("receipt_id") or ""))
-    if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
-        raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
-    _require_signature(rec)
-    if env.meta.get("sensitivity") == "restricted" and os.environ.get(RESTRICTED_ENV) != "1":
-        raise EvidenceError(3, f"restricted evidence requires store evidence authorisation ({RESTRICTED_ENV}=1)")
+    env = _verified_target(r, schema, e.resolved)
     if not e.target_hash or e.target_hash != env.content_hash:
         raise EvidenceError(4, "edge target_hash does not match the envelope content_hash")
-    caps = effective(schema)["raw"]
-    integrity = [m for _code, sev, m in raw.check_envelope_fields(env, caps) if sev == "critical"]
-    if integrity:
-        raise EvidenceError(4, integrity[0])
-    if env.representation == "none":
-        # Extraction text is only evidence when the receipt itself approved it (role, path, size, hash).
-        extraction = env.meta.get("extraction") if isinstance(env.meta.get("extraction"), dict) else {}
-        rext = rec.data.get("extraction") if isinstance(rec.data.get("extraction"), dict) else {}
-        if not extraction.get("content_hash") or rext.get("content_hash") != extraction.get("content_hash"):
-            raise EvidenceError(4, "extraction is not bound by the target receipt")
-        bindings = [m for _c, sev, m in raw.check_payloads(r, env, False, raw.RawReport(), rec, caps) if sev == "critical"]
-        if bindings:
-            raise EvidenceError(4, f"payload binding: {bindings[0]}")
-    text, why = raw.representation_text(r, env, verify_lfs=True)
-    if text is None and why and "not hydrated" in why:
-        if not fetch:
-            raise EvidenceError(5, f"{why}; pass --fetch to download this single object")
-        _hydrate(r, env)
-        text, why = raw.representation_text(r, env, verify_lfs=True)
-    if text is None:
-        code = 4 if why and "corrupt" in why else 5 if why and ("hydrated" in why or "missing" in why) else 4
-        raise EvidenceError(code, str(why))
-    if env.representation == "none":
-        extraction = env.meta.get("extraction") or {}
-        if raw.sha256_tag(text) != extraction.get("content_hash"):
-            raise EvidenceError(4, "extraction payload hash does not match extraction.content_hash")
-    if not raw.utf8_ok(text):
-        raise EvidenceError(4, "evidence text is not valid UTF-8")
     sel = dict(e.selector or {})
-    try:
-        start, end, chosen = provenance.validate_selector(env, text, sel)
-    except provenance.SelectorError as ex:
-        msg = str(ex)
-        raise EvidenceError(4 if "quote_hash" in msg else 2, f"selector: {msg}") from ex
     budget = effective_budget(schema, max_tokens)
-    out, truncated = _truncate(chosen, budget)
+    selected = _select(r, env, sel, budget * 4, fetch)
+    start, end, out, truncated = selected.start, selected.end, selected.text, selected.truncated
     rep = "extracted" if env.representation == "none" else env.representation
     payload = {
         "ok": True,
@@ -262,35 +257,7 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
         schema, err = load_schema(r)
         if schema is None:
             raise EvidenceError(2, err or "missing contract")
-        if (r / rel).resolve().is_relative_to((r / staging_dir_name(schema)).resolve()):
-            raise EvidenceError(3, "staging evidence is not eligible")
-        env = raw.read_envelope(r, rel)
-        if env.error:
-            raise EvidenceError(4, f"envelope invalid: {env.error}")
-        if env.meta.get("sensitivity") == "restricted" and os.environ.get(RESTRICTED_ENV) != "1":
-            raise EvidenceError(3, f"restricted evidence requires store evidence authorisation ({RESTRICTED_ENV}=1)")
-        recs, _ = raw.load_receipts(r)
-        adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
-        rec = recs.get(str(adm.get("receipt_id") or ""))
-        if rec is None or not raw.receipt_location_matches(r, env, rec) or receipts.schema_errors(rec.data) or raw.check_receipt(env, recs, schema):
-            raise EvidenceError(4, "target receipt is missing, invalid, or inconsistent with the envelope")
-        _require_signature(rec)
-        caps = effective(schema)["raw"]
-        checks = raw.check_envelope_fields(env, caps) + raw.check_payloads(r, env, False, raw.RawReport(), rec, caps)
-        integrity = [msg for _, severity, msg in checks if severity == "critical"]
-        if integrity:
-            raise EvidenceError(4, integrity[0])
-        text, why = raw.representation_text(r, env, verify_lfs=True)
-        if text is None:
-            raise EvidenceError(5 if why and "hydrated" in why else 4, str(why))
-        if env.representation == "none" and raw.sha256_tag(text) != (env.meta.get("extraction") or {}).get("content_hash"):
-            raise EvidenceError(4, "extraction payload hash does not match extraction.content_hash")
-        if env.representation in ("extracted", "none"):
-            extraction = rec.data.get("extraction")
-            if not isinstance(extraction, dict) or extraction.get("byte_size") != len(text):
-                raise EvidenceError(4, "extraction size does not match the target receipt")
-        if not raw.utf8_ok(text):
-            raise EvidenceError(4, "evidence text is not valid UTF-8")
+        env = _verified_target(r, schema, rel)
         lr = _parse_range(lines, "lines")
         pr = _parse_range(pages, "pages")
         if lr is None and pr is None:
@@ -303,12 +270,9 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
             sel["page_start"], sel["page_end"] = pr
         if heading:
             sel["heading"] = heading
-        try:
-            start, end, chosen = provenance.validate_selector(env, text, sel)
-        except provenance.SelectorError as ex:
-            raise EvidenceError(2, f"selector: {ex}") from ex
-        sel["line_start"], sel["line_end"] = start, end
-        sel["quote_hash"] = raw.sha256_tag(chosen)
+        selected = _select(r, env, sel)
+        sel["line_start"], sel["line_end"] = selected.start, selected.end
+        sel["quote_hash"] = selected.quote_hash
         edge = {"path": rel, "kind": "derived_from", "target_hash": env.content_hash, "selector": sel}
     except EvidenceError as e:
         return _fail(as_json, e.exit_code, str(e))
@@ -322,11 +286,15 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
 def backlinks(r: Path, target: str) -> list[dict[str, Any]]:
     from ..core.paths import iter_concept_md, rel as relpath
 
+    schema, error = load_schema(r)
+    if schema is None:
+        raise EvidenceError(2, error or "missing contract")
     out: list[dict[str, Any]] = []
     target_hash = raw.read_envelope(r, target).content_hash
-    for page in iter_concept_md(r):
+    version = schema_version(schema)
+    for page in iter_concept_md(r, staging_dir_name(schema)):
         prel = relpath(r, page)
-        meta = provenance.page_meta(page)
+        meta = provenance.page_meta(page, version)
         for e in provenance.raw_edges(r, prel, meta):
             if e.resolved == target:
                 out.append({"page": prel, "edge": e.ordinal, "target_hash_ok": bool(e.target_hash and e.target_hash == target_hash)})
@@ -342,6 +310,8 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
         rel = _page_rel(r, raw_path)
     except EvidenceError as e:
         return _fail(as_json, e.exit_code, str(e))
+    if Path(rel).is_relative_to(staging_dir_name(schema)):
+        return _fail(as_json, 3, "staging evidence is not eligible")
     if not rel.endswith(".raw.md"):
         return _fail(as_json, 2, "inspect target must be a .raw.md envelope")
     env = raw.read_envelope(r, rel)
@@ -350,17 +320,28 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
     caps = effective(schema)["raw"]
     findings = [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_envelope_fields(env, caps)]
     report = raw.RawReport()
-    recs, _ = raw.load_receipts(r)
+    recs, receipt_problems = raw.load_receipts(r)
     adm = env.meta.get("admission") if isinstance(env.meta.get("admission"), dict) else {}
-    rec = recs.get(str(adm.get("receipt_id") or ""))
-    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_payloads(r, env, True, report, rec, caps)]
-    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_receipt(env, recs, schema)]
+    receipt_id = str(adm.get("receipt_id") or "")
+    rec = recs.get(receipt_id)
+    for problem in receipt_problems:
+        if Path(str(problem.get("path") or "")).name == f"{receipt_id}.receipt.json":
+            findings.append({
+                "code": "ADM-RECEIPT-INVALID",
+                "severity": "critical",
+                "msg": str(problem.get("msg") or "receipt is invalid"),
+            })
+    findings += [{"code": c, "severity": s, "msg": m} for c, s, m in raw.check_payloads(r, env, False, report, rec, caps)]
+    findings += [
+        {"code": c, "severity": s, "msg": m}
+        for c, s, m in raw.check_receipt(env, recs, schema, raw.invalid_receipt_ids(receipt_problems))
+    ]
     if rec is not None:
         if not raw.receipt_location_matches(r, env, rec):
-            findings.append({"code": "RAW-RECEIPT-MISSING", "severity": "critical", "msg": "receipt artifact_path does not name this envelope directly or through a redirect"})
-        errs = receipts.schema_errors(rec.data)
+            findings.append({"code": "ADM-RECEIPT-INVALID", "severity": "critical", "msg": "receipt artifact_path does not name this envelope directly or through a redirect"})
+        errs = receipts.schema_errors(rec.data, r)
         if errs:
-            findings.append({"code": "RAW-RECEIPT-MISSING", "severity": "critical", "msg": "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3])})
+            findings.append({"code": "ADM-RECEIPT-INVALID", "severity": "critical", "msg": "receipt fails admission-receipt v1 schema: " + "; ".join(errs[:3])})
     receipt_info: dict[str, Any] | None = None
     if rec is not None:
         receipt_info = {
@@ -370,14 +351,19 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
             "issued_at": rec.data.get("issued_at"),
             "policy_version": rec.data.get("policy_version"),
             "security_domain": rec.data.get("security_domain"),
-            "schema_errors": receipts.schema_errors(rec.data),
+            "schema_errors": errs,
         }
-        signers = allowed_signers or os.environ.get(SIGNERS_ENV)
-        if signers:
-            ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
-            receipt_info["signature"] = {"verified": ok, "code": code or None, "message": msg}
-            if not ok:
-                findings.append({"code": code, "severity": "critical", "msg": msg})
+        if errs:
+            ok, code, msg = False, "ADM-RECEIPT-INVALID", "invalid receipt"
+        else:
+            try:
+                signers = receipts.trusted_signers(r, allowed_signers)
+                ok, code, msg = receipts.verify_signature(rec.data, signers)
+            except ValueError as e:
+                ok, code, msg = False, "ADM-SIGNER-UNTRUSTED", f"unchecked: {e}"
+        receipt_info["signature"] = {"verified": ok, "code": code or None, "message": msg}
+        if not ok:
+            findings.append(finding(code, "critical", rec.path, msg, schema.get("atlas_id")))
     payloads = []
     for prel in report.payload_paths:
         if raw.unsafe_path(r, prel) or not regular_file(r / prel):
@@ -428,23 +414,34 @@ def verify(root: str | None, verify_payloads: bool, allowed_signers: str | None,
     if schema is None:
         return _fail(as_json, 2, err or "missing contract")
     store_key = str(schema.get("atlas_id") or "") or None
-    report = raw.validate_store(r, schema, verify_payloads=verify_payloads, store_key=store_key)
+    report = raw.validate_store(
+        r, schema, verify_payloads=verify_payloads, store_key=store_key,
+        staging_dir=staging_dir_name(schema), include_staging=False,
+    )
     from ..core.paths import iter_concept_md
 
-    crit, warn, _ = provenance.check_store(r, list(iter_concept_md(r)), report.envelopes, store_key, verify_payloads=verify_payloads)
+    crit, warn, _ = provenance.check_store(
+        r, list(iter_concept_md(r, staging_dir_name(schema))), report.envelopes,
+        store_key, verify_payloads=verify_payloads, page_schema_version=schema_version(schema),
+    )
     critical = list(report.critical) + crit
     warnings = list(report.warnings) + warn
     signatures: dict[str, Any] = {"checked": 0, "verified": 0}
-    signers = allowed_signers or os.environ.get(SIGNERS_ENV)
-    if signers:
-        recs, _ = raw.load_receipts(r)
+    recs, _ = raw.load_receipts(r)
+    try:
+        signers = receipts.trusted_signers(r, allowed_signers)
+    except ValueError as e:
+        critical.append(finding("ADM-SIGNER-UNTRUSTED", "critical", raw.RECEIPTS_DIR, f"signatures unchecked: {e}", store_key))
+    else:
         for rec in recs.values():
+            if receipts.schema_errors(rec.data, r):
+                continue  # Already reported by validate_store; never count it as trusted.
             signatures["checked"] += 1
-            ok, code, msg = receipts.verify_signature(rec.data, Path(signers).expanduser())
+            ok, code, msg = receipts.verify_signature(rec.data, signers)
             if ok:
                 signatures["verified"] += 1
             else:
-                critical.append({"id": "RAW-RECEIPT-MISSING", "code": "RAW-RECEIPT-MISSING", "severity": "critical", "path": rec.path, "msg": f"{code}: {msg}"})
+                critical.append(finding(code, "critical", rec.path, msg, store_key))
     payload = {
         "ok": not critical,
         "root": str(r),
