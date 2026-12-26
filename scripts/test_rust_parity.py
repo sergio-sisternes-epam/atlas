@@ -1513,11 +1513,12 @@ class ExperimentalLauncher(unittest.TestCase):
     def test_auth_status_writes_credentials_so_only_list_is_read_only(self) -> None:
         kinds = {args: er.parse_invocation(list(args)).kind for args in (("auth", "list"), ("auth", "status"), ("auth",), ("auth", "logout"))}
         self.assertEqual(kinds, {("auth", "list"): er.READ_ONLY, ("auth", "status"): er.NOT_ISOLATABLE, ("auth",): er.NOT_ISOLATABLE, ("auth", "logout"): er.NOT_ISOLATABLE})
-        proc = self.atlas("auth", "status", "--ssh", "--host", "example.org", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        config = self.tmp / "home" / ".config"
+        proc = self.atlas("auth", "status", "--ssh", "--host", "example.org", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), XDG_CONFIG_HOME=str(config))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.report(proc.stderr)["rust"], er.SKIPPED_NOT_ISOLATABLE)
         self.assertEqual(self.engine_calls(), [])
-        self.assertTrue((self.tmp / "home" / ".config" / "atlas" / "auth.json").is_file())
+        self.assertTrue((config / "atlas" / "auth.json").is_file())
 
     def test_isolation_repoints_internal_links_and_refuses_escaping_ones(self) -> None:
         user = self.store()
