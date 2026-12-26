@@ -631,7 +631,7 @@ fn plan_beta2_template_files(root: &Path, original: &Obj, normalized: &Obj) -> R
     }
 
     let mut copies = Vec::new();
-    let package_dir = skill_root().join("references").join("templates");
+    let package_dir = skill_root().map(|s| s.join("references").join("templates"));
     for type_name in CURRENT_LAYER_TYPES {
         let Some(Value::Object(block)) = normalized_by_type.get(type_name) else {
             return Err(format!("templates.by_type.{type_name} is missing after normalisation"));
@@ -656,11 +656,19 @@ fn plan_beta2_template_files(root: &Path, original: &Obj, normalized: &Obj) -> R
             }
             continue;
         }
-        let source = package_dir.join(format!("{type_name}.md"));
-        if !source.is_file() || source.is_symlink() {
-            return Err(format!("package template {type_name}.md is missing"));
-        }
-        let data = std::fs::read(&source).map_err(|e| jsonutil::oserror(&e, &source))?;
+        let missing = || format!("package template {type_name}.md is missing");
+        let data = match &package_dir {
+            Some(dir) => {
+                let source = dir.join(format!("{type_name}.md"));
+                if !source.is_file() || source.is_symlink() {
+                    return Err(missing());
+                }
+                std::fs::read(&source).map_err(|e| jsonutil::oserror(&e, &source))?
+            }
+            None => crate::core::bundled::template(&format!("{type_name}.md"))
+                .ok_or_else(missing)?
+                .to_vec(),
+        };
         copies.push((dest, data));
     }
     Ok((deletes, copies))

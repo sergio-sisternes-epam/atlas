@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod authstore;
+pub mod bundled;
 pub mod capabilities;
 pub mod claimtext;
 pub mod compile_v015;

@@ -1226,6 +1226,22 @@ class RustParity(unittest.TestCase):
         if problems:
             self.fail(f"parity case {case.name!r} (args: {' '.join(case.args)}):\n" + "\n".join(problems))
 
+    def test_binary_copied_outside_the_checkout(self) -> None:
+        """Shipped templates and contracts still apply to an installed binary (bundled when no checkout is found)."""
+        names = ("init-1.0-json", "init-force", "validate-init1-dry-json", "validate-jdex-now", "jdex-migrate-dry-run", "promote-decision", "memory-migrate-apply")
+        cases = {c.name: c for c in CASES if c.name in names}
+        self.assertEqual(sorted(cases), sorted(names))
+        with tempfile.TemporaryDirectory(prefix="atlas-rs-installed-") as td:
+            installed = Path(td).resolve() / "bin" / self.binary_path.name
+            self.assertFalse(installed.is_relative_to(REPO))
+            installed.parent.mkdir()
+            shutil.copy2(self.binary_path, installed)
+            for name in names:
+                with self.subTest(case=name):
+                    case = cases[name]
+                    problems = compare(case, self.workspace.python(case), self.workspace.rust(case, installed))
+                    self.assertEqual(problems, [], f"parity case {name!r} with the binary at {installed}")
+
 
 def _slug(name: str) -> str:
     return re.sub(r"[^0-9A-Za-z_]+", "_", name).strip("_")

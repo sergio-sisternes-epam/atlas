@@ -41,8 +41,21 @@ fn name_of(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn templates_dir(root: &Path, schema: Option<&Schema>) -> PathBuf {
-    let skill_tpl = skill_root().join("references").join("templates");
+/// Where skeletons come from: a directory, or the bundled package templates of
+/// an installed binary (Python's skill `references/templates`).
+enum Templates {
+    Dir(PathBuf),
+    Bundled,
+}
+
+/// A chosen skeleton.
+enum Template {
+    File(PathBuf),
+    Bundled(&'static str, &'static [u8]),
+}
+
+fn templates_dir(root: &Path, schema: Option<&Schema>) -> Templates {
+    let skill_tpl = skill_root().map(|s| s.join("references").join("templates"));
     if let Some(schema) = schema.filter(|s| !s.is_empty()) {
         let t = pyval::as_obj(schema.get("templates"))
             .and_then(|t| t.get("directory"))
@@ -51,19 +64,20 @@ fn templates_dir(root: &Path, schema: Option<&Schema>) -> PathBuf {
             .unwrap_or_else(|| "templates/".into());
         let local = root.join(t);
         if local.is_dir() {
-            return local;
+            return Templates::Dir(local);
         }
     }
-    if skill_tpl.is_dir() {
-        return skill_tpl;
+    match skill_tpl {
+        None => Templates::Bundled,
+        Some(skill_tpl) if skill_tpl.is_dir() => Templates::Dir(skill_tpl),
+        Some(_) => Templates::Dir(root.join("templates")),
     }
-    root.join("templates")
 }
 
-fn pick_template(templates: &Path, type_hint: Option<&str>, target: &Path) -> Option<PathBuf> {
+fn pick_template(templates: &Templates, type_hint: Option<&str>, target: &Path) -> Option<Template> {
     let mut candidates = Vec::new();
     if let Some(h) = type_hint.filter(|h| !h.is_empty()) {
-        candidates.push(templates.join(format!("{h}.md")));
+        candidates.push(format!("{h}.md"));
     }
     let folder = target.parent().map(name_of).unwrap_or_default();
     let mapped = match folder.as_str() {
@@ -74,16 +88,28 @@ fn pick_template(templates: &Path, type_hint: Option<&str>, target: &Path) -> Op
         _ => None,
     };
     if let Some(mp) = mapped {
-        candidates.push(templates.join(format!("{mp}.md")));
+        candidates.push(format!("{mp}.md"));
     }
-    candidates.push(templates.join(format!("{}.md", stem(target))));
-    if let Some(c) = candidates.into_iter().find(|c| c.is_file()) {
-        return Some(c);
+    candidates.push(format!("{}.md", stem(target)));
+    match templates {
+        Templates::Dir(dir) => {
+            if let Some(c) = candidates.iter().map(|n| dir.join(n)).find(|c| c.is_file()) {
+                return Some(Template::File(c));
+            }
+            paths::sorted_listdir(dir)
+                .into_iter()
+                .find(|n| n.ends_with(".md"))
+                .map(|n| Template::File(dir.join(n)))
+        }
+        Templates::Bundled => {
+            let bundled = crate::core::bundled::TEMPLATES;
+            candidates
+                .iter()
+                .find_map(|c| bundled.iter().find(|(n, _)| n == c))
+                .or_else(|| bundled.first())
+                .map(|(n, data)| Template::Bundled(n, data))
+        }
     }
-    paths::sorted_listdir(templates)
-        .into_iter()
-        .find(|n| n.ends_with(".md"))
-        .map(|n| templates.join(n))
 }
 
 fn today() -> String {
@@ -212,9 +238,16 @@ fn run_inner(m: &Matches) -> Result<i32, String> {
         t => t.to_string(),
     };
     let (content, template_used) = match &tpl {
-        Some(tpl) => {
+        Some(Template::File(tpl)) => {
             let skel = crate::util::read_text_lossy(tpl).map_err(|e| oserror(&e, tpl))?;
             (fill_skeleton(&skel, &title_guess, &name_of(&src)), Some(paths::s(tpl)))
+        }
+        Some(Template::Bundled(name, data)) => {
+            let skel = String::from_utf8_lossy(data);
+            (
+                fill_skeleton(&skel, &title_guess, &name_of(&src)),
+                Some(crate::core::bundled::template_label(name)),
+            )
         }
         None => (
             format!(

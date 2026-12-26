@@ -61,20 +61,26 @@ pub fn jdex_defaults() -> Obj {
     .unwrap_or_default()
 }
 
-pub fn contract_path() -> PathBuf {
-    skill_root()
-        .join("references")
-        .join("contracts")
-        .join(CONTRACT_VERSION)
-        .join("CONTRACT.json")
+/// The shipped contract file; `None` for an installed binary, which uses the bundled copy.
+pub fn contract_path() -> Option<PathBuf> {
+    skill_root().map(|root| {
+        root.join("references")
+            .join("contracts")
+            .join(CONTRACT_VERSION)
+            .join("CONTRACT.json")
+    })
 }
 
 /// The shipped contract 0.14.0 document (empty when missing). Cached.
 pub fn locked_contract() -> &'static Obj {
     static CACHE: OnceLock<Obj> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let Ok(text) = std::fs::read_to_string(contract_path()) else {
-            return Obj::new();
+        let text = match contract_path() {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(_) => return Obj::new(),
+            },
+            None => crate::core::bundled::LOCKED_CONTRACT.to_string(),
         };
         match crate::core::jsonutil::loads(&text) {
             Ok(Value::Object(m)) => m,

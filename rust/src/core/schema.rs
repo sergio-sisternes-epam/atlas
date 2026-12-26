@@ -228,26 +228,45 @@ pub fn required_root_fields(schema: &Schema) -> Vec<String> {
     }
 }
 
-/// Atlas skill root (parent of `scripts/`): the first ancestor of the running
-/// executable that holds `references/`, else the crate's parent directory.
-pub fn skill_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1) {
-            if anc.join("references").is_dir() && anc.join("scripts").is_dir() {
-                return anc.to_path_buf();
-            }
-        }
+/// Atlas skill root (the directory holding `references/` and `scripts/`): the
+/// first ancestor of the running executable that holds both, else the checkout
+/// this binary was built from while it still does. `None` for an installed
+/// binary, which uses the resources in [`crate::core::bundled`].
+pub fn skill_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    if AS_INSTALLED.get() {
+        return None;
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest.parent().map(Path::to_path_buf).unwrap_or(manifest)
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    find_skill_root(std::env::current_exe().ok().as_deref(), checkout)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to run as an installed binary with no skill checkout.
+    pub static AS_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn find_skill_root(exe: Option<&Path>, build_checkout: Option<&Path>) -> Option<PathBuf> {
+    let holds = |d: &Path| d.join("references").is_dir() && d.join("scripts").is_dir();
+    exe.into_iter()
+        .flat_map(|exe| exe.ancestors().skip(1))
+        .chain(build_checkout)
+        .find(|d| holds(d))
+        .map(Path::to_path_buf)
 }
 
 pub fn load_contract() -> Option<Schema> {
-    let path = skill_root().join("references").join("SCHEMA.contract.json");
-    if !path.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = match skill_root() {
+        Some(root) => {
+            let path = root.join("references").join("SCHEMA.contract.json");
+            if !path.is_file() {
+                return None;
+            }
+            std::fs::read_to_string(&path).ok()?
+        }
+        None => crate::core::bundled::CONTRACT.to_string(),
+    };
     match crate::core::jsonutil::loads(&text) {
         Ok(Value::Object(m)) => Some(m),
         _ => None,
@@ -488,6 +507,38 @@ mod tests {
 
     fn obj(v: Value) -> Schema {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn skill_root_prefers_exe_ancestor_then_build_checkout_else_bundled() {
+        // Outside the checkout: its root really holds `references/` and `scripts/`.
+        let base = crate::util::mkdtemp("atlas-rs-skill-root-").unwrap();
+        let skill = base.join("skill");
+        let checkout = base.join("checkout");
+        for d in [&skill, &checkout] {
+            std::fs::create_dir_all(d.join("references")).unwrap();
+            std::fs::create_dir_all(d.join("scripts")).unwrap();
+        }
+        let in_skill = skill.join("bin").join("atlas-rs");
+        let installed = base.join("usr").join("bin").join("atlas-rs");
+        assert_eq!(find_skill_root(Some(&in_skill), Some(&checkout)), Some(skill.clone()));
+        assert_eq!(
+            find_skill_root(Some(&installed), Some(&checkout)),
+            Some(checkout.clone())
+        );
+        assert_eq!(find_skill_root(None, Some(&checkout)), Some(checkout.clone()));
+        let gone = base.join("moved-away");
+        assert_eq!(find_skill_root(Some(&installed), Some(&gone)), None);
+        std::fs::remove_dir_all(checkout.join("scripts")).unwrap();
+        assert_eq!(find_skill_root(Some(&installed), Some(&checkout)), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installed_binary_loads_the_bundled_contract() {
+        let disk = load_contract().expect("checkout contract");
+        AS_INSTALLED.set(true);
+        assert_eq!(load_contract(), Some(disk));
     }
 
     #[test]

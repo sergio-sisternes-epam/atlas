@@ -202,7 +202,7 @@ fn init_locked(r: &Path, version: &str, force: bool, as_json: bool) -> i32 {
     {
         return crash(oserror(&e, &schema_path));
     }
-    let tmpl_src = skill_root().join("references").join("templates");
+    let tmpl_src = skill_root().map(|s| s.join("references").join("templates"));
     let tmpl_dst = r.join("templates");
     if let Err(e) = std::fs::create_dir(&tmpl_dst)
         && (e.kind() != std::io::ErrorKind::AlreadyExists || !tmpl_dst.is_dir())
@@ -210,16 +210,28 @@ fn init_locked(r: &Path, version: &str, force: bool, as_json: bool) -> i32 {
         return crash(oserror(&e, &tmpl_dst));
     }
     let mut copied: Vec<String> = Vec::new();
-    if tmpl_src.is_dir() {
-        let names: Vec<String> = paths::sorted_listdir(&tmpl_src)
-            .into_iter()
-            .filter(|n| n.ends_with(".md"))
-            .collect();
-        for n in names {
-            if let Err(e) = copy2(&tmpl_src.join(&n), &tmpl_dst.join(&n)) {
-                return crash(oserror(&e, &tmpl_src.join(&n)));
+    match &tmpl_src {
+        Some(tmpl_src) if tmpl_src.is_dir() => {
+            let names: Vec<String> = paths::sorted_listdir(tmpl_src)
+                .into_iter()
+                .filter(|n| n.ends_with(".md"))
+                .collect();
+            for n in names {
+                if let Err(e) = copy2(&tmpl_src.join(&n), &tmpl_dst.join(&n)) {
+                    return crash(oserror(&e, &tmpl_src.join(&n)));
+                }
+                copied.push(n);
             }
-            copied.push(n);
+        }
+        Some(_) => {}
+        None => {
+            for (n, data) in crate::core::bundled::TEMPLATES {
+                let dst = tmpl_dst.join(n);
+                if let Err(e) = std::fs::write(&dst, data) {
+                    return crash(oserror(&e, &dst));
+                }
+                copied.push((*n).to_string());
+            }
         }
     }
     let atlas_id = schema["atlas_id"].as_str().unwrap_or_default().to_string();
@@ -242,4 +254,26 @@ fn init_locked(r: &Path, version: &str, force: bool, as_json: bool) -> i32 {
         out::println(&format!("wrote {CONTRACT_NAME} and {} templates", copied.len()));
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_binary_initialises_with_the_bundled_templates() {
+        let checkout = skill_root().expect("checkout").join("references").join("templates");
+        crate::core::schema::AS_INSTALLED.set(true);
+        let base = crate::util::mkdtemp("atlas-rs-init-installed-").unwrap();
+        assert_eq!(init_locked(&base, "1.0", false, true), 0);
+        let mut want = paths::sorted_listdir(&checkout);
+        want.retain(|n| n.ends_with(".md"));
+        let got = paths::sorted_listdir(&base.join("templates"));
+        assert_eq!(got, want);
+        for n in &got {
+            let disk = std::fs::read(checkout.join(n)).unwrap();
+            assert_eq!(std::fs::read(base.join("templates").join(n)).unwrap(), disk, "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
