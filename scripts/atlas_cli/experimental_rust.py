@@ -31,14 +31,18 @@ classified:
 * read-only commands run both engines on the same tree;
 * mutating commands run Rust against a temporary copy of the isolation root
   (the outermost of the target store, its ``atlas-mesh.json`` project and its
-  git work tree), with ``--root``/``--cwd`` rewritten into the copy and output
-  directories (``--out``, ``--staging``) redirected; the resulting file trees
-  are compared as well as the outputs;
+  git work tree), with ``--root``/``--cwd`` rewritten into the copy, absolute
+  in-store paths (``mount --target``, ``migrate --into``) and
+  ``ATLAS_INDEX_ROOT`` rebased into it, git discovery stopped at it, and
+  output directories (``--out``, ``--staging``) and the fleet-policy
+  freshness state redirected; the resulting file trees are compared as well
+  as the outputs;
 * commands with effects outside any copyable tree (remote pushes, the user's
   credential configuration, including ``auth status``, external admission
   services) or whose isolation cannot be established (for example a symbolic
-  link or a repository-local git variable such as ``GIT_DIR`` that leads out
-  of the copy) run Python only and report
+  link, a repository-local git variable such as ``GIT_DIR``, a copied
+  repository's ``core.worktree``, an ``ATLAS_INDEX_ROOT`` or a ``--into``
+  that leads out of the copy) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``.
 """
 
@@ -255,6 +259,10 @@ _OUT_PARAMS: dict[str, tuple[str, ...]] = {
 _IN_TREE_PARAMS: dict[str, tuple[str, ...]] = {
     "mount": ("target",),
 }
+# Paths both engines join to the store root (``root / value``; an absolute value replaces it).
+_ROOT_RELATIVE_PARAMS: dict[str, tuple[str, ...]] = {
+    "migrate": ("into",),
+}
 
 
 def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
@@ -436,17 +444,62 @@ class NotIsolatable(Exception):
     pass
 
 
-def _check_gitdirs(copy: Path) -> None:
-    """A ``.git`` file (linked worktree, submodule) must point inside the copy, or git would write the original."""
+def _rebase(value: str, source: Path, copy: Path) -> Path | None:
+    """An absolute path inside ``source`` (spelled lexically or through links), mapped into ``copy``."""
+    for candidate in (Path(os.path.normpath(value)), Path(os.path.realpath(value))):
+        if _within(candidate, source):
+            return copy / candidate.relative_to(source)
+    return None
+
+
+# Inside a git directory: subdirectories that never hold another git directory.
+_GIT_DIR_SKIP = frozenset({"objects", "refs", "logs", "lfs", "hooks", "info"})
+
+
+def _scrubbed_git_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"}
+
+
+def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> None:
+    """Every repository in the copy must keep its git directory and its work tree inside the copy.
+
+    A ``.git`` file (linked worktree, submodule) must point inside the copy.
+    Each git directory (``.git`` and the ``modules/``/``worktrees/``
+    directories in it) is asked for its effective ``core.worktree`` (on-disk,
+    included and user-level configuration), which git resolves relative to that
+    directory: a value leading out of the copy would let git-root discovery
+    return, and the Rust run write, the live project.
+    """
+    gitdirs: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(copy):
-        if ".git" in dirnames:
-            dirnames.remove(".git")
+        if ".git" in Path(dirpath).relative_to(copy).parts:
+            if "HEAD" in filenames:
+                gitdirs.append(Path(dirpath))
+            dirnames[:] = [d for d in dirnames if d not in _GIT_DIR_SKIP]
+            continue
         if ".git" not in filenames:
             continue
         line = (Path(dirpath) / ".git").read_text(encoding="utf-8", errors="replace").strip()
         gitdir = Path(dirpath, line[len("gitdir:"):].strip()) if line.startswith("gitdir:") else None
         if gitdir is None or not _within(Path(os.path.abspath(gitdir)), copy):
             raise NotIsolatable("git directory outside the isolation root (linked worktree or external submodule)")
+    git_env = _scrubbed_git_env(env)
+    for gitdir in gitdirs:
+        label = gitdir.relative_to(copy).as_posix()
+        try:
+            proc = subprocess.run(
+                ["git", "--git-dir", str(gitdir), "config", "--get-all", "core.worktree"],
+                cwd=str(copy), capture_output=True, text=True, env=git_env, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise NotIsolatable(f"cannot read the git configuration of {label} ({type(e).__name__})") from e
+        if proc.returncode not in (0, 1):
+            raise NotIsolatable(f"cannot read the git configuration of {label}")
+        for value in proc.stdout.splitlines() if proc.returncode == 0 else ():
+            worktree = Path(os.path.realpath(gitdir / os.path.expanduser(value)))
+            if not _within(worktree, copy):
+                raise NotIsolatable(f"core.worktree of {label} points outside the isolation root")
 
 
 def _contain_links(sources: Sequence[Path], copy: Path) -> None:
@@ -521,10 +574,10 @@ def contain_git_env(env: Mapping[str, str], source: Path, copy: Path) -> dict[st
             if ".." in Path(value).parts:
                 raise NotIsolatable(f"relative {name} leads outside the working directory")
             return value
-        for candidate in (Path(os.path.normpath(value)), Path(os.path.realpath(value))):
-            if _within(candidate, source):
-                return str(copy / candidate.relative_to(source))
-        raise NotIsolatable(f"{name} points outside the isolation root")
+        rebased = _rebase(value, source, copy)
+        if rebased is None:
+            raise NotIsolatable(f"{name} points outside the isolation root")
+        return str(rebased)
 
     keys = _git_config_keys(env)
     if keys is None or "core.worktree" in keys:
@@ -535,6 +588,38 @@ def contain_git_env(env: Mapping[str, str], source: Path, copy: Path) -> dict[st
     for name in _GIT_PATH_LIST_VARS:
         if env.get(name):
             out[name] = os.pathsep.join(rebase(name, part) for part in env[name].split(os.pathsep) if part)
+    # Repository discovery stops at the copy, as it stops at the isolation root in the live tree.
+    ceilings = [str(_rebase(c, source, copy) or c) for c in env.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep) if c]
+    out["GIT_CEILING_DIRECTORIES"] = os.pathsep.join([*ceilings, str(copy.parent)])
+    return out
+
+
+INDEX_ROOT_ENV = "ATLAS_INDEX_ROOT"
+
+
+def contain_user_env(env: Mapping[str, str], source: Path, copy: Path, workdir: Path) -> dict[str, str]:
+    """The isolated Rust run's environment, with Atlas paths outside the store kept away from live data.
+
+    * ``ATLAS_INDEX_ROOT`` (absolute after ``~`` expansion; both engines ignore
+      relative values) replaces the project root for derived indexes: a value
+      inside ``source`` is rebased into the copy, anything else raises
+      :class:`NotIsolatable`.
+    * The fleet-policy freshness record goes under ``XDG_STATE_HOME`` (default
+      ``~/.local/state``), keyed by the project path, so the copy's record never
+      matches the user's: an absolute state home outside ``source`` is
+      replaced by a private directory in ``workdir``.
+    """
+    out = dict(env)
+    index_root = env.get(INDEX_ROOT_ENV, "").strip()
+    if index_root and os.path.isabs(os.path.expanduser(index_root)):
+        rebased = _rebase(os.path.expanduser(index_root), source, copy)
+        if rebased is None:
+            raise NotIsolatable(f"{INDEX_ROOT_ENV} points outside the isolation root")
+        out[INDEX_ROOT_ENV] = str(rebased)
+    home = env.get("HOME") or env.get("USERPROFILE") or ""
+    state = env.get("XDG_STATE_HOME") or (os.path.join(home, ".local", "state") if home else "")
+    if os.path.isabs(state):
+        out["XDG_STATE_HOME"] = str(_rebase(state, source, copy) or workdir / "state")
     return out
 
 
@@ -584,22 +669,24 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             source = root
             copy = workdir / "tree" / root.name
             shutil.copytree(root, copy, symlinks=True)
-            _check_gitdirs(copy)
+            _check_gitdirs(copy, env)
             _contain_links([source], copy)
             if env is not None:
-                rust_env = contain_git_env(env, source, copy)
+                rust_env = contain_user_env(contain_git_env(env, source, copy), source, copy, workdir)
 
             def mapped(path: Path) -> Path:
                 return copy / path.relative_to(source)
 
+            real_cwd = cwd.resolve()
+            live_root = real_cwd
             if raw_target:
                 resolved = Path(os.path.abspath(target)).resolve()
                 if not _within(resolved, source):
                     raise NotIsolatable("target outside the isolation root")
+                live_root = resolved
                 value = str(mapped(resolved))
                 new_argv = _rewrite(new_argv, inv.options.get(target_dest, []), value)
                 expected[target_dest] = value
-            real_cwd = cwd.resolve()
             if _within(real_cwd, source):
                 rust_cwd = mapped(real_cwd)
             elif not raw_target:
@@ -617,6 +704,20 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                     expected[dest] = value
                 elif not _within(real_cwd, source):
                     raise NotIsolatable(f"relative --{dest} with the working directory outside the isolation root")
+            for dest in _ROOT_RELATIVE_PARAMS.get(inv.command, ()):
+                raw = p.get(dest)
+                if not raw:
+                    continue
+                live = Path(os.path.realpath(live_root / raw))
+                if not _within(live, source):
+                    raise NotIsolatable(f"--{dest} outside the isolation root")
+                value = raw
+                if os.path.isabs(raw):
+                    value = str(mapped(live))
+                    new_argv = _rewrite(new_argv, inv.options.get(dest, []), value)
+                    expected[dest] = value
+                if not _within(Path(os.path.realpath(mapped(live_root) / value)), copy):
+                    raise NotIsolatable(f"--{dest} outside the isolation root")
         outs: dict[str, tuple[Path, Path]] = {}
         for dest in out_dests:
             raw = p.get(dest)

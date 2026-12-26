@@ -1613,6 +1613,79 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertIn("GIT_DIR points outside the isolation root", rep["reason"])
         self.assertEqual(len(self.engine_calls()), 1)
 
+    def test_parallel_migrate_into_is_rebased_into_the_copy_or_skips_rust(self) -> None:
+        user = self.store()
+        src = self.tmp / "import"
+        src.mkdir()
+        (src / "a.md").write_text("# a\n", encoding="utf-8")
+        proc = self.atlas("migrate", str(src), "--root", str(user), "--into", str(user / "incoming"), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        args = self.engine_calls()[0]["args"]
+        rust_root = Path(args[args.index("--root") + 1])
+        self.assertNotEqual(rust_root, user)
+        self.assertEqual(args[args.index("--into") + 1], str(rust_root / "incoming"))
+        self.assertTrue((user / "incoming" / "a.md").is_file(), proc.stdout)
+        argv = ["migrate", str(src), "--root", str(user), f"--into={user / 'x'}"]
+        iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+        try:
+            self.assertEqual(iso.argv[-1], f"--into={iso.copy / 'x'}")
+        finally:
+            shutil.rmtree(iso.workdir)
+        for into in (str(self.tmp / "elsewhere"), "../elsewhere", "sub/../../elsewhere"):
+            argv = ["migrate", str(src), "--root", str(user), "--into", into]
+            with self.subTest(into=into), self.assertRaisesRegex(er.NotIsolatable, "--into outside the isolation root"):
+                er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+
+    def test_isolation_refuses_a_copied_core_worktree_outside_the_copy(self) -> None:
+        user = self.store()
+        quiet = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=quiet)
+        module = user / ".git" / "modules" / "sub"
+        subprocess.run(["git", "init", "-q", "--bare", str(module)], check=True, env=quiet)
+        argv = ["mount", "github.com/acme/alpha", "--cwd", str(user)]
+
+        def worktree(gitdir: Path, value: str) -> None:
+            subprocess.run(["git", "--git-dir", str(gitdir), "config", "core.worktree", value], check=True, env=quiet)
+
+        worktree(user / ".git", "..")
+        worktree(module, "../../../sub")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}):
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp).workdir)
+            for gitdir, value in ((user / ".git", str(user)), (module, str(user / "sub")), (module, str(self.tmp / "elsewhere"))):
+                worktree(gitdir, value)
+                label = gitdir.relative_to(user).as_posix()
+                with self.subTest(gitdir=label, value=value), self.assertRaisesRegex(er.NotIsolatable, f"core.worktree of {label} points outside the isolation root"):
+                    er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+                worktree(user / ".git", "..")
+                worktree(module, "../../../sub")
+
+    def test_isolated_rust_env_keeps_index_root_and_state_away_from_live_data(self) -> None:
+        user = self.store()
+        argv = ["recall", "index", "build", "--root", str(user)]
+        base = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home")}
+        iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, {**base, "ATLAS_INDEX_ROOT": str(user / "idx")})
+        try:
+            assert iso.env is not None
+            self.assertEqual(iso.env["ATLAS_INDEX_ROOT"], str(iso.copy / "idx"))
+            self.assertEqual(iso.env["XDG_STATE_HOME"], str(iso.workdir / "state"))
+            self.assertEqual(iso.env["GIT_CEILING_DIRECTORIES"], str(iso.copy.parent))
+        finally:
+            shutil.rmtree(iso.workdir)
+        iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, {**base, "ATLAS_INDEX_ROOT": "idx", "XDG_STATE_HOME": str(user / "state")})
+        try:
+            assert iso.env is not None
+            self.assertEqual((iso.env["ATLAS_INDEX_ROOT"], iso.env["XDG_STATE_HOME"]), ("idx", str(iso.copy / "state")))
+        finally:
+            shutil.rmtree(iso.workdir)
+        with self.assertRaisesRegex(er.NotIsolatable, "ATLAS_INDEX_ROOT points outside the isolation root"):
+            er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, {**base, "ATLAS_INDEX_ROOT": str(self.tmp / "indexes")})
+        proc = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), ATLAS_INDEX_ROOT=str(self.tmp / "indexes"))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE)
+        self.assertIn("ATLAS_INDEX_ROOT points outside the isolation root", rep["reason"])
+        self.assertEqual(self.engine_calls(), [])
+
     def test_parallel_with_real_binary_matches_on_implemented_commands(self) -> None:
         found = binary()
         if found is None:
