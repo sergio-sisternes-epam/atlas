@@ -320,6 +320,40 @@ def setup_tgrep(ws: Path) -> dict[str, str]:
 TGREP_ENV = {"PATH": "{ws}/fakebin" + os.pathsep + os.environ.get("PATH", "")}
 
 
+def setup_raw_deployed(ws: Path) -> dict[str, str]:
+    """The raw store plus a deployment that grants raw admission and pins a (refusing) admission command."""
+    import hashlib
+
+    import v015_testlib as lib
+
+    found = setup_raw(ws)
+    admission = ws / "admission"
+    admission.write_text("#!/bin/sh\necho 'synthetic admission refused the source' >&2\nexit 3\n", encoding="utf-8")
+    admission.chmod(0o755)
+    (ws / "allowed-signers").write_text("", encoding="utf-8")
+    config = ws / "home" / ".config" / "atlas"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "deployment.json").write_text(json.dumps({
+        "receipt_host": lib.STORE_ID.split("/")[0],
+        "raw_ingest_stores": {lib.STORE_ID: lib.DOMAIN},
+        "raw_admission": {"path": str(admission), "sha256": hashlib.sha256(admission.read_bytes()).hexdigest()},
+        "admission_allowed_signers": str(ws / "allowed-signers"),
+    }), encoding="utf-8")
+    return found
+
+
+def setup_raw_alias(ws: Path) -> dict[str, str]:
+    """#84 raw identity: a Markdown hard link to a raw envelope must never become a recall candidate."""
+    found = setup_raw(ws)
+    root = ws / "store"
+    os.link(root / found["envelope"], root / "notes" / "alias.md")
+    (root / "notes" / "visible.md").write_text(
+        "---\ntype: memory\ntitle: Visible\ncreated: 2026-12-01\n---\n\n# Visible\n\nThe synthetic transcript is summarised here.\n",
+        encoding="utf-8",
+    )
+    return found
+
+
 def setup_jdex(ws: Path) -> dict[str, str]:
     """v0.15.0 JDex-compliant store (registry, open + closed IDs, inbox, archive)."""
     import v015_testlib as lib
@@ -512,6 +546,8 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "init1": setup_init1,
     "init2": setup_init2,
     "raw": setup_raw,
+    "raw-deployed": setup_raw_deployed,
+    "raw-alias": setup_raw_alias,
     "jdex": setup_jdex,
     "tgrep": setup_tgrep,
     "jdex-legacy": setup_jdex_legacy,
@@ -875,10 +911,38 @@ MOUNT = [
     C("store-rehost-dedicated-without-remote", "store", "rehost", "--destination-strategy", "dedicated", "--cwd", "{ws}/consumer", "--json", setup="store-init"),
 ]
 
+_INGEST_NAME = ("--dir", "notes", "--slug", "source", "--date", "2026-12-20")
+_ADMISSION_KEYS = ("--policy", "{ws}/source.md", "--signing-key", "{ws}/source.md", "--public-key", "{ws}/source.md", "--audit-log", "{ws}/audit.log")
+
 INGEST = [
     C("ingest-missing-policy", "ingest", "{ws}/source.md", "--root", "{store}", "--dir", "notes", "--slug", "source", "--date", "2026-12-20", "--json", setup="raw", env={"ATLAS_RAW_ADMISSION_CMD": "{ws}/no-such-admission"}),
     C("ingest-missing-source", "ingest", "{ws}/nope.md", "--root", "{store}", "--json", setup="raw"),
     C("ingest-not-a-store", "ingest", "{ws}/nope.md", "--root", "{ws}/home", "--json"),
+    C("ingest-raw-disabled", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--json", setup="mini"),
+    C("ingest-store-not-granted", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--json", setup="raw"),
+    C("ingest-missing-policy-deployed", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--json", setup="raw-deployed"),
+    C("ingest-missing-policy-deployed-text", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, setup="raw-deployed"),
+    C("ingest-admission-cmd-mismatch", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--admission-cmd", "{ws}/evil", "--json", setup="raw-deployed"),
+    C("ingest-admission-env-mismatch", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--json", setup="raw-deployed", env={"ATLAS_RAW_ADMISSION_CMD": "{ws}/evil"}),
+    C("ingest-signers-override", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--allowed-signers", "{ws}/other", "--json", setup="raw-deployed"),
+    C("ingest-bundle-not-dir", "ingest", "--bundle", "{ws}/nope", "--root", S, "--json", setup="raw-deployed"),
+    C("ingest-source-and-bundle", "ingest", "{ws}/source.md", "--bundle", "{ws}/nope", "--root", S, "--json", setup="raw-deployed"),
+    C("ingest-no-source", "ingest", "--root", S, "--json", setup="raw-deployed"),
+    C("ingest-link-missing", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, "--link", "notes/nope.md", "--json", setup="raw-deployed"),
+    C("ingest-bad-slug", "ingest", "{ws}/source.md", "--root", S, "--dir", "notes", "--slug", "Bad Slug", "--json", setup="raw-deployed"),
+    C("ingest-folder-escape", "ingest", "{ws}/source.md", "--root", S, "--dir", "../x", "--slug", "source", *_ADMISSION_KEYS, "--json", setup="raw-deployed"),
+    C("ingest-staging-folder", "ingest", "{ws}/source.md", "--root", S, "--dir", "staging/x", "--slug", "source", *_ADMISSION_KEYS, "--json", setup="raw-deployed"),
+    C("ingest-bad-date", "ingest", "{ws}/source.md", "--root", S, "--dir", "notes", "--slug", "source", "--date", "2026-2-30", *_ADMISSION_KEYS, "--json", setup="raw-deployed"),
+    C("ingest-admission-denied", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, *_ADMISSION_KEYS, "--json", setup="raw-deployed"),
+    C("ingest-admission-denied-text", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, *_ADMISSION_KEYS, setup="raw-deployed"),
+    C("ingest-admission-denied-no-commit", "ingest", "{ws}/source.md", "--root", S, *_INGEST_NAME, *_ADMISSION_KEYS, "--no-commit", "--link", "notes/alpha.md", "--json", setup="raw-deployed"),
+    C("evidence-verify-deployed", "evidence", "verify", "--root", S, "--json", setup="raw-deployed"),
+    C("compile-raw-deployed", "compile", "--root", S, "--now", NOW, "--json", setup="raw-deployed"),
+    C("recall-raw-alias-grep", "recall", "run", "synthetic", "--root", S, "--engine", "grep", "--json", setup="raw-alias"),
+    C("recall-raw-alias-bm25", "recall", "run", "synthetic", "--root", S, "--engine", "bm25", "--json", setup="raw-alias"),
+    C("recall-raw-alias-archived", "recall", "run", "synthetic", "--root", S, "--include-archived", "--json", setup="raw-alias"),
+    C("validate-raw-alias", "validate", "--root", S, "--json", setup="raw-alias"),
+    C("evidence-show-raw-alias", "evidence", "show", "notes/alias.md", "--edge", "1", "--max-tokens", "50", "--root", S, "--json", setup="raw-alias"),
 ]
 
 AUTH = [
