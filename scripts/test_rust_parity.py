@@ -302,6 +302,24 @@ def setup_raw(ws: Path) -> dict[str, str]:
     return {"envelope": rels["envelope"], "receipt": rels["receipt"]}
 
 
+def setup_tgrep(ws: Path) -> dict[str, str]:
+    """SCHEMA 2.0 raw store plus the adversarial fake tgrep (it searches every file it is given)."""
+    import v015_testlib as lib
+
+    root = lib.make_store(ws, "store", raw=True, schema_version="2.0")
+    lib.synthetic_capture(root, "notes", "transcript", b"line one\nneedle raw sentinel\n")
+    lib.write(root, "notes/beta.md", lib.page("Beta", body="The needle appears in beta. Needle again.\n"))
+    lib.write(root, "notes/gamma.md", lib.page("Gamma", body="needle\nsecond needle line\n"))
+    lib.write(root, "templates/t.md", lib.page("Tpl", body="needle in template\n"))
+    lib.write(root, "notes/index.md", "# Notes\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n- [Gamma](gamma.md)\n")
+    lib.commit_all(root, "tgrep corpus")
+    lib.fake_tgrep_dir(ws)
+    return {}
+
+
+TGREP_ENV = {"PATH": "{ws}/fakebin" + os.pathsep + os.environ.get("PATH", "")}
+
+
 def setup_jdex(ws: Path) -> dict[str, str]:
     """v0.15.0 JDex-compliant store (registry, open + closed IDs, inbox, archive)."""
     import v015_testlib as lib
@@ -495,6 +513,7 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "init2": setup_init2,
     "raw": setup_raw,
     "jdex": setup_jdex,
+    "tgrep": setup_tgrep,
     "jdex-legacy": setup_jdex_legacy,
     "git-store": setup_git_store,
     "jdex-migration": setup_jdex_migration,
@@ -688,6 +707,11 @@ RECALL = [
     C("recall-mesh-scope-text", "recall", "run", "service", "--root", "{ws}/mesh/stores/platform", "--scope", "mesh", setup="mesh"),
     C("recall-mesh-scope-bm25-rrf", "recall", "run", "service", "--root", "{ws}/mesh/stores/platform", "--scope", "mesh", "--engine", "bm25", "--rrf-k", "10", "--json", setup="mesh"),
     C("recall-missing-root", "recall", "run", "x", "--root", "{ws}/nope", "--json"),
+    C("recall-tgrep-restricted-corpus", "recall", "run", "needle", "--root", S, "--profile", "atlas:tgrep", "--json", setup="tgrep", env=TGREP_ENV),
+    C("recall-tgrep-text", "recall", "run", "needle", "--root", S, "--profile", "atlas:tgrep", setup="tgrep", env=TGREP_ENV),
+    C("recall-tgrep-archived", "recall", "run", "needle", "--root", S, "--profile", "atlas:tgrep", "--include-archived", "--limit", "1", "--json", setup="tgrep", env=TGREP_ENV),
+    C("recall-tgrep-no-tokens", "recall", "run", "!!", "--root", S, "--profile", "atlas:tgrep", "--json", setup="tgrep", env=TGREP_ENV),
+    C("recall-tgrep-missing-binary", "recall", "run", "needle", "--root", S, "--profile", "atlas:tgrep", "--json", setup="tgrep"),
     C("recall-profiles-json", "recall", "profiles", "--root", S, "--json", setup="init2"),
     C("recall-profiles-text", "recall", "profiles", "--root", S, setup="init2"),
     C("recall-show-json", "recall", "show", "--root", S, "--json", setup="init2"),

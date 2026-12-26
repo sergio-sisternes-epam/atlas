@@ -252,7 +252,11 @@ fn write_sqlite(path: &Path, pages: &[ProjectedPage], digest: &str) -> Result<i6
     let tx = conn.transaction()?;
     let mut inserted: i64 = 0;
     for page in pages {
-        if page.role == "log" {
+        if page.role == "log"
+            || crate::core::frontmatter::is_raw_type(&page.meta)
+            || page.path.ends_with(".raw.md")
+            || page.path.ends_with(".raw.blob")
+        {
             continue;
         }
         tx.execute(

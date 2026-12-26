@@ -3,14 +3,17 @@
 
 use crate::core::drivers::scan::tokenise;
 use crate::core::drivers::subprocess_env::external_driver_env;
+use crate::core::frontmatter::is_raw_type;
 use crate::core::gitcmd;
 use crate::core::ignore_guard::ensure_indexes_ignored;
 use crate::core::index_location::{self, IndexLocationError};
-use crate::core::paths::{self, mesh_symlink, note_skipped_symlink};
+use crate::core::index_publish;
+use crate::core::jsonutil::oserror;
+use crate::core::paths::{self, join_under, mesh_symlink, note_skipped_symlink};
 use crate::core::projection::{ProjectedPage, SKIP_TOP};
 use crate::core::schema::{Schema, staging_dir_name};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -167,13 +170,6 @@ fn detect_serve(store: &Path, dest: &Path) -> Result<(), TgrepError> {
     Ok(())
 }
 
-fn excludes(schema: Option<&Schema>) -> Vec<String> {
-    let mut skip: BTreeSet<String> = SKIP_TOP.iter().map(|s| s.to_string()).collect();
-    skip.insert(staging_dir_name(schema));
-    skip.insert(".git".into());
-    skip.into_iter().flat_map(|n| ["--exclude".to_string(), n]).collect()
-}
-
 fn load_digest(dest: &Path) -> Option<String> {
     let meta = dest.join(DIGEST_NAME);
     if mesh_symlink(&meta) {
@@ -208,26 +204,41 @@ fn escape_err(e: IndexLocationError) -> TgrepError {
     TgrepError(format!("tgrep_index_escape: {}", e.msg))
 }
 
-fn os_err(e: std::io::Error) -> TgrepError {
-    TgrepError(crate::core::owned_lock::strerror(&e))
+/// `search` maps an `OSError`/`IndexLocationError` raised around the private corpus to this.
+fn unavailable(detail: &str) -> TgrepError {
+    TgrepError(format!("tgrep restricted corpus unavailable: {detail}"))
+}
+
+fn os_err(e: &std::io::Error, path: &Path) -> TgrepError {
+    unavailable(&oserror(e, path))
+}
+
+fn loc_err(e: IndexLocationError) -> TgrepError {
+    unavailable(&e.msg)
 }
 
 fn head240(s: &str) -> String {
     s.chars().take(240).collect()
 }
 
+/// `ensure_index(store, digest, corpus=...)`: index only the private candidate
+/// corpus, never the checkout.
 pub fn ensure_index(
     store: &Path,
     digest: &str,
-    schema: Option<&Schema>,
+    corpus: Option<&Path>,
     binary: Option<&Path>,
     warnings: Option<&mut Vec<Value>>,
 ) -> Result<(PathBuf, bool), TgrepError> {
     let dest = index_dir(store)?;
-    let base = index_location::indexes_base(store).map_err(|e| TgrepError(e.msg))?;
+    let base = index_location::indexes_base(store).map_err(loc_err)?;
     index_location::reject_symlink_escape(&base, &dest).map_err(escape_err)?;
     detect_serve(store, &dest)?;
-    let legacy = legacy_index_dir(store)?;
+    let corpus = match corpus {
+        Some(c) if paths::resolve(c) != paths::resolve(store) => c,
+        _ => return Err(TgrepError("tgrep requires a restricted corpus".into())),
+    };
+    let legacy = index_location::legacy_dir(store, DRIVER_TYPE).map_err(loc_err)?;
     let choice = index_location::choose_source(new_state(&dest, digest), || {
         !paths::is_symlink_entry(&legacy) && load_digest(&legacy).as_deref() == Some(digest)
     });
@@ -249,24 +260,23 @@ pub fn ensure_index(
         w.push(g);
     }
     if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(os_err)?;
+        std::fs::remove_dir_all(&dest).map_err(|e| os_err(&e, &dest))?;
     }
-    std::fs::create_dir_all(&dest).map_err(os_err)?;
+    std::fs::create_dir_all(&dest).map_err(|e| os_err(&e, &dest))?;
     index_location::reject_symlink_escape(&base, &dest).map_err(escape_err)?;
-    let mut args: Vec<String> = vec![
+    let args: Vec<String> = vec![
         "index".into(),
-        paths::s(store),
+        paths::s(corpus),
         "--index-path".into(),
         paths::s(&dest),
         "--hidden".into(),
         "--no-ignore".into(),
     ];
-    args.extend(excludes(schema));
-    let proc = match run_argv(&resolved, &args, store, INDEX_TIMEOUT_SEC) {
+    let proc = match run_argv(&resolved, &args, corpus, INDEX_TIMEOUT_SEC) {
         Ok(p) => p,
         Err(RunError::Timeout) => return Err(TgrepError(TIMEOUT.into())),
         Err(RunError::Guard(e)) => return Err(e),
-        Err(RunError::Os(e)) => return Err(os_err(e)),
+        Err(RunError::Os(e)) => return Err(os_err(&e, &resolved)),
     };
     if proc.code != 0 {
         let text = if proc.stderr.is_empty() {
@@ -279,7 +289,8 @@ pub fn ensure_index(
     detect_serve(store, &dest)?;
     let doc = json!({"corpus_digest": digest, "complete": true});
     let text = crate::pyjson::dumps_with(&doc, &crate::pyjson::Opts::indent(2)) + "\n";
-    std::fs::write(dest.join(DIGEST_NAME), text).map_err(os_err)?;
+    let target = dest.join(DIGEST_NAME);
+    std::fs::write(&target, text).map_err(|e| os_err(&e, &target))?;
     Ok((dest, true))
 }
 
@@ -368,6 +379,74 @@ fn meta(store: &Path, dest: &Path, rebuilt: bool, binary: &Path) -> Result<Obj, 
     Ok(m)
 }
 
+/// `_discard_stale_corpus`: a symlink is unlinked, never followed.
+fn discard_stale_corpus(corpus: &Path) -> Result<(), TgrepError> {
+    let info = match std::fs::symlink_metadata(corpus) {
+        Ok(i) => i,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(os_err(&e, corpus)),
+    };
+    if info.is_dir() {
+        std::fs::remove_dir_all(corpus).map_err(|e| os_err(&e, corpus))
+    } else {
+        std::fs::remove_file(corpus).map_err(|e| os_err(&e, corpus))
+    }
+}
+
+fn write_candidates(corpus: &Path, pages: &BTreeMap<String, &ProjectedPage>) -> Result<(), TgrepError> {
+    for (name, page) in pages {
+        let Some(path) = join_under(corpus, &[name.as_str()]) else {
+            return Err(TgrepError("invalid tgrep candidate path".into()));
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| os_err(&e, parent))?;
+        }
+        let text = format!("{}\n{}\n{}", page.title, page.description, page.body);
+        std::fs::write(&path, text).map_err(|e| os_err(&e, &path))?;
+    }
+    Ok(())
+}
+
+/// `_candidate_tree`: keep tgrep's source path stable for reuse and private to one search.
+fn with_candidate_tree<T>(
+    store: &Path,
+    dest: &Path,
+    pages: &BTreeMap<String, &ProjectedPage>,
+    body: impl FnOnce(&Path) -> Result<T, TgrepError>,
+) -> Result<T, TgrepError> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let work = dest.with_file_name(format!(".{name}-query"));
+    let base = index_location::indexes_base(store).map_err(loc_err)?;
+    index_location::reject_symlink_escape(&base, &work).map_err(loc_err)?;
+    let mut lock = index_publish::build_lock(&work);
+    match lock.try_acquire() {
+        Ok(true) => {}
+        Ok(false) => return Err(TgrepError("tgrep index busy".into())),
+        Err(e) => return Err(os_err(&e, &work)),
+    }
+    let corpus = work.join("pages");
+    let result = (|| {
+        // Only the lock holder reaches here, so leftovers belong to a dead query.
+        discard_stale_corpus(&corpus)?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&corpus).map_err(|e| os_err(&e, &corpus))?;
+        let inner = write_candidates(&corpus, pages).and_then(|()| body(&corpus));
+        let cleanup = std::fs::remove_dir_all(&corpus).map_err(|e| os_err(&e, &corpus));
+        match (inner, cleanup) {
+            (_, Err(e)) => Err(e),
+            (r, Ok(())) => r,
+        }
+    })();
+    lock.release();
+    let _ = std::fs::remove_dir(&work);
+    result
+}
+
 pub fn search(
     store: &Path,
     pages: &[ProjectedPage],
@@ -381,41 +460,60 @@ pub fn search(
         Some(b) => b.to_path_buf(),
         None => find_binary().ok_or_else(|| TgrepError(MISSING.into()))?,
     };
+    let tokens = tokenise(query);
+    let staging = staging_dir_name(schema);
+    let skipped = |part: &str| SKIP_TOP.contains(&part) || part == "staging" || part == staging;
+    let mut admitted: BTreeMap<String, &ProjectedPage> = BTreeMap::new();
+    for p in pages {
+        if p.role == "log" || is_raw_type(&p.meta) || p.path.ends_with(".raw.md") || p.path.ends_with(".raw.blob") {
+            continue;
+        }
+        let parts: Vec<&str> = p.path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if parts.len() > 1 && parts[..parts.len() - 1].iter().any(|d| skipped(d)) {
+            continue;
+        }
+        admitted.insert(p.path.clone(), p);
+    }
+    let dest = index_dir(store)?;
+    if tokens.is_empty() || admitted.is_empty() {
+        return Ok((Vec::new(), meta(store, &dest, false, &resolved)?));
+    }
+    // The pinned tgrep walks directories. Give both subprocesses a private
+    // projection, never the checkout. Reuse an index only for this exact set.
+    let names: Vec<Value> = admitted.keys().map(|k| json!(k)).collect();
+    let key = crate::pyjson::dumps(&json!(["eligible-v1", digest, names]));
+    let digest = crate::util::sha256_hex(key.as_bytes());
     let mut guard_warnings = Vec::new();
-    let (dest, rebuilt) = ensure_index(store, digest, schema, Some(&resolved), Some(&mut guard_warnings))?;
+    // Tokens are word characters only, which re.escape leaves unchanged.
+    let pattern = tokens.join("|");
+    let mut corpus_path = PathBuf::new();
+    let (dest, rebuilt, proc) = with_candidate_tree(store, &dest, &admitted, |corpus| {
+        corpus_path = corpus.to_path_buf();
+        let (dest, rebuilt) = ensure_index(store, &digest, Some(corpus), Some(&resolved), Some(&mut guard_warnings))?;
+        let args: Vec<String> = vec![
+            "search".into(),
+            "--json".into(),
+            "-i".into(),
+            "--hidden".into(),
+            "--no-ignore".into(),
+            "--index-path".into(),
+            paths::s(&dest),
+            "--".into(),
+            pattern,
+            paths::s(corpus),
+        ];
+        let proc = match run_argv(&resolved, &args, corpus, SEARCH_TIMEOUT_SEC) {
+            Ok(p) => p,
+            Err(RunError::Timeout) => return Err(TgrepError(TIMEOUT.into())),
+            Err(RunError::Guard(e)) => return Err(e),
+            Err(RunError::Os(e)) => return Err(os_err(&e, &resolved)),
+        };
+        Ok((dest, rebuilt, proc))
+    })?;
     let mut m = meta(store, &dest, rebuilt, &resolved)?;
     if !guard_warnings.is_empty() {
         m.insert("index_warnings".into(), Value::Array(guard_warnings));
     }
-    let tokens = tokenise(query);
-    if tokens.is_empty() {
-        return Ok((Vec::new(), m));
-    }
-    // Tokens are word characters only, which re.escape leaves unchanged.
-    let pattern = tokens.join("|");
-    let admitted: BTreeSet<String> = pages
-        .iter()
-        .filter(|p| p.role != "log")
-        .map(|p| p.path.clone())
-        .collect();
-    let args: Vec<String> = vec![
-        "search".into(),
-        "--json".into(),
-        "-i".into(),
-        "--hidden".into(),
-        "--no-ignore".into(),
-        "--index-path".into(),
-        paths::s(&dest),
-        "--".into(),
-        pattern,
-        paths::s(store),
-    ];
-    let proc = match run_argv(&resolved, &args, store, SEARCH_TIMEOUT_SEC) {
-        Ok(p) => p,
-        Err(RunError::Timeout) => return Err(TgrepError(TIMEOUT.into())),
-        Err(RunError::Guard(e)) => return Err(e),
-        Err(RunError::Os(e)) => return Err(os_err(e)),
-    };
     if proc.code != 0 && proc.code != 1 {
         let text = if proc.stderr.is_empty() {
             &proc.stdout
@@ -424,7 +522,8 @@ pub fn search(
         };
         return Err(TgrepError(format!("tgrep_search_failed: {}", head240(text))));
     }
-    let mut hits = parse_hits(&proc.stdout, store, &admitted);
+    let names: BTreeSet<String> = admitted.into_keys().collect();
+    let mut hits = parse_hits(&proc.stdout, &corpus_path, &names);
     if limit > 0 {
         hits.truncate(limit);
     }
