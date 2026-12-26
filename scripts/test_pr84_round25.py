@@ -157,16 +157,19 @@ class Round25(unittest.TestCase):
         )
         schema, error = load_schema(root)
         self.assertIsNone(error)
+        detached = self.base / "detached"
+        detached_private = detached / "notes/private/leak.md"
+        forbidden_pages = {private, detached_private}
 
         original_header = frontmatter.read_header
         original_read_text = Path.read_text
 
         def guarded_header(path, *args, **kwargs):
-            self.assertNotEqual(Path(path), private)
+            self.assertNotIn(Path(path), forbidden_pages)
             return original_header(path, *args, **kwargs)
 
         def guarded_read_text(path, *args, **kwargs):
-            self.assertNotEqual(Path(path), private)
+            self.assertNotIn(Path(path), forbidden_pages)
             return original_read_text(path, *args, **kwargs)
 
         with patch.object(frontmatter, "read_header", side_effect=guarded_header), patch.object(
@@ -175,7 +178,6 @@ class Round25(unittest.TestCase):
             self.assertEqual(xref.refs_in(root, contract(root)["atlas_id"]), [])
             self.assertEqual(link_findings(root, schema, False), [])
 
-        detached = self.base / "detached"
         shutil.copytree(root, detached)
         (detached / "atlas-mesh.json").unlink()
         detached_schema, error = load_schema(detached)
