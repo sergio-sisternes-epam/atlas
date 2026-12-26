@@ -1,0 +1,90 @@
+name: atlas-triggers
+description: Check Atlas skill routing for store operations, raw evidence, JDex, and unrelated lookalikes.
+type: capability
+
+agent_environment:
+  skills:
+    - ../..
+
+stimuli:
+  - name: mount-store
+    prompt: How do I mount the Atlas store for another project in my current checkout?
+    graders: &atlas-required
+      - type: skill-invocation
+        config:
+          required: [atlas]
+
+  - name: init-store
+    prompt: What's the usual way to initialise an Atlas knowledge store alongside my existing repository?
+    graders: *atlas-required
+
+  - name: recall-decision
+    prompt: How do I look up the recorded decision about retry delays in our Atlas knowledge store?
+    graders: *atlas-required
+
+  - name: remember-lesson
+    prompt: How should I remember in Atlas that the fast path was rejected because it skipped validation?
+    graders: *atlas-required
+
+  - name: compile-store
+    prompt: Which check should I run to tell if my Atlas store is ready to commit?
+    graders: *atlas-required
+
+  - name: schema-overlay
+    prompt: How do I install a schema overlay in Atlas so this store can validate a project-specific page type?
+    graders: *atlas-required
+
+  - name: atlas-help
+    prompt: I'm new to Atlas. What paths can I use? Just explain them.
+    graders: *atlas-required
+
+  - name: admit-raw-evidence
+    prompt: How do I admit a benchmark transcript as an Atlas raw artifact and attach its provenance to a memory page?
+    graders: *atlas-required
+
+  - name: raw-derivation-chain
+    prompt: In SGM(R), which layer should I cite when the raw capture, memory page, and gist disagree with the schema?
+    graders: *atlas-required
+
+  - name: initialise-jdex
+    prompt: How do I introduce JDex to an existing Atlas store without changing its published layout yet?
+    graders: *atlas-required
+
+  - name: jdex-registry-index
+    prompt: Where does an Atlas JDex store register a new numbered category, and how do I check that index?
+    graders: *atlas-required
+
+  - name: relocate-jdex
+    prompt: How do I relocate an Atlas page into its registered JDex folder without breaking incoming links?
+    graders: *atlas-required
+
+  - name: archive-jdex
+    prompt: How do I archive one old file in a JDex-enabled Atlas store without closing its entire ID?
+    graders: *atlas-required
+
+  - name: generic-help
+    prompt: Help me write a short thank-you note to my neighbour.
+    graders: &atlas-disallowed
+      - type: skill-invocation
+        config:
+          disallowed: [atlas]
+
+  - name: atlas-geography
+    prompt: What sort of map in a school atlas would show elevation differences?
+    graders: *atlas-disallowed
+
+  - name: okf-format-only
+    prompt: What frontmatter does the Open Knowledge Format require on a concept page? I am only asking about the format, not operating a knowledge store.
+    graders: *atlas-disallowed
+
+  - name: unrelated-compile-and-schema
+    prompt: Why does the TypeScript compiler accept data that my JSON Schema validator rejects?
+    graders: *atlas-disallowed
+
+  - name: raw-image-and-archive
+    prompt: How should I organise RAW photos and JPEG exports in a local archive for a photography project?
+    graders: *atlas-disallowed
+
+  - name: standalone-johnny-decimal
+    prompt: I use plain folders with Johnny.Decimal, not a knowledge store. Where should an archived household budget go?
+    graders: *atlas-disallowed

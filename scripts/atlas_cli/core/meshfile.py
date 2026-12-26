@@ -130,9 +130,10 @@ def mesh_path(project: Path) -> Path:
     return project / MESH_NAME
 
 
-def load(project: Path) -> dict[str, Any]:
+def load(project: Path, *, required: bool = False) -> dict[str, Any]:
+    """Read a listing, or raise if a caller requires it and it cannot be opened."""
     fp = mesh_path(project)
-    if not fp.is_file():
+    if not required and not fp.is_file():
         return {"version": 1, "stores": []}
     try:
         data = json.loads(fp.read_text(encoding="utf-8"))

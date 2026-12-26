@@ -45,6 +45,7 @@ from ..core.paths import (
 from ..core.recall_config import schema_version
 from ..core.schema import (
     BETA3_LAYERS,
+    CAPABILITY_RELEASE,
     CURRENT_RELEASE,
     OLDER_CURRENT_STAMPS,
     classify_lineage,
@@ -338,7 +339,7 @@ def _beta2_content_pages(root: Path, schema: dict) -> tuple[list[str], dict | No
     root_resolved = root.resolve()
 
     for path in sorted(root.rglob("*.md")):
-        if path.name in RESERVED:
+        if path.name in RESERVED or path.name.endswith(".raw.md"):
             continue
         try:
             parts = path.relative_to(root).parts
@@ -558,7 +559,7 @@ def _restamp_status(contract_name: str, schema: dict, contract_lineage: str) -> 
     if layers != BETA3_LAYERS:
         return "refused"
     atlas_release = schema.get("atlas_release")
-    if atlas_release == CURRENT_RELEASE:
+    if atlas_release in (CURRENT_RELEASE, CAPABILITY_RELEASE):
         return "already"
     if atlas_release in OLDER_CURRENT_STAMPS:
         return "eligible"

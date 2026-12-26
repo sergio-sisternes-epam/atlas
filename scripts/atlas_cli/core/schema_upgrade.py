@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import stat
+import tempfile
 import uuid
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .capabilities import validate as validate_capabilities
 from .jsonutil import StrictJsonError, load_strict
 from .overlay import (
     SCHEMA_D,
@@ -50,6 +54,7 @@ KNOWN_ROOT_KEYS = frozenset(
         "presets",
         "memory",
         "atlas_release",
+        "capabilities",
     }
 )
 COMPAT_ID = "atlas-compat-v1"
@@ -72,14 +77,61 @@ class UpgradeError(ValueError):
 class StoreLock:
     path: Path
     content: str
+    fd: int | None = None
+    recovered: bool = False
+
+
+def _resumable_lock(path: Path, tag: str) -> StoreLock:
+    """Publish a complete identity atomically; the kernel drops the lease on death."""
+    import fcntl
+
+    content = f"{tag} {uuid.uuid4().hex}\n"
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=LOCK_NAME + ".")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(content.encode())
+        try:
+            os.link(name, path)
+        except FileExistsError:
+            pass
+        else:
+            return StoreLock(path, content, fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    finally:
+        os.unlink(name)
+    os.close(fd)
+
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise FileExistsError(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise FileExistsError(path) from e
+        raw = os.read(fd, len(content.encode()) + 1)
+        if (not os.path.samestat(info, os.fstat(fd)) or not os.path.samefile(path, fd)
+                or not re.fullmatch(re.escape(tag.encode()) + rb" [0-9a-f]{32}\n", raw)):
+            raise FileExistsError(path)
+        return StoreLock(path, raw.decode(), fd, recovered=True)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def acquire_store_lock(root: Path, tag: str) -> StoreLock:
     """Create the store's upgrade/install lock exclusively; FileExistsError if held.
 
-    The lock carries a unique token so that only its owner ever removes it.
+    Prefix a request-specific tag with ``resume:`` to reclaim only that
+    request's interrupted lease. All other locks remain strictly exclusive.
     """
     path = root / LOCK_NAME
+    if tag.startswith("resume:"):
+        return _resumable_lock(path, tag)
     content = f"{tag} {uuid.uuid4().hex}\n"
     fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
@@ -92,16 +144,21 @@ def acquire_store_lock(root: Path, tag: str) -> StoreLock:
 def release_store_lock(lock: StoreLock) -> bool:
     """Remove the lock only if it is still the one this process created."""
     try:
+        if lock.fd is not None and (lock.path.is_symlink() or not os.path.samefile(lock.path, lock.fd)):
+            return False
         if lock.path.read_text(encoding="utf-8") != lock.content:
             return False
+        lock.path.unlink(missing_ok=True)
+        return True
     except OSError:
         return False
-    lock.path.unlink(missing_ok=True)
-    return True
+    finally:
+        if lock.fd is not None:
+            os.close(lock.fd)
 
 
 def lock_held_message(root: Path) -> str:
-    """Explain an existing lock. Locks are never reclaimed automatically."""
+    """Explain an existing lock to unrelated writers."""
     try:
         holder = (root / LOCK_NAME).read_text(encoding="utf-8").split()[0]
     except (OSError, IndexError):
@@ -144,6 +201,13 @@ def preview(root: Path) -> dict[str, Any]:
     overlay = _compat_overlay(schema)
     target = _target_schema(schema)
     v2_errs = validate_store_v2(target) if not unknown else []
+    if not unknown:
+        contract_path, _ = find_contract_path(root)
+        contract_name = contract_path.name if contract_path is not None else "CONTRACT.json"
+        v2_errs.extend(
+            f"{finding['id']}: {finding['msg']}"
+            for finding in validate_capabilities(target, contract_name, run_json_schema=False)
+        )
     if not unknown and not v2_errs:
         # Installed overlays must also hold under 2.0 rules, or compile fails after upgrade.
         merged, critical, _ = merge_overlays(target, root)

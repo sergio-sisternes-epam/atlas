@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased - v0.15.0 draft (store contract 0.14.0)
+
+- Added the SGM(R) raw primitive: `*.raw.md` envelopes and `*.raw.blob` Git LFS
+  pointers, `.gitattributes` validation, admission receipts under
+  `.atlas/receipts/`, and `RAW-*` diagnostics in `atlas compile`
+  (`--verify-payloads`).
+- Added `atlas ingest` and `atlas evidence` with deployment-pinned admission,
+  trusted receipt signatures, store-specific access and bounded passage reads.
+- Recall excludes raw evidence before indexing or searching (FTS5, tgrep,
+  scan and nanograph), including raw pages without the expected suffix.
+- Recall hides raw paths in hit titles and snippets, including plain-text
+  paths into permitted mesh members (`../reader/notes/page.md`) and paths
+  beneath a directory symlink. Hard links to raw payloads in `templates/` or a
+  permitted mesh member are never recall candidates. `atlas_uri_unmounted`
+  warnings and the optimiser inventory skip raw aliases and `type: raw` pages.
+- Recall recognises whole raw paths with spaces (JDex folders such as
+  `10 Projects/10.11 Alpha/evidence.md`, locally or in a mesh member) in plain
+  text, code spans, quotes, Markdown links and reference definitions, without
+  hiding ordinary pages or prose. Snippets are cut after redaction, so a
+  snippet edge never shows part of a raw path.
+- A tgrep query recovers a private corpus left by an interrupted query, and
+  `jdex migrate --publish` refuses a publish worktree parent that is not a
+  private (0700, non-symlink) directory of the current user.
+- SCHEMA 1.x pages keep legacy frontmatter parsing (`title: Retry: policy`
+  stays a string); a YAML spelling of `type: raw` or `sensitivity: restricted`
+  still classifies the page.
+- Cross-store `atlas://` checks (`LINK-INTO-INBOX`, moves and JDex migration)
+  ignore staging drafts (default and configured), ingest workspaces and raw
+  captures, including `type: raw` pages and hard links to raw files.
+- Added the JDex capability: `capabilities.jdex`, `JDEX-*` diagnostics, Wave 3
+  enforcement at 2027-06-01T00:00:00+02:00, and new-store B18 from 2027-02-12.
+- Added transactional `atlas mv` with `.atlas/redirects.yaml`.
+- Added `atlas jdex migrate|compliance|check|verify|archive`.
+- Moves and migration gates require compile exit 0. Coordinated migrations
+  reserve a remote lock and baseline, verify the published `atlas` tip and
+  consumers, and reverse only migrated files during rollback.
+- Added Vally eval specs for Atlas skill routing and behaviour, including raw
+  and JDex contracts, under `.apm/evals/` so they are not installed into
+  consumers; CI fails if a consumer install contains them.
+- Compile and recall JSON include eligibility and capability summaries even
+  when the store has not opted into raw or JDex.
+
 ## 0.14.2 - 2026-12-14
 
 - Restored okf as a marketplace dependency (`okf@atlas`), matching 0.13.1.

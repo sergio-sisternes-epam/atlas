@@ -36,7 +36,11 @@ BETA3_LAYERS = ["schema", "gist", "memory"]
 BETA3_RELEASE = "0.13.0-beta.3"
 CURRENT_RELEASE = "0.13.0"
 OLDER_CURRENT_STAMPS = (BETA3_RELEASE, "0.13.0-beta.4", "0.13.0-beta.7")
-CURRENT_STAMPS = (*OLDER_CURRENT_STAMPS, CURRENT_RELEASE)
+# Contract 0.14.0 (Atlas v0.15.0): same shape plus the optional
+# ``capabilities`` block. Accepted on read; written only by tooling that also
+# writes a capabilities block (readers-first rule), never by `atlas init`.
+CAPABILITY_RELEASE = "0.14.0"
+CURRENT_STAMPS = (*OLDER_CURRENT_STAMPS, CURRENT_RELEASE, CAPABILITY_RELEASE)
 IN_BETA_RELEASES = ("0.13.0-beta.2",)
 
 
