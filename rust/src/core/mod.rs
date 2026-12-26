@@ -20,6 +20,7 @@ pub mod identity;
 pub mod ignore_guard;
 pub mod index_location;
 pub mod index_publish;
+pub mod ingest_workspace;
 pub mod jdex;
 pub mod jsonschema;
 pub mod jsonutil;

@@ -1,9 +1,15 @@
-//! Port of `scripts/atlas_cli/commands/ingest.py`: admit one source as an
-//! SGM(R) raw capture and publish it locally (one local commit, fail-closed).
+//! Port of `scripts/atlas_cli/commands/ingest.py`: prepare one local SGM(R)
+//! chain for trusted publication.
+//!
+//! Flow: private workspace outside the store -> King's Guard admission
+//! (`atlas-raw-admission admit`) or a pre-admitted bundle -> Atlas verification
+//! of envelope, payload pointers, LFS objects and the signed receipt -> dedup on
+//! (store_key, security_domain, sha256(admitted bytes)) -> complete memory, gist
+//! and schema in a private checkout, then exchange it atomically with the live
+//! checkout. Nothing is pushed.
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -13,28 +19,62 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::cli::Matches;
-use crate::core::capabilities::effective;
-use crate::core::paths::{self, has_symlink_component, join_under, regular_file, store_root};
+use crate::commands::validate::checks::GIST_PARENT_TYPES;
+use crate::core::capabilities::{self, effective};
+use crate::core::ingest_workspace::{self, IngestWsError};
+use crate::core::paths::{self, INGEST_WORKSPACE_PREFIX, has_symlink_component, join_under, regular_file, store_root};
 use crate::core::raw::{self, RawReport, Receipt};
-use crate::core::schema::{load_schema, staging_dir_name};
+use crate::core::recall_config::schema_version;
+use crate::core::schema::{compute_stamp_shape, contract_filename, load_schema, staging_dir_name};
 use crate::core::schema_upgrade::{LOCK_NAME, acquire_store_lock, release_store_lock};
-use crate::core::{gitcmd, jsonutil, pyval, receipts};
+use crate::core::{fleet_policy, gitcmd, jsonutil, provenance, pyval, receipts};
 use crate::out;
 use crate::pyjson;
-use crate::pyyaml::{self, YVal};
 use crate::pyyaml_dump::{DumpOpts, safe_dump};
 
 type Obj = Map<String, Value>;
 
 pub const ADMISSION_ENV: &str = "ATLAS_RAW_ADMISSION_CMD";
-pub const SIGNERS_ENV: &str = "ATLAS_ADMISSION_ALLOWED_SIGNERS";
 static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,79}\n?\z").unwrap());
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\n?\z").unwrap());
+static RELATES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*relates_to\s*:").unwrap());
+static ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)-\s+").unwrap());
 
-/// `IngestError(code, finding, msg)`; `Crash` stands for an uncaught Python exception.
+pub const ADMISSION_DIAGNOSTIC_CODES: [&str; 24] = [
+    "ADM-ATTRIBUTES",
+    "ADM-RAW-DISABLED",
+    "ADM-RAW-MUTATION",
+    "ADM-FRONTMATTER-OVERSIZE",
+    "ADM-INLINE-OVERSIZE",
+    "ADM-RECEIPT-MISMATCH",
+    "ADM-NOT-LFS-POINTER",
+    "ADM-LFS-OBJECT-MISSING",
+    "ADM-LFS-SIZE",
+    "ADM-RECEIPT-MISSING",
+    "ADM-RECEIPT-INVALID",
+    "ADM-UNSIGNED",
+    "ADM-SIGNATURE-INVALID",
+    "ADM-SIGNER-UNTRUSTED",
+    "ADM-POLICY-UNKNOWN",
+    "ADM-POLICY-EXPIRED",
+    "ADM-RECEIPT-STALE",
+    "ADM-RECEIPT-FUTURE",
+    "ADM-VERDICT",
+    "ADM-REDACTION-UNDISCLOSED",
+    "ADM-OVER-THRESHOLD-UNAPPROVED",
+    "ADM-LOCKED",
+    "ADM-BUDGET-EXCEEDED",
+    "ADM-INTERNAL",
+];
+
+/// `IngestError(code, finding, msg)`. `Os` is an `OSError` and `Internal` a
+/// `GitError`/`ValueError`: both report `ADM-INTERNAL` (exit 4). `Crash`
+/// stands for any other uncaught Python exception.
 #[derive(Debug, Clone)]
 pub enum IngestError {
     Fail(i32, String, String),
+    Os(String),
+    Internal(String),
     Crash(String),
 }
 
@@ -44,8 +84,22 @@ fn fail<T>(code: i32, finding: &str, msg: impl Into<String>) -> Result<T, Ingest
 
 impl From<gitcmd::GitError> for IngestError {
     fn from(e: gitcmd::GitError) -> Self {
-        IngestError::Crash(e.0)
+        IngestError::Internal(e.0)
     }
+}
+
+impl From<IngestWsError> for IngestError {
+    fn from(e: IngestWsError) -> Self {
+        match e {
+            IngestWsError::Os(m) => IngestError::Os(m),
+            IngestWsError::Value(m) | IngestWsError::Git(m) => IngestError::Internal(m),
+            IngestWsError::Crash(m) => IngestError::Crash(m),
+        }
+    }
+}
+
+fn os_err(e: &std::io::Error, path: &Path) -> IngestError {
+    IngestError::Os(jsonutil::oserror(e, path))
 }
 
 fn crash(e: impl std::fmt::Display) -> IngestError {
@@ -64,7 +118,7 @@ fn emit(as_json: bool, payload: &Value) {
             out::println(&format!("atlas ingest — deduplicated: {}", s("envelope")));
         } else {
             out::println(&format!(
-                "atlas ingest — published {} (receipt {})",
+                "atlas ingest — prepared {} (receipt {})",
                 s("envelope"),
                 s("receipt")
             ));
@@ -77,85 +131,46 @@ fn emit(as_json: bool, payload: &Value) {
         if t("commit") {
             out::println(&format!("commit: {}", s("commit")));
         }
+        let state = payload
+            .get("handoff")
+            .and_then(|h| h.get("state"))
+            .map(pyval::str_)
+            .unwrap_or_default();
+        out::println(&format!("{state}; not pushed"));
     } else {
         out::println(&format!("atlas ingest — FAIL [{}]: {}", s("code"), s("error")));
     }
 }
 
-/// `shlex.split(s)` (POSIX mode, no comments).
-pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut have = false;
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        match c {
-            ' ' | '\t' | '\n' | '\r' => {
-                if have {
-                    out.push(std::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            '\'' => {
-                have = true;
-                loop {
-                    match it.next() {
-                        Some('\'') => break,
-                        Some(x) => cur.push(x),
-                        None => return Err("No closing quotation".into()),
-                    }
-                }
-            }
-            '"' => {
-                have = true;
-                loop {
-                    match it.next() {
-                        Some('"') => break,
-                        Some('\\') => match it.next() {
-                            Some(x) if x == '"' || x == '\\' => cur.push(x),
-                            Some(x) => {
-                                cur.push('\\');
-                                cur.push(x);
-                            }
-                            None => return Err("No closing quotation".into()),
-                        },
-                        Some(x) => cur.push(x),
-                        None => return Err("No closing quotation".into()),
-                    }
-                }
-            }
-            '\\' => {
-                have = true;
-                match it.next() {
-                    Some(x) => cur.push(x),
-                    None => return Err("No escaped character".into()),
-                }
-            }
-            x => {
-                have = true;
-                cur.push(x);
-            }
-        }
-    }
-    if have {
-        out.push(cur);
-    }
-    Ok(out)
-}
-
-/// `admission_command(flag)`.
-pub fn admission_command(flag: Option<&str>) -> Result<Option<Vec<String>>, String> {
-    let raw_cmd = match flag.filter(|f| !f.is_empty()) {
-        Some(f) => f.to_string(),
-        None => pyval::strip(&std::env::var(ADMISSION_ENV).unwrap_or_default()).to_string(),
+/// `admission_command(root, flag)`: the deployment-pinned admission executable.
+pub fn admission_command(root: &Path, flag: Option<&str>) -> Result<Vec<String>, IngestError> {
+    let command = match crate::core::deployment::trusted_command(root, "raw_admission", ADMISSION_ENV) {
+        Ok(c) => paths::s(&c),
+        Err(e) => return fail(5, "ADM-INTERNAL", format!("untrusted admission command: {e}")),
     };
-    if !raw_cmd.is_empty() {
-        return shlex_split(&raw_cmd).map(Some);
+    if let Some(f) = flag.filter(|f| !f.is_empty())
+        && f != command
+    {
+        return fail(5, "ADM-INTERNAL", "--admission-cmd differs from trusted deployment");
     }
-    Ok(crate::util::which("atlas-raw-admission").map(|p| vec![paths::s(&p)]))
+    Ok(vec![command])
 }
 
-fn preflight(root: &Path) -> Result<Obj, IngestError> {
+fn trusted_signers(root: &Path, requested: Option<&str>) -> Result<PathBuf, IngestError> {
+    receipts::trusted_signers(root, requested)
+        .or_else(|e| fail(4, "ADM-SIGNER-UNTRUSTED", format!("receipt signature unchecked: {e}")))
+}
+
+fn require_signature(root: &Path, data: &Obj, requested: Option<&str>) -> Result<(), IngestError> {
+    let (ok, code, msg) = receipts::verify_signature(data, &trusted_signers(root, requested)?);
+    if !ok {
+        return fail(4, &code, msg);
+    }
+    Ok(())
+}
+
+/// `_ingest_schema(root)`: the merged schema; overlays cannot change raw capabilities.
+fn ingest_schema(root: &Path) -> Result<Obj, IngestError> {
     let schema = match load_schema(root) {
         Ok(s) => s,
         Err(e) => {
@@ -166,8 +181,27 @@ fn preflight(root: &Path) -> Result<Obj, IngestError> {
             );
         }
     };
+    let name = contract_filename(root).unwrap_or_else(|| "CONTRACT.json".into());
+    if let Err(stamp_error) = compute_stamp_shape(&name, &schema) {
+        return fail(3, "stamp_shape", stamp_error);
+    }
+    let (merged, mut issues, _) = crate::core::overlay::merge_overlays(&schema, root);
+    issues.extend(capabilities::validate(&schema, &name, true));
+    issues.extend(capabilities::validate(&merged, &name, true));
+    if let Some(first) = issues.first() {
+        let g = |k: &str| pyval::str_(first.get(k).unwrap_or(&Value::Null));
+        return fail(3, &g("id"), g("msg"));
+    }
+    if merged.get("capabilities") != schema.get("capabilities") {
+        return fail(3, "schema_v2", "an overlay cannot change raw admission capabilities");
+    }
+    Ok(merged)
+}
+
+fn preflight(root: &Path) -> Result<Obj, IngestError> {
+    let schema = ingest_schema(root)?;
     let caps = effective(Some(&schema)).raw;
-    if !pyval::truthy_opt(caps.get("enabled")) {
+    if caps.get("enabled") != Some(&Value::Bool(true)) {
         return fail(
             3,
             "RAW-CAPABILITY-DISABLED",
@@ -181,12 +215,132 @@ fn preflight(root: &Path) -> Result<Obj, IngestError> {
             "raw ingestion needs the store to be a Git repository root",
         );
     }
+    let store = schema.get("atlas_id");
+    let grants = match crate::core::deployment::deployment(root) {
+        Ok(d) => d.get("raw_ingest_stores").cloned(),
+        Err(e) => return fail(3, "ADM-RAW-DISABLED", e),
+    };
+    let granted = match (store, &grants) {
+        (Some(Value::String(s)), Some(Value::Object(g))) if !s.is_empty() => pyval::eq(
+            g.get(s).unwrap_or(&Value::Null),
+            caps.get("security_domain").unwrap_or(&Value::Null),
+        ),
+        _ => false,
+    };
+    if !granted {
+        return fail(
+            3,
+            "ADM-RAW-DISABLED",
+            "store and security domain are not enabled for raw admission in the deployment",
+        );
+    }
+    let store = store.and_then(Value::as_str).unwrap_or_default();
+    let now = chrono::Utc::now().fixed_offset();
+    let state = fleet_policy::load_state(store, None, root, &now, true, false);
+    if state.unknown_reason.is_some() || (state.binding.is_some() && state.entry.as_ref().is_none_or(Obj::is_empty)) {
+        return fail(3, "ADM-POLICY-UNKNOWN", "cannot establish store confidentiality");
+    }
+    let local_only = json!("confidential_local_only");
+    let entry_boundary = state.entry.as_ref().and_then(|e| e.get("confidentiality_boundary"));
+    if entry_boundary == Some(&local_only) || schema.get("confidentiality_boundary") == Some(&local_only) {
+        return fail(
+            3,
+            "ADM-RAW-DISABLED",
+            "confidential local stores cannot ingest raw content",
+        );
+    }
     let problems = raw::attribute_problems(root, &[], true);
     if !problems.is_empty() {
         let parts: Vec<String> = problems.iter().map(|(p, m)| format!("{p}: {m}")).collect();
         return fail(3, "RAW-ATTRIBUTES", parts.join("; "));
     }
     Ok(schema)
+}
+
+/// `_graph_gate(root, schema, chain)`: the proposed checkout must verify and compile.
+fn graph_gate(root: &Path, schema: &Obj, chain: &[(&str, String)]) -> Result<(), IngestError> {
+    let store = raw::or_str(schema.get("atlas_id"));
+    let version = schema_version(Some(schema));
+    let report = raw::validate_store(root, schema, true, Some(&store), "staging", true);
+    let mut problems: Vec<Obj> = report.critical.clone();
+    if problems.is_empty() {
+        let pages = paths::iter_concept_md(root, &staging_dir_name(Some(schema)));
+        let (crit, _, referenced) =
+            provenance::check_store(root, &pages, &report.envelopes, Some(&store), true, &version);
+        problems = crit;
+        let orphan = report.envelopes.iter().any(|(k, _)| !referenced.contains(k))
+            || report
+                .warnings
+                .iter()
+                .any(|f| f.get("id") == Some(&json!("RAW-ORPHAN")));
+        if orphan {
+            return fail(4, "RAW-ORPHAN", "an orphan cannot be handed to the publisher");
+        }
+    }
+    if let Some(first) = problems.first() {
+        let g = |f: &Obj, k: &str| pyval::str_(f.get(k).unwrap_or(&Value::Null));
+        let parts: Vec<String> = problems
+            .iter()
+            .map(|f| format!("{} {}: {}", g(f, "id"), g(f, "path"), g(f, "msg")))
+            .collect();
+        return fail(
+            4,
+            &g(first, "id"),
+            format!("store-side verification failed: {}", parts.join("; ")),
+        );
+    }
+    let link = |k: &str| {
+        chain
+            .iter()
+            .find(|(x, _)| *x == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    for (key, kinds, edge, target) in [
+        ("memory", &GIST_PARENT_TYPES[..], "derived_from", "raw"),
+        ("gist", &["gist"][..], "derived_from", "memory"),
+        ("schema", &["schema"][..], "related", "gist"),
+    ] {
+        let meta = provenance::page_meta(&root.join(link(key)), &version);
+        let kind_ok = matches!(meta.get("type"), Some(Value::String(t)) if kinds.contains(&t.as_str()));
+        if !kind_ok || !has_edge(&meta, edge, &link(target)) {
+            return fail(4, "page_contract", format!("incomplete {key} layer"));
+        }
+    }
+    let args = crate::commands::validate::ValidateArgs {
+        root: Some(paths::s(root)),
+        as_json: true,
+        dry_run: true,
+        verify_payloads: true,
+        ..Default::default()
+    };
+    let (result, output) = out::capture(|| crate::commands::validate::run_args(&args));
+    if result != 0 {
+        return fail(
+            4,
+            "validation",
+            format!("graph validation failed (compile exit {result})"),
+        );
+    }
+    let doc = jsonutil::loads(&output).map_err(|e| IngestError::Internal(e.0))?;
+    let orphan = doc
+        .get("warnings")
+        .and_then(Value::as_array)
+        .is_some_and(|w| w.iter().any(|f| f.get("id") == Some(&json!("RAW-ORPHAN"))));
+    if orphan {
+        return fail(4, "RAW-ORPHAN", "compile found an orphan");
+    }
+    Ok(())
+}
+
+fn has_edge(meta: &Obj, kind: &str, target: &str) -> bool {
+    match meta.get("relates_to") {
+        Some(Value::Array(items)) => items.iter().any(|item| {
+            item.as_object()
+                .is_some_and(|i| i.get("kind") == Some(&json!(kind)) && i.get("path") == Some(&json!(target)))
+        }),
+        _ => false,
+    }
 }
 
 fn is_relative_to(path: &str, base: &str) -> bool {
@@ -203,7 +357,7 @@ fn find_duplicate(root: &Path, content_hash: &str, domain: Option<&Value>, stagi
             continue;
         };
         let adm = raw::as_obj(env.meta.get("admission")).cloned().unwrap_or_default();
-        let domain_ok = match domain {
+        let domain_ok = match domain.filter(|d| !d.is_null()) {
             None => true,
             Some(d) => pyval::eq(adm.get("security_domain").unwrap_or(&Value::Null), d),
         };
@@ -214,36 +368,17 @@ fn find_duplicate(root: &Path, content_hash: &str, domain: Option<&Value>, stagi
     None
 }
 
-const TS_MARK: char = '\u{E000}';
-
-/// YAML value -> JSON for `safe_dump`, keeping timestamps dumpable as plain scalars.
-fn yval_dumpable(v: &YVal) -> Value {
-    match v {
-        YVal::Timestamp(s) => Value::String(format!("{TS_MARK}{s}")),
-        YVal::Seq(items) => Value::Array(items.iter().map(yval_dumpable).collect()),
-        YVal::Map(items) => {
-            let mut m = Obj::new();
-            for (k, val) in items {
-                let key = match pyyaml::to_json(k) {
-                    Value::String(s) => s,
-                    other => pyval::str_(&other),
-                };
-                m.insert(key, yval_dumpable(val));
-            }
-            Value::Object(m)
-        }
-        other => pyyaml::to_json(other),
+fn dump_opts(allow_unicode: bool) -> DumpOpts {
+    DumpOpts {
+        sort_keys: false,
+        allow_unicode,
+        default_flow_style: false,
+        ..Default::default()
     }
 }
 
 fn dump_unicode(v: &Value) -> String {
-    let opts = DumpOpts {
-        sort_keys: false,
-        allow_unicode: true,
-        default_flow_style: false,
-        ..Default::default()
-    };
-    safe_dump(v, &opts).replace(TS_MARK, "")
+    safe_dump(v, &dump_opts(true))
 }
 
 fn file_name(p: &Path) -> String {
@@ -252,11 +387,93 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// `append_derived_from(page, target_rel, target_hash)` (idempotent).
-pub fn append_derived_from(page: &Path, target_rel: &str, target_hash: &str) -> Result<bool, IngestError> {
-    let bytes = std::fs::read(page).map_err(|e| crash(jsonutil::oserror(&e, page)))?;
-    let text = String::from_utf8(bytes).map_err(|_| crash(format!("'utf-8' codec can't decode {}", page.display())))?;
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+/// `str.splitlines(keepends=True)`.
+fn splitlines_keepends(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let is_break = matches!(
+            c,
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        );
+        if is_break {
+            let mut end = i + c.len_utf8();
+            if c == '\r' && it.peek().map(|(_, n)| *n) == Some('\n') {
+                it.next();
+                end += 1;
+            }
+            out.push(&s[start..end]);
+            start = end;
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// `_append_legacy_edge(fm, edges, edge)`: add one edge to SCHEMA 1.x frontmatter text.
+fn append_legacy_edge(fm: &str, edges: &[Value], edge: &Value) -> String {
+    let lines = splitlines_keepends(fm);
+    let groups = crate::core::frontmatter::legacy_entries(fm);
+    let mut line_index = 0usize;
+    let span = |a: usize, b: usize| -> usize { lines.iter().skip(a).take(b.saturating_sub(a)).map(|l| l.len()).sum() };
+    for group in &groups {
+        let first = line_index;
+        line_index += group.len();
+        if group.is_empty() || !RELATES_RE.is_match(group[0]) {
+            continue;
+        }
+        let indentation = group
+            .iter()
+            .find_map(|line| ITEM_RE.captures(line).map(|m| m[1].chars().count()));
+        let Some(indentation) = indentation else {
+            let mut all: Vec<Value> = edges.to_vec();
+            all.push(edge.clone());
+            let replacement = dump_unicode(&json!({"relates_to": all}));
+            let start = span(0, first);
+            let stop = start + span(first, (first + group.len()).min(lines.len()));
+            return format!("{}{replacement}{}", &fm[..start], &fm[stop.min(fm.len())..]);
+        };
+        let rendered = dump_unicode(&json!([edge]));
+        let mut rendered: String = splitlines_keepends(&rendered)
+            .iter()
+            .map(|l| format!("{}{l}", " ".repeat(indentation)))
+            .collect();
+        let offset = span(0, line_index).min(fm.len());
+        if offset > 0 && !fm[..offset].ends_with(['\n', '\r']) {
+            rendered = format!("\n{rendered}");
+        }
+        return format!("{}{rendered}{}", &fm[..offset], &fm[offset..]);
+    }
+    let mut fm = fm.to_string();
+    if !fm.is_empty() && !fm.ends_with(['\n', '\r']) {
+        fm.push('\n');
+    }
+    fm + &dump_unicode(&json!({"relates_to": [edge]}))
+}
+
+fn read_text(page: &Path) -> Result<String, IngestError> {
+    let bytes = std::fs::read(page).map_err(|e| os_err(&e, page))?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        IngestError::Internal(format!(
+            "'utf-8' codec can't decode byte 0x{:02x} in position {}: invalid start byte",
+            e.as_bytes().get(e.utf8_error().valid_up_to()).copied().unwrap_or(0),
+            e.utf8_error().valid_up_to()
+        ))
+    })?;
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// `append_derived_from(page, target_rel, target_hash, version)` (idempotent).
+pub fn append_derived_from(
+    page: &Path,
+    target_rel: &str,
+    target_hash: &str,
+    version: &str,
+) -> Result<bool, IngestError> {
+    let text = read_text(page)?;
     let name = file_name(page);
     if !text.starts_with("---\n") {
         return fail(2, "frontmatter", format!("{name} has no frontmatter"));
@@ -266,67 +483,231 @@ pub fn append_derived_from(page: &Path, target_rel: &str, target_hash: &str) -> 
     };
     let fm = text.get(4..end + 1).unwrap_or("");
     let rest = &text[end + 1..];
-    let meta = match pyyaml::safe_load(fm) {
-        Ok(m) => m,
-        Err(e) => return fail(2, "frontmatter", format!("{name} has invalid frontmatter: {e}")),
+    let edge = json!({"path": target_rel, "kind": "derived_from", "target_hash": target_hash});
+    let same = |e: &Value| {
+        e.as_object().is_some_and(|e| {
+            e.get("path") == Some(&json!(target_rel))
+                && e.get("target_hash") == Some(&json!(target_hash))
+                && e.get("kind") == Some(&json!("derived_from"))
+        })
     };
-    let Some(Value::Object(mut meta)) = meta.as_ref().map(yval_dumpable) else {
+    let meta = match raw::load_yaml(fm) {
+        Ok(m) => m,
+        Err(e) => {
+            if version == "2.0" {
+                return fail(2, "frontmatter", format!("{name} has invalid frontmatter: {}", e.0));
+            }
+            let meta = provenance::page_meta(page, version);
+            let edges = match meta.get("relates_to") {
+                None => Vec::new(),
+                Some(Value::Array(items)) => items.clone(),
+                Some(_) => return fail(2, "frontmatter", format!("{name} relates_to must be a list")),
+            };
+            if edges.iter().any(same) {
+                return Ok(false);
+            }
+            let new = format!("---\n{}{rest}", append_legacy_edge(fm, &edges, &edge));
+            std::fs::write(page, new).map_err(|e| os_err(&e, page))?;
+            return Ok(true);
+        }
+    };
+    let Some(Value::Object(mut meta)) = meta else {
         return fail(2, "frontmatter", format!("{name} frontmatter must be a mapping"));
     };
     let edges = meta.entry("relates_to").or_insert_with(|| json!([]));
     let Some(edges) = edges.as_array_mut() else {
         return fail(2, "frontmatter", format!("{name} relates_to must be a list"));
     };
-    let exists = edges.iter().any(|e| {
-        e.as_object().is_some_and(|e| {
-            e.get("path") == Some(&json!(target_rel))
-                && e.get("target_hash") == Some(&json!(target_hash))
-                && e.get("kind") == Some(&json!("derived_from"))
-        })
-    });
-    if exists {
+    if edges.iter().any(same) {
         return Ok(false);
     }
-    edges.push(json!({"path": target_rel, "kind": "derived_from", "target_hash": target_hash}));
+    edges.push(edge);
     let new = format!("---\n{}{rest}", dump_unicode(&Value::Object(meta)));
-    std::fs::write(page, new).map_err(|e| crash(jsonutil::oserror(&e, page)))?;
+    std::fs::write(page, new).map_err(|e| os_err(&e, page))?;
     Ok(true)
 }
 
-type LinkSnapshot = (Vec<u8>, String);
+/// The chain created or reused by `_chain`: `raw`, `memory`, `gist`, `schema`.
+type Chain = Vec<(&'static str, String)>;
 
-fn snapshot_link(root: &Path, link: &str) -> Result<LinkSnapshot, IngestError> {
-    let content = std::fs::read(root.join(link)).map_err(|e| crash(jsonutil::oserror(&e, &root.join(link))))?;
-    let index = gitcmd::out(
-        root,
-        &["ls-files", "--format=%(objectmode) %(objectname) %(stage)", "--", link],
-        true,
-    )?;
-    if !index.is_empty() {
-        let lines = crate::util::splitlines(&index).len();
-        let stage = index.split_whitespace().nth(2).unwrap_or("");
-        if lines != 1 || stage != "0" {
-            return fail(3, "dirty", "--link has unresolved index conflicts");
-        }
-    }
-    Ok((content, index))
+fn parent_of(p: &str) -> String {
+    p.rfind('/').map(|i| p[..i].to_string()).unwrap_or_default()
 }
 
-fn restore_link(root: &Path, link: &str, snap: &LinkSnapshot) -> Result<(), IngestError> {
-    let (content, index) = snap;
-    std::fs::write(root.join(link), content).map_err(|e| crash(jsonutil::oserror(&e, &root.join(link))))?;
-    if !index.is_empty() {
-        let parts: Vec<&str> = index.split_whitespace().collect();
-        gitcmd::git(
-            root,
-            &["update-index", "--add", "--cacheinfo", parts[0], parts[1], link],
-            true,
-            None,
-        )?;
+fn join_rel(folder: &str, name: &str) -> String {
+    if folder.is_empty() || folder == "." {
+        name.to_string()
     } else {
-        gitcmd::git(root, &["update-index", "--force-remove", "--", link], true, None)?;
+        format!("{folder}/{name}")
     }
-    Ok(())
+}
+
+fn stem(p: &str) -> String {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[..i].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// `_chain(root, env, link, staging, progress, version=)`.
+fn chain(
+    root: &Path,
+    env: &raw::Envelope,
+    link: Option<&str>,
+    staging: &str,
+    progress: &dyn Fn(&str) -> Result<(), IngestError>,
+    version: &str,
+) -> Result<(Chain, bool, Vec<String>), IngestError> {
+    let mut changed: Vec<String> = Vec::new();
+    let captured = env
+        .meta
+        .get("captured_at")
+        .ok_or_else(|| crash("KeyError: 'captured_at'"))?;
+    let day: String = pyval::str_(captured).chars().take(10).collect();
+    let identity: String = env.content_hash().chars().skip(7).take(16).collect();
+    let sensitivity = env
+        .meta
+        .get("sensitivity")
+        .cloned()
+        .ok_or_else(|| crash("KeyError: 'sensitivity'"))?;
+    let create = |changed: &mut Vec<String>,
+                  path: &str,
+                  kind: &str,
+                  title: &str,
+                  prose: &str,
+                  edges: Value|
+     -> Result<(), IngestError> {
+        if has_symlink_component(root, &[path]) {
+            return fail(4, "destination", "unsafe chain destination");
+        }
+        let meta =
+            json!({"type": kind, "title": title, "created": day, "sensitivity": sensitivity, "relates_to": edges});
+        let text = format!("---\n{}---\n\n{prose}\n", safe_dump(&meta, &dump_opts(false)));
+        let dest = root.join(path);
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|e| os_err(&e, &dest))?;
+        f.write_all(text.as_bytes()).map_err(|e| os_err(&e, &dest))?;
+        changed.push(path.to_string());
+        Ok(())
+    };
+    let staging_abs = paths::pure(&root.join(staging));
+    let mut pages: Vec<(String, Obj)> = Vec::new();
+    for p in paths::iter_concept_md(root, staging) {
+        let is_link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link || paths::pure(&p).starts_with(&staging_abs) {
+            continue;
+        }
+        let rel = paths::relative_to(&p, root).unwrap_or_else(|| paths::rel(root, &p));
+        let meta = provenance::page_meta(&p, version);
+        match pages.iter_mut().find(|(k, _)| *k == rel) {
+            Some(slot) => slot.1 = meta,
+            None => pages.push((rel, meta)),
+        }
+    }
+    let is_type =
+        |m: &Obj, kinds: &[&str]| matches!(m.get("type"), Some(Value::String(t)) if kinds.contains(&t.as_str()));
+    let mut memory: Option<String> = link.map(str::to_string).or_else(|| {
+        pages
+            .iter()
+            .find(|(_, m)| is_type(m, &GIST_PARENT_TYPES) && has_edge(m, "derived_from", &env.path))
+            .map(|(p, _)| p.clone())
+    });
+    let mut linked = false;
+    match &memory {
+        None => {
+            let path = join_rel(&parent_of(&env.path), &format!("admission-{identity}.memory.md"));
+            create(
+                &mut changed,
+                &path,
+                "memory",
+                &format!("Admission on {day}"),
+                &format!(
+                    "On {day} this store received an approved source through the admission service. Its evidence is available through the verified provenance edge."
+                ),
+                json!([{"path": env.path, "kind": "derived_from", "target_hash": env.content_hash()}]),
+            )?;
+            memory = Some(path);
+        }
+        Some(m) if link.is_some() => {
+            linked = append_derived_from(&root.join(m), &env.path, &env.content_hash(), version)?;
+            if linked {
+                changed.push(m.clone());
+            }
+        }
+        Some(_) => {}
+    }
+    let memory = memory.unwrap_or_default();
+    progress("memory")?;
+    let folder = parent_of(&memory);
+    let local: Vec<&(String, Obj)> = pages.iter().filter(|(p, _)| parent_of(p) == folder).collect();
+    let gist = match local
+        .iter()
+        .find(|(_, m)| is_type(m, &["gist"]) && has_edge(m, "derived_from", &memory))
+    {
+        Some((p, _)) => p.clone(),
+        None => {
+            let gist = join_rel(&folder, &format!("{}.gist.md", stem(&memory)));
+            create(
+                &mut changed,
+                &gist,
+                "gist",
+                "Evidence provenance",
+                "The linked memory is supported by an admitted source. Follow its provenance to verify the original evidence.",
+                json!([{"path": memory, "kind": "derived_from"}]),
+            )?;
+            gist
+        }
+    };
+    progress("gist")?;
+    let schema = match local
+        .iter()
+        .find(|(_, m)| is_type(m, &["schema"]) && has_edge(m, "related", &gist))
+    {
+        Some((p, _)) => p.clone(),
+        None => {
+            let schema = join_rel(&folder, &format!("{}.schema.md", stem(&memory)));
+            create(
+                &mut changed,
+                &schema,
+                "schema",
+                "Evidence-backed memory",
+                "This schema groups evidence-backed knowledge by the memory that records its provenance.",
+                json!([{"path": gist, "kind": "related"}]),
+            )?;
+            let index = join_rel(&folder, "index.md");
+            if has_symlink_component(root, &[&index]) {
+                return fail(4, "destination", "unsafe index destination");
+            }
+            let dest = root.join(&index);
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&dest)
+                .map_err(|e| os_err(&e, &dest))?;
+            let name = schema.rsplit('/').next().unwrap_or(&schema);
+            f.write_all(format!("\n- [Evidence-backed memory](<{name}>)\n").as_bytes())
+                .map_err(|e| os_err(&e, &dest))?;
+            changed.push(index);
+            schema
+        }
+    };
+    progress("schema")?;
+    Ok((
+        vec![
+            ("raw", env.path.clone()),
+            ("memory", memory),
+            ("gist", gist),
+            ("schema", schema),
+        ],
+        linked,
+        changed,
+    ))
 }
 
 const FM_ORDER: [&str; 17] = [
@@ -396,6 +777,7 @@ fn pstr(p: &Path) -> String {
     paths::s(&paths::pure(p))
 }
 
+/// `_run_admission(cmd, source, artifact, workspace, opts)`.
 fn run_admission(
     cmd: &[String],
     source: &Path,
@@ -434,25 +816,13 @@ fn run_admission(
     c.args(&args[1..]);
     let proc = match gitcmd::run_capture(&mut c, None, Some(Duration::from_secs(300)), true) {
         Ok(p) => p,
+        // The timeout text would carry the full argv (including --source-uri credentials).
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            return fail(
-                5,
-                "ADM-INTERNAL",
-                format!(
-                    "admission command failed to run: {}",
-                    gitcmd::timeout_message(&args, 300)
-                ),
-            );
+            return fail(5, "ADM-INTERNAL", "admission command timed out");
         }
-        Err(e) => {
-            return fail(
-                5,
-                "ADM-INTERNAL",
-                format!("admission command failed to run: {}", gitcmd::spawn_error(&e, &args[0])),
-            );
-        }
+        Err(_) => return fail(5, "ADM-INTERNAL", "admission command failed to run"),
     };
-    let stdout = gitcmd::text(&proc.stdout);
+    let stdout = String::from_utf8(proc.stdout.clone()).map_err(|e| IngestError::Internal(e.to_string()))?;
     let stripped = pyval::strip(&stdout);
     let line = crate::util::splitlines(stripped)
         .last()
@@ -464,24 +834,29 @@ fn run_admission(
     } else {
         match jsonutil::loads(&line) {
             Ok(v @ Value::Object(_)) => v,
-            Ok(_) => return Err(crash("'list' object has no attribute 'get'")),
+            Ok(v) => {
+                return Err(crash(format!(
+                    "'{}' object has no attribute 'get'",
+                    match v {
+                        Value::Array(_) => "list",
+                        Value::String(_) => "str",
+                        Value::Bool(_) => "bool",
+                        Value::Number(n) if n.is_f64() => "float",
+                        Value::Number(_) => "int",
+                        _ => "NoneType",
+                    }
+                )));
+            }
             Err(_) => json!({}),
         }
     };
     let verdict = payload.get("verdict").filter(|v| !v.is_null());
     if proc.code != 0 || verdict.is_none() || verdict == Some(&json!("DENY")) {
-        let code = payload
-            .get("code")
-            .filter(|v| pyval::truthy(v))
-            .map(pyval::str_)
-            .unwrap_or_else(|| "ADM-INTERNAL".into());
-        let stderr = gitcmd::text(&proc.stderr);
-        let msg = match payload.get("message").filter(|v| pyval::truthy(v)) {
-            Some(m) => pyval::str_(m),
-            None if !stderr.is_empty() => pyval::strip(&stderr).chars().take(300).collect(),
-            None => format!("admission exited {}", proc.code),
+        let code = match payload.get("code") {
+            Some(Value::String(c)) if ADMISSION_DIAGNOSTIC_CODES.contains(&c.as_str()) => c.clone(),
+            _ => "ADM-INTERNAL".into(),
         };
-        return fail(4, &code, format!("admission denied: {msg}"));
+        return fail(4, &code, "admission denied");
     }
     Ok(payload)
 }
@@ -647,8 +1022,40 @@ struct Opts {
     as_json: bool,
 }
 
-fn nonempty(v: Option<String>) -> Option<String> {
-    v.filter(|s| !s.is_empty())
+impl Opts {
+    /// The `**o` keyword dict, as `json.dumps(..., sort_keys=True)` sees it.
+    fn as_value(&self) -> Value {
+        let s = |v: &Option<String>| v.as_ref().map(|x| json!(x)).unwrap_or(Value::Null);
+        json!({
+            "folder": s(&self.folder),
+            "slug": s(&self.slug),
+            "date": s(&self.date),
+            "title": s(&self.title),
+            "origin": s(&self.origin),
+            "description": s(&self.description),
+            "sensitivity": self.sensitivity,
+            "media_type": s(&self.media_type),
+            "source_uri": s(&self.source_uri),
+            "bundle": s(&self.bundle),
+            "lfs_objects": s(&self.lfs_objects),
+            "admission_cmd": s(&self.admission_cmd),
+            "policy": s(&self.policy),
+            "signing_key": s(&self.signing_key),
+            "public_key": s(&self.public_key),
+            "audit_log": s(&self.audit_log),
+            "quota_approvals": s(&self.quota_approvals),
+            "policy_version": s(&self.policy_version),
+            "approval_ref": s(&self.approval_ref),
+            "allowed_signers": s(&self.allowed_signers),
+            "link": s(&self.link),
+            "no_commit": self.no_commit,
+            "as_json": self.as_json,
+        })
+    }
+}
+
+fn nonempty(v: &Option<String>) -> Option<String> {
+    v.clone().filter(|s| !s.is_empty())
 }
 
 /// `atlas ingest`.
@@ -680,11 +1087,22 @@ pub fn run(m: &Matches) -> i32 {
     };
     let r = store_root(m.str("root").as_deref());
     let source = m.str("source");
-    let lock = match acquire_store_lock(&r, "ingest") {
-        Ok(l) => Some(l),
+    let s = |v: &Option<String>| v.as_ref().map(|x| json!(x)).unwrap_or(Value::Null);
+    let identity = pyjson::dumps(&json!([
+        paths::s(&r),
+        s(&source),
+        s(&o.bundle),
+        s(&o.folder),
+        s(&o.slug),
+        s(&o.link),
+        o.no_commit
+    ]));
+    let tag = format!("resume:ingest:{}", raw::sha256_hex(identity.as_bytes()));
+    let lock = match acquire_store_lock(&r, &tag) {
+        Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return report_err(
-                &o,
+                o.as_json,
                 &r,
                 IngestError::Fail(5, "lock".into(), "store writer lock is busy".into()),
             );
@@ -694,27 +1112,32 @@ pub fn run(m: &Matches) -> i32 {
                 "cannot acquire store writer lock: {}",
                 jsonutil::oserror(&e, &r.join(LOCK_NAME))
             );
-            return report_err(&o, &r, IngestError::Fail(3, "lock".into(), msg));
+            return report_err(o.as_json, &r, IngestError::Fail(3, "lock".into(), msg));
         }
     };
     let res = run_inner(&r, source.as_deref(), &mut o);
-    if let Some(l) = &lock {
-        release_store_lock(l);
-    }
+    release_store_lock(&lock);
     match res {
         Ok(c) => c,
-        Err(e) => report_err(&o, &r, e),
+        Err(e) => report_err(o.as_json, &r, e),
     }
 }
 
-fn report_err(o: &Opts, r: &Path, e: IngestError) -> i32 {
+fn report_err(as_json: bool, r: &Path, e: IngestError) -> i32 {
     match e {
         IngestError::Fail(code, finding, msg) => {
             emit(
-                o.as_json,
+                as_json,
                 &json!({"ok": false, "code": finding, "error": msg, "root": paths::s(r)}),
             );
             code
+        }
+        IngestError::Os(msg) | IngestError::Internal(msg) => {
+            emit(
+                as_json,
+                &json!({"ok": false, "code": "ADM-INTERNAL", "error": msg, "root": paths::s(r)}),
+            );
+            4
         }
         IngestError::Crash(msg) => {
             out::eprintln(&format!("Error: {msg}"));
@@ -723,13 +1146,32 @@ fn report_err(o: &Opts, r: &Path, e: IngestError) -> i32 {
     }
 }
 
+fn staging_parts_ok(staging: &str) -> bool {
+    let p = Path::new(staging);
+    let parts: Vec<String> = p
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    !(p.is_absolute()
+        || parts.is_empty()
+        || parts.iter().any(|x| x == "..")
+        || parts[0] == ".git"
+        || parts[0] == ".atlas")
+}
+
 fn run_inner(r: &Path, source: Option<&str>, o: &mut Opts) -> Result<i32, IngestError> {
     let schema = preflight(r)?;
-    let staging = paths::s(&paths::pure(Path::new(&staging_dir_name(Some(&schema)))));
+    let version = schema_version(Some(&schema));
+    let staging_name = staging_dir_name(Some(&schema));
+    if !staging_parts_ok(&staging_name) {
+        return fail(3, "schema_contract", "invalid configured staging directory");
+    }
+    let staging = paths::s(&paths::pure(Path::new(&staging_name)));
     let caps = effective(Some(&schema)).raw;
     let domain = caps.get("security_domain").cloned();
     let store_key = raw::or_str(schema.get("atlas_id"));
-    if let Some(link) = nonempty(o.link.clone()) {
+    if let Some(link) = nonempty(&o.link) {
         let link_path = paths::resolve(&r.join(&link));
         let rr = paths::resolve(r);
         let Some(canonical) = paths::relative_to(&link_path, &rr) else {
@@ -744,9 +1186,23 @@ fn run_inner(r: &Path, source: Option<&str>, o: &mut Opts) -> Result<i32, Ingest
         if has_symlink_component(r, &[&canonical]) || (lexical != a && lexical != b) {
             return fail(2, "usage", format!("--link page {link} must not be or cross a symlink"));
         }
+        let alias = match paths::raw_alias(r, &link_path, None) {
+            Ok(a) => a,
+            Err(crate::core::xref::AliasError::Os(m)) => return Err(IngestError::Os(m)),
+            Err(e) => return Err(crash(e)),
+        };
+        let kind_ok = matches!(
+            provenance::page_meta(&link_path, &version).get("type"),
+            Some(Value::String(t)) if GIST_PARENT_TYPES.contains(&t.as_str())
+        );
+        if link_path.extension().is_none_or(|e| e != "md") || is_relative_to(&canonical, &staging) || alias || !kind_ok
+        {
+            return fail(2, "usage", "--link must be a memory page outside staging");
+        }
+        if !gitcmd::out(r, &["--literal-pathspecs", "ls-files", "-u", "--", &canonical], true)?.is_empty() {
+            return fail(3, "dirty", "--link has unresolved index conflicts");
+        }
         o.link = Some(canonical);
-    } else {
-        o.link = None;
     }
     if gitcmd::is_repo(r) && gitcmd::head_commit(r).is_some() {
         let dirty: Vec<String> = gitcmd::dirty_paths(r)?
@@ -766,51 +1222,112 @@ fn run_inner(r: &Path, source: Option<&str>, o: &mut Opts) -> Result<i32, Ingest
             );
         }
     }
-    let workspace = crate::util::mkdtemp("atlas-ingest-").map_err(crash)?;
+    let src = match source.filter(|s| !s.is_empty()) {
+        Some(s) if nonempty(&o.bundle).is_none() => Some(paths::resolve(&paths::expanduser(s))),
+        _ => None,
+    };
+    if let Some(src) = &src
+        && !src.is_file()
+    {
+        return fail(2, "usage", format!("source {} is not a file", source.unwrap_or("")));
+    }
+    let source_digest = match &src {
+        Some(p) => Some(raw::stream_sha256(p).map_err(|e| os_err(&e, p))?.0),
+        None => None,
+    };
+    let request_doc = json!([
+        paths::s(r),
+        store_key,
+        domain.clone().unwrap_or(Value::Null),
+        src.as_ref().map(|p| paths::s(p)).unwrap_or_else(|| "None".into()),
+        source_digest.clone().map(Value::String).unwrap_or(Value::Null),
+        o.as_value()
+    ]);
+    let request = raw::sha256_hex(pyjson::dumps_with(&request_doc, &pyjson::Opts::default().sorted()).as_bytes());
+    let workspace = ingest_workspace::workspace_for(r, &request)?;
+    let mut keep_workspace = workspace.join("manifest.json").is_file();
     let res = run_workspace(
         r,
-        source,
         o,
         &schema,
+        &version,
         &staging,
         &caps,
         domain.as_ref(),
         &store_key,
+        src.as_deref(),
+        source_digest.as_deref(),
         &workspace,
+        &mut keep_workspace,
     );
-    let _ = std::fs::remove_dir_all(&workspace);
+    if !keep_workspace {
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
     res
+}
+
+fn init_admission(workspace: &Path) -> Result<PathBuf, IngestError> {
+    let admission = crate::util::mkdtemp_in(workspace, "tmp").map_err(|e| os_err(&e, workspace))?;
+    gitcmd::git(&admission, &["init", "-q"], true, None)?;
+    Ok(admission)
+}
+
+fn copy_file(src: &Path, dest: &Path) -> Result<(), IngestError> {
+    std::fs::copy(src, dest).map(|_| ()).map_err(|e| os_err(&e, src))
+}
+
+fn mkdirs(p: &Path) -> Result<(), IngestError> {
+    std::fs::create_dir_all(p).map_err(|e| os_err(&e, p))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_workspace(
     r: &Path,
-    source: Option<&str>,
     o: &Opts,
     schema: &Obj,
+    version: &str,
     staging: &str,
     caps: &Obj,
     domain: Option<&Value>,
     store_key: &str,
+    src: Option<&Path>,
+    source_digest: Option<&str>,
     workspace: &Path,
+    keep_workspace: &mut bool,
 ) -> Result<i32, IngestError> {
-    let (env_rel, rec_rel, ptr_rels, src_root, extra_objects): (String, String, Vec<String>, PathBuf, Option<PathBuf>);
-    if let Some(bundle_s) = nonempty(o.bundle.clone()) {
-        let bundle = paths::resolve(&paths::expanduser(&bundle_s));
+    let capture = workspace.join("capture");
+    if std::fs::symlink_metadata(&capture).is_ok_and(|m| m.file_type().is_symlink()) {
+        return fail(4, "destination", "unsafe admission checkpoint");
+    }
+    let (mut env_rel, mut rec_rel, ptr_rels, src_root, extra_objects): (
+        String,
+        String,
+        Vec<String>,
+        PathBuf,
+        Option<PathBuf>,
+    );
+    let bundle_opt = nonempty(&o.bundle);
+    if bundle_opt.is_some() || capture.is_dir() {
+        let mut bundle = match &bundle_opt {
+            Some(b) => paths::resolve(&paths::expanduser(b)),
+            None => capture.clone(),
+        };
+        if capture.is_dir() && !bundle.exists() {
+            bundle = capture.clone();
+        }
+        if file_name(&bundle).starts_with(INGEST_WORKSPACE_PREFIX) && bundle.join("manifest.json").is_file() {
+            bundle = bundle.join("capture");
+        }
         if !bundle.is_dir() {
             return fail(2, "usage", format!("--bundle {} is not a directory", paths::s(&bundle)));
         }
         (env_rel, rec_rel, ptr_rels) = bundle_files(&bundle)?;
         src_root = bundle;
-        extra_objects = nonempty(o.lfs_objects.clone()).map(|x| paths::resolve(&paths::expanduser(&x)));
+        extra_objects = nonempty(&o.lfs_objects).map(|x| paths::resolve(&paths::expanduser(&x)));
     } else {
-        let Some(source) = source.filter(|s| !s.is_empty()) else {
+        let Some(src) = src else {
             return fail(2, "usage", "a source file (or --bundle) is required");
         };
-        let src = paths::resolve(&paths::expanduser(source));
-        if !src.is_file() {
-            return fail(2, "usage", format!("source {source} is not a file"));
-        }
         for (key, v) in [("folder", &o.folder), ("slug", &o.slug)] {
             if v.as_deref().is_none_or(str::is_empty) {
                 return fail(2, "usage", format!("--{key} is required when admitting a source"));
@@ -831,19 +1348,8 @@ fn run_workspace(
                 "--folder must not be inside the configured staging directory",
             );
         }
-        let cmd = match admission_command(o.admission_cmd.as_deref()) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return fail(
-                    5,
-                    "ADM-INTERNAL",
-                    format!(
-                        "no admission available: pass --admission-cmd, set {ADMISSION_ENV}, or install atlas-raw-admission (or use --bundle)"
-                    ),
-                );
-            }
-            Err(e) => return Err(crash(e)),
-        };
+        let cmd = admission_command(r, o.admission_cmd.as_deref())?;
+        trusted_signers(r, o.allowed_signers.as_deref())?;
         for (key, v) in [
             ("policy", &o.policy),
             ("signing_key", &o.signing_key),
@@ -858,19 +1364,14 @@ fn run_workspace(
                 );
             }
         }
-        let (digest, _) = raw::stream_sha256(&src).map_err(|e| crash(jsonutil::oserror(&e, &src)))?;
-        let source_hash = format!("sha256:{digest}");
-        if let Some(dup) = find_duplicate(r, &source_hash, domain, staging) {
-            return dedup(r, schema, &dup, &source_hash, o);
-        }
-        let day = match nonempty(o.date.clone()) {
+        let day = match nonempty(&o.date) {
             Some(d) => d,
             None => chrono::Utc::now().format("%Y-%m-%d").to_string(),
         };
         if !DATE_RE.is_match(&day) {
             return fail(2, "usage", "--date must be YYYY-MM-DD");
         }
-        gitcmd::git(workspace, &["init", "-q"], true, None)?;
+        let mut admission = init_admission(workspace)?;
         let ex = |v: &Option<String>| paths::expanduser(v.as_deref().unwrap_or(""));
         let opts = AdmOpts {
             policy: ex(&o.policy),
@@ -878,7 +1379,7 @@ fn run_workspace(
             public_key: ex(&o.public_key),
             audit_log: ex(&o.audit_log),
             sensitivity: o.sensitivity.clone(),
-            media_type: nonempty(o.media_type.clone()).unwrap_or_else(|| "text/plain".into()),
+            media_type: nonempty(&o.media_type).unwrap_or_else(|| "text/plain".into()),
             extra: vec![
                 ("--source-uri", o.source_uri.clone()),
                 ("--quota-approvals", o.quota_approvals.clone()),
@@ -886,38 +1387,36 @@ fn run_workspace(
                 ("--large-object-approval-ref-id", o.approval_ref.clone()),
             ],
         };
-        let hash8: String = source_hash.chars().skip(7).take(8).collect();
+        let hash8: String = source_digest.unwrap_or("").chars().take(8).collect();
         let artifact = format!("{folder}/{day}-{slug}-{hash8}.raw.md");
-        run_admission(&cmd, &src, &artifact, workspace, &opts)?;
-        let (mut e, mut rc, mut p) = bundle_files(workspace)?;
-        let admitted =
-            raw::read_envelope(workspace, &e).map_err(|x| crash(jsonutil::oserror(&x, &workspace.join(&e))))?;
+        run_admission(&cmd, src, &artifact, &admission, &opts)?;
+        let (mut e, mut rc, mut p) = bundle_files(&admission)?;
+        let admitted = raw::read_envelope(&admission, &e).map_err(|x| os_err(&x, &admission.join(&e)))?;
         let ahash8: String = admitted.content_hash().chars().skip(7).take(8).collect();
         if ahash8 != hash8 {
-            let _ = std::fs::remove_dir_all(workspace);
-            std::fs::create_dir(workspace).map_err(|x| crash(jsonutil::oserror(&x, workspace)))?;
-            gitcmd::git(workspace, &["init", "-q"], true, None)?;
+            // Transformed admission changed the bytes: re-admit at the bound name.
+            admission = init_admission(workspace)?;
             let artifact = format!("{folder}/{day}-{slug}-{ahash8}.raw.md");
-            run_admission(&cmd, &src, &artifact, workspace, &opts)?;
-            (e, rc, p) = bundle_files(workspace)?;
+            run_admission(&cmd, src, &artifact, &admission, &opts)?;
+            (e, rc, p) = bundle_files(&admission)?;
         }
         (env_rel, rec_rel, ptr_rels) = (e, rc, p);
-        src_root = workspace.to_path_buf();
+        src_root = admission;
         extra_objects = None;
     }
 
-    let mut destinations = vec![env_rel.clone(), rec_rel.clone()];
-    destinations.extend(ptr_rels.iter().cloned());
-    let staging_abs = r.join(staging);
+    let mut bundle_paths = vec![env_rel.clone(), rec_rel.clone()];
+    bundle_paths.extend(ptr_rels.iter().cloned());
+    let mut destinations = bundle_paths.clone();
+    let staging_abs = paths::pure(&r.join(staging));
     for d in &destinations {
         if let Some(dest) = join_under(r, &[d])
-            && paths::pure(&dest).starts_with(paths::pure(&staging_abs))
+            && paths::pure(&dest).starts_with(&staging_abs)
         {
             return fail(4, "usage", format!("staging destination {d} is not allowed"));
         }
     }
-    let env =
-        raw::read_envelope(&src_root, &env_rel).map_err(|x| crash(jsonutil::oserror(&x, &src_root.join(&env_rel))))?;
+    let env = raw::read_envelope(&src_root, &env_rel).map_err(|x| os_err(&x, &src_root.join(&env_rel)))?;
     if let Some(err) = &env.error {
         return fail(4, "frontmatter", format!("admitted envelope invalid: {err}"));
     }
@@ -926,26 +1425,32 @@ fn run_workspace(
         ("origin", o.origin.clone()),
         ("description", o.description.clone()),
     ];
-    let env_file = safe_bundle_file(&src_root, &env_rel)?;
-    let mut rewritten = std::fs::read(&env_file).map_err(|x| crash(jsonutil::oserror(&x, &env_file)))?;
+    let mut rewritten = env.data.clone();
     if overrides.iter().any(|(_, v)| v.is_some()) {
         rewritten = rewrite_frontmatter(&rewritten, &overrides)?;
     }
-    let env = raw::parse_envelope(&env_rel, rewritten.clone());
-    let rec_file = safe_bundle_file(&src_root, &rec_rel)?;
-    let rec_text = std::fs::read_to_string(&rec_file).map_err(|x| crash(jsonutil::oserror(&x, &rec_file)))?;
-    let receipt_value = jsonutil::loads(&rec_text).map_err(|e| crash(format!("{e:?}")))?;
-    let schema_errs = receipts::schema_errors(&receipt_value, Some(r));
-    let Value::Object(receipt_data) = receipt_value else {
-        return Err(crash("receipt is not a JSON object"));
-    };
+    let mut env = raw::parse_envelope(&env_rel, rewritten.clone());
+    let (recs, receipt_problems) = raw::load_receipts(&src_root);
+    if !receipt_problems.is_empty() || recs.len() != 1 {
+        let msg = receipt_problems
+            .first()
+            .map(|p| p.msg.clone())
+            .unwrap_or_else(|| "missing admitted receipt".into());
+        return fail(4, "ADM-RECEIPT-INVALID", msg);
+    }
+    let rec = recs[0].1.clone();
+    let mut receipt_data = rec.data.clone();
 
+    // Verification in the private workspace (fail closed). The incoming bundle
+    // is verified before any dedup decision so a forged envelope cannot borrow
+    // an existing hash.
     let mut problems: Vec<String> = Vec::new();
     for (code, sev, msg) in raw::check_envelope_fields(&env, caps) {
         if sev == "critical" {
             problems.push(format!("{code}: {msg}"));
         }
     }
+    let schema_errs = receipts::schema_errors(&Value::Object(receipt_data.clone()), Some(r));
     if !schema_errs.is_empty() {
         let first: Vec<String> = schema_errs.iter().take(3).cloned().collect();
         problems.push(format!("ADM-RECEIPT-INVALID: {}", first.join("; ")));
@@ -981,19 +1486,22 @@ fn run_workspace(
             problems.push(format!("{code}: {msg}"));
         }
     }
-    let signers = nonempty(o.allowed_signers.clone()).or_else(|| nonempty(std::env::var(SIGNERS_ENV).ok()));
-    let mut signature_verified = false;
-    if let Some(signers) = signers {
-        let (ok, code, msg) = receipts::verify_signature(&receipt_data, &paths::expanduser(&signers));
-        if !ok {
-            problems.push(format!("{code}: {msg}"));
-        }
-        signature_verified = ok;
+    let first_code = |problems: &[String]| problems[0].split(':').next().unwrap_or("").to_string();
+    if !problems.is_empty() {
+        return fail(
+            4,
+            &first_code(&problems),
+            format!("admitted bundle failed verification: {}", problems.join(" | ")),
+        );
     }
+    require_signature(r, &receipt_data, o.allowed_signers.as_deref())?;
     let mut objects: Vec<(String, PathBuf, String, i64)> = Vec::new();
     for prel in &ptr_rels {
         let pf = safe_bundle_file(&src_root, prel)?;
-        let data = std::fs::read(&pf).map_err(|x| crash(jsonutil::oserror(&x, &pf)))?;
+        let mut data = Vec::new();
+        std::fs::File::open(&pf)
+            .and_then(|f| f.take(raw::MAX_POINTER_BYTES as u64).read_to_end(&mut data))
+            .map_err(|x| os_err(&x, &pf))?;
         let Some((oid, size)) = raw::parse_lfs_pointer(&data) else {
             problems.push(format!("RAW-PAYLOAD-MISSING: {prel} is not an LFS pointer"));
             continue;
@@ -1002,7 +1510,7 @@ fn run_workspace(
             problems.push(format!("RAW-PAYLOAD-MISSING: LFS object for {prel} is not available"));
             continue;
         };
-        let (got, gsize) = raw::stream_sha256(&obj).map_err(|x| crash(jsonutil::oserror(&x, &obj)))?;
+        let (got, gsize) = raw::stream_sha256(&obj).map_err(|x| os_err(&x, &obj))?;
         if got != oid || gsize != size {
             problems.push(format!("RAW-HASH-MISMATCH: LFS object for {prel} is corrupt"));
             continue;
@@ -1033,15 +1541,40 @@ fn run_workspace(
         ));
     }
     if !problems.is_empty() {
-        let code = problems[0].split(':').next().unwrap_or("").to_string();
         return fail(
             4,
-            &code,
+            &first_code(&problems),
             format!("admitted bundle failed verification: {}", problems.join(" | ")),
         );
     }
-    if let Some(dup) = find_duplicate(r, &env.content_hash(), domain, staging) {
-        return dedup(r, schema, &dup, &env.content_hash(), o);
+
+    let mut rec_out = rec.clone();
+    let dup = find_duplicate(r, &env.content_hash(), domain, staging);
+    if let Some(dup) = &dup {
+        let existing = raw::read_envelope(r, dup).map_err(|x| os_err(&x, &r.join(dup)))?;
+        if !pyval::eq(
+            existing.meta.get("sensitivity").unwrap_or(&Value::Null),
+            env.meta.get("sensitivity").unwrap_or(&Value::Null),
+        ) {
+            return fail(
+                4,
+                "ADM-RECEIPT-MISMATCH",
+                "duplicate sensitivity differs from the canonical capture",
+            );
+        }
+        env = dedup(r, schema, dup, &env.content_hash(), o)?;
+        env_rel = dup.clone();
+        let rid = raw::as_obj(env.meta.get("admission"))
+            .map(|a| raw::or_str(a.get("receipt_id")))
+            .unwrap_or_default();
+        let (installed, _) = raw::load_receipts(r);
+        let found = raw::get_receipt(&installed, &rid)
+            .cloned()
+            .ok_or_else(|| crash(format!("KeyError: {}", pyjson::py_repr_str(&rid))))?;
+        rec_rel = found.path.clone();
+        receipt_data = found.data.clone();
+        rec_out = found;
+        destinations = Vec::new();
     }
     for d in &destinations {
         match join_under(r, &[d]) {
@@ -1062,111 +1595,215 @@ fn run_workspace(
         );
     }
 
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut created: Vec<(String, PathBuf, u64)> = Vec::new();
-    let link_snapshot = match &o.link {
-        Some(l) => Some(snapshot_link(r, l)?),
-        None => None,
+    let progress = |phase: &str| -> Result<(), IngestError> {
+        ingest_workspace::checkpoint(workspace, store_key, &env_rel, phase).map_err(IngestError::from)
     };
-    let publish = (|| -> Result<(bool, Option<String>), IngestError> {
-        for (prel, obj, oid, _size) in &objects {
-            let dest = gitcmd::lfs_object_path(r, oid)?.ok_or_else(|| crash("AssertionError"))?;
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|x| crash(jsonutil::oserror(&x, parent)))?;
-            }
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
-                Ok(mut target) => {
-                    let ino = target.metadata().map(|m| m.ino()).unwrap_or(0);
-                    created.push((oid.clone(), dest.clone(), ino));
-                    let mut src = std::fs::File::open(obj).map_err(|x| crash(jsonutil::oserror(&x, obj)))?;
-                    std::io::copy(&mut src, &mut target).map_err(crash)?;
+    if src_root != capture {
+        let saved = if bundle_opt.is_some() {
+            let saved = init_admission(workspace)?;
+            for rel in &bundle_paths {
+                let path = saved.join(rel);
+                if let Some(parent) = path.parent() {
+                    mkdirs(parent)?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(crash(jsonutil::oserror(&e, &dest))),
+                copy_file(&safe_bundle_file(&src_root, rel)?, &path)?;
             }
-            let pf = safe_bundle_file(&src_root, prel)?;
-            copy_new(&r.join(prel), &std::fs::read(&pf).map_err(crash)?, &mut written)?;
+            for (_, obj, oid, _) in &objects {
+                let dest = gitcmd::lfs_object_path(&saved, oid)?.ok_or_else(|| crash("AssertionError"))?;
+                if let Some(parent) = dest.parent() {
+                    mkdirs(parent)?;
+                }
+                copy_file(obj, &dest)?;
+            }
+            saved
+        } else {
+            src_root.clone()
+        };
+        if capture.exists() {
+            // The supplied bundle may have changed since the last attempt.
+            let previous = crate::util::mkdtemp_in(workspace, "tmp").map_err(|e| os_err(&e, workspace))?;
+            std::fs::rename(&capture, previous.join("capture")).map_err(|e| os_err(&e, &capture))?;
         }
-        copy_new(&r.join(&env_rel), &rewritten, &mut written)?;
-        let rf = safe_bundle_file(&src_root, &rec_rel)?;
-        copy_new(&r.join(&rec_rel), &std::fs::read(&rf).map_err(crash)?, &mut written)?;
-        let mut linked = false;
-        if let Some(l) = &o.link {
-            linked = append_derived_from(&r.join(l), &env_rel, &env.content_hash())?;
+        std::fs::rename(&saved, &capture).map_err(|e| os_err(&e, &saved))?;
+    }
+    *keep_workspace = true;
+    progress("verified")?;
+    let baseline = ingest_workspace::snapshot(r)?;
+    let candidate = ingest_workspace::checkout(r, workspace)?;
+    let published = (|| -> Result<(Chain, bool, Option<String>), IngestError> {
+        if dup.is_none() {
+            for (_, _, oid, _) in &objects {
+                let obj = lfs_source(&capture, oid, None)?;
+                let dest = gitcmd::lfs_object_path(&candidate, oid)?;
+                let (Some(obj), Some(dest)) = (obj, dest) else {
+                    return fail(4, "RAW-PAYLOAD-MISSING", "unsafe or absent staged object");
+                };
+                let rel = paths::relative_to(&dest, &candidate).unwrap_or_default();
+                if has_symlink_component(&candidate, &[&rel]) {
+                    return fail(4, "RAW-PAYLOAD-MISSING", "unsafe or absent staged object");
+                }
+                if !dest.exists() {
+                    if let Some(parent) = dest.parent() {
+                        mkdirs(parent)?;
+                    }
+                    copy_file(&obj, &dest)?;
+                }
+            }
+            for rel in &destinations {
+                use std::io::Write;
+                let path = candidate.join(rel);
+                if let Some(parent) = path.parent() {
+                    mkdirs(parent)?;
+                }
+                let data = if *rel == env_rel {
+                    rewritten.clone()
+                } else {
+                    let f = safe_bundle_file(&capture, rel)?;
+                    std::fs::read(&f).map_err(|e| os_err(&e, &f))?
+                };
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| os_err(&e, &path))?;
+                out.write_all(&data).map_err(|e| os_err(&e, &path))?;
+            }
         }
-        let report = raw::validate_store(r, schema, true, Some(store_key), "staging", true);
-        let mut mine_paths: BTreeSet<String> = destinations.iter().cloned().collect();
-        mine_paths.extend(["sample.raw.md", "sample.raw.blob", ".gitattributes"].map(String::from));
-        let mine: Vec<&Obj> = report
-            .critical
+        progress("raw")?;
+        let (chain, linked, changed) = chain(&candidate, &env, o.link.as_deref(), staging, &progress, version)?;
+        let mut all: Vec<String> = Vec::new();
+        for p in destinations
             .iter()
-            .filter(|f| {
-                f.get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|p| mine_paths.contains(p))
+            .chain(changed.iter())
+            .chain(chain.iter().map(|(_, v)| v))
+        {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+        if !all.is_empty() {
+            let mut args = vec!["add", "-f", "--"];
+            args.extend(all.iter().map(String::as_str));
+            gitcmd::git(&candidate, &args, true, None)?;
+        }
+        progress("index")?;
+        let rid = pyval::str_(receipt_data.get("receipt_id").unwrap_or(&Value::Null));
+        let validate = |proposed: &Path| -> Result<(), IngestError> {
+            crate::core::compile_v015::mesh_context(proposed, r, || {
+                let (installed, errors) = raw::load_receipts(proposed);
+                let same = raw::get_receipt(&installed, &rid)
+                    .is_some_and(|x| x.path == rec_out.path && x.data == rec_out.data && x.size == rec_out.size);
+                if !errors.is_empty() || !same {
+                    return fail(4, "ADM-RECEIPT-MISMATCH", "admitted receipt changed during ingest");
+                }
+                let gate_schema = if o.no_commit {
+                    ingest_schema(proposed)?
+                } else {
+                    schema.clone()
+                };
+                graph_gate(proposed, &gate_schema, &chain)
             })
-            .collect();
-        if let Some(first) = mine.first() {
-            let g = |f: &Obj, k: &str| pyval::str_(f.get(k).unwrap_or(&Value::Null));
-            let parts: Vec<String> = mine
-                .iter()
-                .map(|f| format!("{} {}: {}", g(f, "id"), g(f, "path"), g(f, "msg")))
-                .collect();
-            return fail(
-                4,
-                &g(first, "id"),
-                format!("store-side verification failed: {}", parts.join("; ")),
-            );
+        };
+        if o.no_commit {
+            ingest_workspace::index_checkout(&candidate, workspace, validate)??;
+        } else {
+            validate(&candidate)?;
         }
-        let mut commit_paths: Vec<String> = destinations.clone();
-        if let Some(l) = &o.link {
-            commit_paths.push(l.clone());
+        progress("validated")?;
+        let staged = gitcmd::git(&candidate, &["diff", "--cached", "--quiet"], false, None)?;
+        if staged.code != 0 && staged.code != 1 {
+            return fail(4, "validation", "could not inspect staged ingest changes");
         }
-        let mut args = vec!["add", "--"];
-        args.extend(commit_paths.iter().map(String::as_str));
-        gitcmd::git(r, &args, true, None)?;
         let mut commit = None;
-        if !o.no_commit {
+        if !all.is_empty() && !o.no_commit && staged.code == 1 {
+            let tree = gitcmd::out(&candidate, &["write-tree"], true)?;
             let msg = format!("atlas ingest: {}", file_name(Path::new(&env_rel)));
             let mut args = vec!["commit", "-q", "-m", &msg, "--"];
-            args.extend(commit_paths.iter().map(String::as_str));
-            gitcmd::git(r, &args, true, None)?;
-            commit = gitcmd::head_commit(r);
+            args.extend(all.iter().map(String::as_str));
+            gitcmd::git(&candidate, &args, true, None)?;
+            commit = gitcmd::head_commit(&candidate);
+            let remaining: Vec<String> = gitcmd::dirty_paths(&candidate)?
+                .into_iter()
+                .filter(|p| {
+                    p != ".atlas-upgrade.lock" && !p.starts_with(".atlas/indexes/") && !p.starts_with(".atlas/policy/")
+                })
+                .collect();
+            if commit.is_none()
+                || gitcmd::head_tree(&candidate).as_deref() != Some(tree.as_str())
+                || !remaining.is_empty()
+            {
+                return fail(4, "validation", "ingest commit differs from the validated tree");
+            }
         }
-        Ok((linked, commit))
+        progress("prepared")?;
+        if ingest_workspace::snapshot(r)? != baseline {
+            return fail(3, "dirty", "live checkout changed during ingest");
+        }
+        if !all.is_empty() {
+            ingest_workspace::exchange(r, &candidate)?;
+        }
+        progress("installed")?;
+        Ok((chain, linked, commit))
     })();
-    let (linked, commit) = match publish {
+    let (chain, linked, commit) = match published {
         Ok(v) => v,
-        Err(e) => {
-            for p in &written {
-                let _ = std::fs::remove_file(p);
-            }
-            if let (Some(l), Some(snap)) = (&o.link, &link_snapshot) {
-                restore_link(r, l, snap)?;
-            }
-            if !written.is_empty() && gitcmd::is_repo(r) {
-                let rels: Vec<String> = written.iter().filter_map(|p| paths::relative_to(p, r)).collect();
-                let mut args = vec!["reset", "-q", "--"];
-                args.extend(rels.iter().map(String::as_str));
-                let _ = gitcmd::git(r, &args, false, None);
-            }
-            for (oid, obj, ino) in &created {
-                if obj.exists()
-                    && std::fs::metadata(obj).map(|m| m.ino()).ok() == Some(*ino)
-                    && !lfs_object_shared(r, oid)
-                {
-                    let _ = std::fs::remove_file(obj);
+        Err(IngestError::Fail(code, finding, msg)) => {
+            return Err(IngestError::Fail(
+                code,
+                finding,
+                format!("{msg}; resume verified capture with --bundle {}", paths::s(workspace)),
+            ));
+        }
+        Err(IngestError::Os(msg)) => {
+            // A concurrent writer may have independently referenced a verified
+            // object. Preserve its cache entry without installing any pages.
+            for (_, _, oid, _) in &objects {
+                let dest = gitcmd::lfs_object_path(r, oid).ok().flatten();
+                let obj = lfs_source(&capture, oid, None).ok().flatten();
+                if let (Some(dest), Some(obj)) = (dest, obj) {
+                    let rel = paths::relative_to(&dest, r).unwrap_or_default();
+                    let changed = ingest_workspace::snapshot(r).map(|s| s != baseline).unwrap_or(true);
+                    if !dest.exists() && !has_symlink_component(r, &[&rel]) && changed && lfs_object_shared(r, oid) {
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::hard_link(&obj, &dest);
+                    }
                 }
             }
-            return Err(e);
+            return Err(IngestError::Os(msg));
         }
+        Err(e) => return Err(e),
     };
-    let payloads: Vec<Value> = objects.iter().map(|(p, ..)| json!(p)).collect();
+    *keep_workspace = false;
+    let env_parent = parent_of(&env_rel);
+    let items: Vec<Value> = receipt_data
+        .get("payloads")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let payloads: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let p = pyval::str_(item.get("path").unwrap_or(&Value::Null));
+            json!(join_rel(&env_parent, p.rsplit('/').next().unwrap_or(&p)))
+        })
+        .collect();
+    let lfs_oids: Vec<Value> = items
+        .iter()
+        .map(|item| item.get("lfs_oid").cloned().unwrap_or(Value::Null))
+        .collect();
+    let chain_obj: Obj = chain.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
     let g = |k: &str| receipt_data.get(k).cloned().unwrap_or(Value::Null);
+    let revision = if o.no_commit {
+        Value::Null
+    } else {
+        json!(gitcmd::head_commit(r))
+    };
     let payload = json!({
         "ok": true,
         "root": paths::s(r),
-        "deduplicated": false,
+        "deduplicated": dup.is_some(),
         "envelope": env_rel,
         "receipt": rec_rel,
         "receipt_id": g("receipt_id"),
@@ -1174,45 +1811,33 @@ fn run_workspace(
         "content_hash": env.content_hash(),
         "representation": env.representation(),
         "payloads": payloads,
-        "signature_verified": signature_verified,
+        "signature_verified": true,
         "linked": if linked { json!(o.link) } else { Value::Null },
         "commit": commit,
+        "chain": chain_obj,
+        "handoff": {
+            "state": if o.no_commit { "staged" } else { "awaiting_trusted_publisher" },
+            "revision": revision,
+            "lfs_oids": lfs_oids,
+            "remote_published": false,
+        },
     });
     emit(o.as_json, &payload);
     Ok(0)
 }
 
-fn copy_new(dest: &Path, data: &[u8], written: &mut Vec<PathBuf>) -> Result<(), IngestError> {
-    use std::io::Write;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|x| crash(jsonutil::oserror(&x, parent)))?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .map_err(|x| crash(jsonutil::oserror(&x, dest)))?;
-    written.push(dest.to_path_buf());
-    f.write_all(data).map_err(crash)
-}
-
-fn dedup(r: &Path, schema: &Obj, existing: &str, content_hash: &str, o: &Opts) -> Result<i32, IngestError> {
-    let env = raw::read_envelope(r, existing).map_err(|x| crash(jsonutil::oserror(&x, &r.join(existing))))?;
-    let (recs, _) = raw::load_receipts(r);
+/// `_dedup(...)`: re-verify the canonical capture before staging any additional provenance.
+fn dedup(r: &Path, schema: &Obj, existing: &str, content_hash: &str, o: &Opts) -> Result<raw::Envelope, IngestError> {
+    let env = raw::read_envelope(r, existing).map_err(|x| os_err(&x, &r.join(existing)))?;
+    let (recs, receipt_problems) = raw::load_receipts(r);
     let adm = raw::as_obj(env.meta.get("admission")).cloned().unwrap_or_default();
     let rec = raw::get_receipt(&recs, &raw::or_str(adm.get("receipt_id")));
     let caps = effective(Some(schema)).raw;
     let mut problems = raw::check_envelope_fields(&env, &caps);
     problems.extend(raw::check_receipt(&env, &recs, schema, None));
-    problems.extend(raw::check_payloads(
-        r,
-        &env,
-        true,
-        &mut RawReport::default(),
-        rec,
-        Some(&caps),
-    ));
     let bad = env.error.is_some()
+        || env.content_hash() != content_hash
+        || !receipt_problems.is_empty()
         || rec.is_none_or(|rec| {
             !raw::receipt_location_matches(r, &env, rec)
                 || !receipts::schema_errors(&Value::Object(rec.data.clone()), Some(r)).is_empty()
@@ -1226,43 +1851,15 @@ fn dedup(r: &Path, schema: &Obj, existing: &str, content_hash: &str, o: &Opts) -
         );
     }
     let rec = rec.unwrap();
-    let signers = nonempty(o.allowed_signers.clone()).or_else(|| nonempty(std::env::var(SIGNERS_ENV).ok()));
-    if let Some(signers) = signers {
-        let (ok, code, msg) = receipts::verify_signature(&rec.data, &paths::expanduser(&signers));
-        if !ok {
-            return fail(4, &code, msg);
-        }
+    require_signature(r, &rec.data, o.allowed_signers.as_deref())?;
+    if !raw::check_payloads(r, &env, true, &mut RawReport::default(), Some(rec), Some(&caps)).is_empty() {
+        return fail(
+            4,
+            "ADM-RECEIPT-INVALID",
+            "existing duplicate failed payload verification",
+        );
     }
-    let mut linked = false;
-    let mut commit = None;
-    if let Some(l) = &o.link {
-        let snap = snapshot_link(r, l)?;
-        let res = (|| -> Result<(bool, Option<String>), IngestError> {
-            let linked = append_derived_from(&r.join(l), existing, content_hash)?;
-            let mut commit = None;
-            if linked {
-                gitcmd::git(r, &["add", "--", l], true, None)?;
-                if !o.no_commit {
-                    let msg = format!("atlas ingest: link {}", file_name(Path::new(existing)));
-                    gitcmd::git(r, &["commit", "-q", "-m", &msg, "--", l], true, None)?;
-                    commit = gitcmd::head_commit(r);
-                }
-            }
-            Ok((linked, commit))
-        })();
-        match res {
-            Ok((a, b)) => (linked, commit) = (a, b),
-            Err(e) => {
-                restore_link(r, l, &snap)?;
-                return Err(e);
-            }
-        }
-    }
-    emit(
-        o.as_json,
-        &json!({"ok": true, "root": paths::s(r), "deduplicated": true, "envelope": existing, "content_hash": content_hash, "linked": if linked { json!(o.link) } else { Value::Null }, "commit": commit}),
-    );
-    Ok(0)
+    Ok(env)
 }
 
 #[cfg(test)]
@@ -1270,12 +1867,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shlex_split_matches_posix_mode() {
+    fn legacy_edge_appends_under_existing_list() {
+        let edge = json!({"path": "r.raw.md", "kind": "derived_from", "target_hash": "sha256:x"});
+        let fm = "type: memory\nrelates_to:\n  - path: a.md\n    kind: related\ntitle: T\n";
+        let got = append_legacy_edge(fm, &[], &edge);
         assert_eq!(
-            shlex_split(r#"a 'b c' "d \"e\" \x" f\ g"#).unwrap(),
-            vec!["a", "b c", r#"d "e" \x"#, "f g"]
+            got,
+            "type: memory\nrelates_to:\n  - path: a.md\n    kind: related\n  - path: r.raw.md\n    kind: derived_from\n    target_hash: sha256:x\ntitle: T\n"
         );
-        assert_eq!(shlex_split("''").unwrap(), vec![""]);
-        assert!(shlex_split("'x").is_err());
+        let got = append_legacy_edge("type: memory", &[], &edge);
+        assert_eq!(
+            got,
+            "type: memory\nrelates_to:\n- path: r.raw.md\n  kind: derived_from\n  target_hash: sha256:x\n"
+        );
     }
 }

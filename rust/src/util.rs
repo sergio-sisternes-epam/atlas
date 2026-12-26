@@ -146,6 +146,25 @@ pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("could not create temporary directory"))
 }
 
+/// `tempfile.mkdtemp(prefix=..., dir=...)`: a fresh private (0700) directory under `dir`.
+pub fn mkdtemp_in(dir: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let pid = std::process::id();
+    for n in 0..10_000u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let p = dir.join(format!("{prefix}{pid:x}{nanos:x}{n}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("could not create temporary directory"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
