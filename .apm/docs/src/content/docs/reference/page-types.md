@@ -13,13 +13,27 @@ This page lists each type with its role, what compile requires, and the template
 
 | Rule | Finding | Severity |
 |---|---|---|
-| The page starts with a frontmatter block that parses as YAML. | `frontmatter` | critical |
+| The page starts with a frontmatter block. On SCHEMA 2.0 pages it must also parse as safe YAML; see [how frontmatter is read](#how-frontmatter-is-read). | `frontmatter` | critical |
 | The frontmatter has a `type`. | `okf_compliance` (`missing type`) | critical |
 | The body has at least `compile.min_body_chars` (default 40) characters of prose that is not a link. | `not_just_links` | critical |
 | Every `relates_to` entry has a `path` that exists. | `relates_to` | critical |
 | Every key listed in `templates.by_type.<type>.frontmatter.required` has a non-empty value. | `page_contract` | warning (blocking) |
 
 These rules apply to concept pages: every `*.md` file in the store. The exceptions are raw envelopes (`*.raw.md`) and anything under the top-level `templates/`, staging folder, `schema.d/`, `mesh/`, `.atlas/`, `.atlas-index/` or `.git/`. `index.md` and `log.md` are skipped too, but a frontmatter block that does not parse is still reported for them. A page can silence a finding with an inline ignore; see [inline ignores](/atlas/reference/diagnostics/#inline-ignores).
+
+### How frontmatter is read
+
+The store contract's `schema_version` decides how page headers are read. The frontmatter opens with a first line that is exactly `---`. Compile's page reader closes it at the first later line that begins with `---`, while the classification reader closes it at the first line that is exactly `---`. Close the header with a line that is exactly `---` and start no other header line with `---`. LF, CRLF and CR line endings are all accepted.
+
+| | SCHEMA 1.x pages | SCHEMA 2.0 pages |
+|---|---|---|
+| Compile's page reader | A legacy line reader. Plain scalars may contain colons, so `title: Retry: policy` is the string `Retry: policy`. It never fails on YAML syntax. | Strict safe YAML. A header that is not a YAML mapping is critical `frontmatter`. |
+| Classification (`type`, `sensitivity`) for recall, eligibility, mesh views and raw detection | The legacy reading, cross-checked against YAML. If YAML spells `type: raw` or `sensitivity: restricted` differently from the legacy reading, the stricter value wins. An entry that YAML cannot read safely fails closed: these readers withhold the page or treat it as raw, never as ordinary content. | The YAML reading. `type` must be a string. |
+| `kva`, `status` in those readers | YAML's reading when the whole header is valid YAML, otherwise the legacy reading. | YAML's reading. |
+| `relates_to` for raw provenance | YAML first. If the header is not valid YAML, the top-level `relates_to` block is read as YAML on its own, so nested selectors survive; if that also fails, the page has no raw edges. | YAML only. A header that is not valid YAML has no raw edges. |
+| YAML limits | Apply to the YAML cross-checks. | Header at most 1,000,000 bytes, at most 20,000 YAML events and nesting depth 32. No aliases or custom tags; duplicate keys are rejected. Dates and booleans stay strings. |
+
+A `...` line inside a SCHEMA 1.x header is not a field and does not end the header.
 
 ## Types at a glance
 
@@ -60,7 +74,7 @@ A type listed in `types.recommended` without a `by_type` block, and not listed i
 | `sensitivity` | `public`, `internal`, `restricted` | Handling class. Recommended on concept pages; required and enforced on raw envelopes. |
 | `relates_to` | list of `{path, kind}` | Typed links to other pages. This is the authoritative link list. See [relates_to](#relates_to). |
 
-`sensitivity: restricted` has an effect on any page. Mesh views and mesh recall withhold the page, and a link to it from another store resolves with reason `withheld`. A restricted raw envelope can be read through `atlas evidence` only when `ATLAS_EVIDENCE_AUTHORISED=1` is set (see [environment](/atlas/reference/environment/)).
+`sensitivity: restricted` has an effect on any page. Mesh views and mesh recall withhold the page, and a link to it from another store resolves with reason `withheld`. A raw capture whose receipt says `restricted` can be read through `atlas evidence` only by a user whose effective user ID the host grants for that store under `restricted_evidence` in [`deployment.json`](/atlas/reference/deployment/). No variable or flag grants it.
 
 The mesh view (library code; no command prints it yet) keeps only these frontmatter scalars on a node: `kva`, `status`, `work_id`, `sensitivity`, `growth`, `consolidation`, `star_kind`, `kva_role` and `origin`. Titles, descriptions, bodies and tags never leave the store through it.
 
@@ -94,13 +108,15 @@ relates_to:
 
 ## The page contract
 
-The `page_contract` block of `CONTRACT.json` adds rules beyond the required keys. `atlas init` writes:
+The `page_contract` block of `CONTRACT.json` adds rules beyond the required keys. `atlas init` writes this block, shown here wrapped in an object on its own:
 
 ```json
-"page_contract": {
-  "when_work_id": { "require_kind": "implements" },
-  "when_type": { "protostar": { "require_kind": "derived_from" } },
-  "forming_requires_type": "protostar"
+{
+  "page_contract": {
+    "when_work_id": { "require_kind": "implements" },
+    "when_type": { "protostar": { "require_kind": "derived_from" } },
+    "forming_requires_type": "protostar"
+  }
 }
 ```
 
@@ -125,18 +141,106 @@ A `protostar` needs a `relates_to` entry of kind `derived_from` that points at t
 A page whose `kva` or `status` is `terminated`, `deprecated` or `superseded` is an exit page. The comparison ignores case. Exit pages stay in the store and still count for compile. They are hidden from:
 
 - `atlas recall run`, unless you pass `--include-exits` or the query filters on an exit value (for example `kva:terminated` or `status:superseded`);
-- `atlas graph` lookups, unless you pass `--include-exits`;
-- the SCHEMA 2.0 eligibility manifest, which lists them under `exits` and not among the pages recall may answer from.
+- `atlas graph` lookups, unless you pass `--include-exits`.
 
 To retire guidance, give the replacement page a `supersedes` edge to the old page and set the old page's `status` to `superseded`.
 
+### Historical pages
+
+A page is historical when it sits under a closed JDex ID folder, or when any folder on its path is a JDex `.09` archive slot such as `11.09 Archive`. A folder that is merely called `archive/` is not historical. `atlas recall run` hides historical pages unless you pass `--include-archived`.
+
+The two flags are independent:
+
+| | without `--include-archived` | with `--include-archived` |
+|---|---|---|
+| without `--include-exits` | current pages | current and historical pages |
+| with `--include-exits` | current pages and exit pages that are not historical | every eligible page |
+
+Raw envelopes, the staging folder and `log.md` are never eligible.
+
+### The eligibility manifest
+
+Each `atlas compile` run that is not `--dry-run` and has no critical findings writes an eligibility manifest that recall and `atlas evidence` read. Where it lives is described in [index locations](/atlas/reference/files-and-layout/#index-locations). This one was written for a store with two memory pages in `notes/`, one of them superseded, and two more in `notes/11.09 Archive/`, one of them terminated:
+
+```json
+{
+  "version": 1,
+  "atlas_id": "github.com/example-org/example-atlas",
+  "store_revision": "d33a5906c68e8c5487a4b29865d5c25a9fca324d",
+  "contract_digest": "sha256:858aa940f1fd3b768812c0a5c14b92e898a0f6356d50e85f8e53f27db0ee350f",
+  "policy_digest": null,
+  "registry_digest": null,
+  "rules_version": "0.14.0",
+  "generated_at": "2026-12-26T02:43:15Z",
+  "default": [
+    "index.md",
+    "notes/index.md",
+    "notes/pin-cli.memory.md"
+  ],
+  "historical_extra": [
+    "notes/11.09 Archive/2025-pin.memory.md",
+    "notes/11.09 Archive/index.md"
+  ],
+  "exits_extra": [
+    {
+      "path": "notes/11.09 Archive/2025-retired.memory.md",
+      "historical": true
+    },
+    {
+      "path": "notes/old-pin.memory.md",
+      "historical": false
+    }
+  ],
+  "excluded_counts": {
+    "raw": 0,
+    "staging": 0,
+    "closed_id": 0,
+    "archive": 3,
+    "exits": 2,
+    "log": 1
+  },
+  "digest": "sha256:01d1b5080b4652d69957ece69c592f19b5e53a07b7ec8bc9249ac32aef3a1773"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `default` | Pages recall may answer from with neither flag. |
+| `historical_extra` | Historical pages that are not exit pages. Added by `--include-archived`. |
+| `exits_extra` | Exit pages, each with `historical` set when it is also historical. Added by `--include-exits`; a historical exit page also needs `--include-archived`. |
+| `excluded_counts` | How many files were kept out of `default`, by reason. `raw` counts envelopes and payloads. `closed_id` and `archive` count historical pages, so an exit page inside an archive slot counts under both `archive` and `exits`. |
+| `contract_digest`, `policy_digest`, `registry_digest`, `store_revision`, `rules_version` | What the manifest was computed from. `policy_digest` is `null` when no fleet policy is available, and `registry_digest` is `null` when no JDex registry applies. |
+| `digest` | A SHA-256 over the manifest without `generated_at` and `digest`. |
+
+Recall computes eligibility afresh for every query and uses the stored manifest only when its `digest` equals the fresh result. A stale or missing manifest never widens what recall can return.
+
+`atlas evidence` starts only from a page that is in `default`, `historical_extra` or `exits_extra`.
+
 ## Memory-layer rules
 
-The memory-layer types are checked by folder. These findings are info by default and are governed by `memory.rung`; see [diagnostics](/atlas/reference/diagnostics/#memory-layer-ladder).
+The memory-layer types are checked by folder. Some checks are always critical in a store with the current store contract; others sit on the configurable memory ladder.
 
-- A `gist` lists one or more parents with `derived_from`. All of them must be in the gist's folder. A parent must be an `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `protostar`; it is never another gist (`gist_parent`).
-- A page of type `experience`, `decision`, `lesson`, `recipe`, `document` or `memory` with no gist deriving from it gets `missing_gist`.
-- Every gist must be listed by a `schema` page in the same folder with kind `related` (`schema_folder`), and each schema page must be cued from its folder's `index.md` (`schema_missing_from_index`). More than one schema per folder is allowed when the subjects differ. Name schema files with the `.schema.md` suffix to make them easy to find; the type stays `schema`.
+**Always critical in a store with the current store contract** (layers `schema`, `gist` and `memory`):
+
+| Rule | Finding |
+|---|---|
+| Every gist is listed by at least one `schema` page in the same folder, with a `relates_to` entry of kind `related`. | `schema_folder` |
+| Every `schema` page is cued from its folder's `index.md` by a Markdown link or a wikilink. | `schema_missing_from_index` |
+| A gist with a non-empty `description` and one or more `derived_from` parents of type `memory` repeats that description in the body or description of at least one of those parents. | `stale_upper_page` |
+
+A folder may hold more than one schema, for example when the subjects differ, and a schema does not need gists. Name schema files with the `.schema.md` suffix to make them easy to find; the type stays `schema`.
+
+**On the memory ladder** (info by default; `memory.rung` makes them warnings or critical; see [diagnostics](/atlas/reference/diagnostics/#memory-layer-ladder)):
+
+| Rule | Finding |
+|---|---|
+| A `gist` lists one or more `derived_from` parents. Every parent exists in the store, appears once, has a parent type (`experience`, `decision`, `lesson`, `recipe`, `document`, `memory`, `protostar`, or the older `page` type) and is never another gist. All parents share one folder. | `gist_parent` |
+| A page of type `experience`, `decision`, `lesson`, `recipe`, `document`, `memory` or `page` has a gist that derives from it with valid parents. | `missing_gist` |
+| A `document` page is a legacy type. | `legacy_document` |
+
+Keep a gist in the same folder as its parents. This is authoring policy from the store contract. Compile currently checks only that all of a gist's `derived_from` parents share one folder with each other, not that the gist sits beside them, so a misplaced gist can still compile green. Enforcing gist placement in compile is a planned follow-up.
+
+**Older frame-based stores** also run `frame_members`: a folder with gists must have exactly one `frame` page, and it must list each of those gists exactly once and nothing else. Stores with the current store contract do not run it.
 
 ## Templates
 
@@ -329,14 +433,21 @@ Body sections: `## Content`, `## Provenance`, `## Related`. To move document pag
 ## Raw envelopes
 
 :::note[Opt-in capability]
-Raw evidence is an opt-in capability and needs `capabilities.raw.enabled: true` in the contract. See [raw evidence](/atlas/concepts/raw-evidence/) and the [`capabilities.raw` block](/atlas/reference/contract/#capabilitiesraw).
+Raw evidence is an opt-in capability and needs `capabilities.raw.enabled: true` in the store contract. See [turning it on](/atlas/concepts/raw-evidence/#turning-it-on) and the [`capabilities.raw` block](/atlas/reference/contract/#capabilitiesraw).
 :::
 
-A raw envelope is a `*.raw.md` file that holds one admitted capture: a transcript, a document, or a pointer to a binary. The admission service writes it; `atlas ingest` only overrides `title`, `origin` and `description`. Envelopes are evidence. They are never gists, schemas or index cues, and they never appear in ordinary recall.
+A raw envelope is a `*.raw.md` file that holds one admitted capture: a transcript, a document, or a pointer to a binary. [`atlas ingest`](/atlas/reference/cli/ingest/) writes it from the bundle that the host's pinned admission command returns, and can override only `title`, `origin` and `description`. Nobody writes or edits an envelope by hand; a committed change is `RAW-MUTATED`. Envelopes are evidence. They are never gists, schemas or index cues, and they never appear in ordinary recall.
 
-The file name is `YYYY-MM-DD-<slug>-<hash8>.raw.md`. `<slug>` is 1–80 characters of `[a-z0-9-]` starting with a letter or digit. `<hash8>` is the first 8 hex digits of `content_hash`. Payloads sit next to the envelope as `<stem>.raw.blob` (the original) and `<stem>.extracted.raw.blob` (an extraction), and are stored as Git LFS pointers.
+The file name is `YYYY-MM-DD-<slug>-<hash8>.raw.md`. `<slug>` is 1–80 characters of `[a-z0-9-]` starting with a letter or digit. `<hash8>` is the first 8 hex digits of `content_hash`. The envelope name without `.raw.md` is its stem. Payloads sit in the same folder, as Git LFS pointers, with exactly these names:
 
-A real envelope (from a synthetic test capture):
+| Payload | File name | Named by |
+|---|---|---|
+| The original bytes | `<stem>.raw.blob` | `payload` |
+| An extraction stored outside the envelope | `<stem>.extracted.raw.blob` | `extraction.payload` |
+
+`payload` and `extraction.payload` hold the bare file name, with no folder. Any other value is `RAW-PAYLOAD-MISSING` (`payload must name …`).
+
+An envelope for a synthetic test capture:
 
 ```markdown
 ---
@@ -346,18 +457,20 @@ origin: user
 sensitivity: internal
 captured_at: '2026-12-01T09:00:00Z'
 representation: verbatim
-content_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
-content_bytes: 104
+content_hash: sha256:eecabea4c702b4eb10d816c4b982fbae9d9c6e09d62235154d255cd67f013809
+content_bytes: 113
 redaction: none
 admission:
   receipt_id: 01J00000000000000QWB9BFN1K
-  security_domain: test-domain
+  security_domain: example-domain
   policy_version: '2026.2'
 ---
 Line one of the meeting transcript.
-We agreed to pin the CLI to v0.15.0.
+We agreed to pin the CLI to an immutable tag.
 Line three closes the meeting.
 ```
+
+Its file name is `2026-12-01-meeting-eecabea4.raw.md`. A receipt for it issued during 2026 (UTC) is filed as `.atlas/receipts/2026/01J00000000000000QWB9BFN1K.receipt.json`.
 
 ### Required fields
 
@@ -366,65 +479,96 @@ Every violation below is a critical `frontmatter` finding unless another code is
 | Field | Value | Rule |
 |---|---|---|
 | `type` | `raw` | Must be exactly `raw`. |
-| `title` | string | Descriptive. |
+| `title` | string | Descriptive. `atlas ingest --title` can set it. |
 | `origin` | `internal`, `third-party`, `user`, `derived` | Enum. `atlas ingest --origin` can set it. |
-| `sensitivity` | `public`, `internal`, `restricted` | Enum. `atlas ingest --sensitivity` defaults to `internal`. |
-| `captured_at` | string | RFC 3339 timestamp with `Z` or a numeric offset. The contract asks for UTC. |
-| `representation` | `verbatim`, `extracted`, `none` | What the inline body holds. See below. |
-| `content_hash` | `sha256:<64 lowercase hex>` | Hash of the admitted source bytes only, never of the envelope. |
+| `sensitivity` | `public`, `internal`, `restricted` | Enum. Comes from admission; `atlas ingest --sensitivity` (default `internal`) is the value requested from it. |
+| `captured_at` | string | An RFC 3339 timestamp with a zero UTC offset, such as `2026-12-01T09:00:00Z`. Anything else is `captured_at must be an RFC 3339 UTC timestamp`. |
+| `representation` | `verbatim`, `extracted`, `none` | What the inline body holds. See [body and representation](#body-and-representation). |
+| `content_hash` | `sha256:` and 64 lowercase hex digits | Hash of the admitted source bytes only, never of the envelope. |
 | `content_bytes` | non-negative integer | Byte length of the admitted source. |
 | `redaction` | `none`, `transformed` | `transformed` requires `redaction_policy`. |
-| `admission` | mapping | `receipt_id` (26-character Crockford ULID), `security_domain` and `policy_version` are all required. |
+| `admission` | mapping | `receipt_id`, `security_domain` and `policy_version` are all required. `receipt_id` is a 26-character Crockford ULID: digits and capital letters other than `I`, `L`, `O` and `U`. |
 
 ### Conditional and optional fields
 
 | Field | When | Meaning |
 |---|---|---|
-| `payload` | Required when `representation` is `extracted` or `none`. | Relative path to the `.raw.blob` in the same folder. |
-| `extraction` | Required when `representation` is `extracted`, or when an extraction payload exists. | Mapping: `method`, `version`, `content_hash` (`sha256:…` of the extraction bytes, required whenever the mapping is present), `extracted_at`, `payload` (the `.extracted.raw.blob`, when not inline), and `page_map`. |
+| `payload` | Required when `representation` is `extracted` or `none`; not allowed for `verbatim`. | `<stem>.raw.blob`. |
+| `extraction` | Required when `representation` is `extracted`; optional for `none`; not allowed for `verbatim`. | Mapping: `method`, `version`, `content_hash` (`sha256:…` of the extraction bytes, always required), `extracted_at` (RFC 3339 UTC, when present), `payload` and `page_map`. |
+| `extraction.payload` | Required when `representation` is `none` and an extraction exists; not allowed for `extracted`, whose extraction is the inline body. | `<stem>.extracted.raw.blob`. |
 | `extraction.page_map` | Required by any selector that uses pages. | List of `{page, line_start, line_end}`, 1-based and inclusive. Pages must be unique positive integers, and line ranges must be in bounds and follow page order. |
 | `redaction_policy` | Required when `redaction` is `transformed`. | The admission policy version that produced the transformation. |
-| `supersedes` | Required on a correction capture. | The prior envelope path and its `content_hash`. Published envelopes are immutable; a correction is a new capture. |
+| `supersedes` | Optional, on a correction capture. | Names the capture it corrects, by path and `content_hash`. Compile does not check it. Committed envelopes are immutable, so a correction is always a new capture. |
 | `source` | Optional. | Mapping `{uri, filename, media_type}`. A `uri` with user info, token-like query parameters or a token in its fragment is critical `RAW-SOURCE-CREDENTIAL`. |
-| `description`, `tags` | Optional. | Descriptive. |
+| `description`, `tags` | Optional. | Descriptive. `atlas ingest --description` can set `description`. |
+
+The receipt for an envelope lives at `.atlas/receipts/YYYY/RECEIPT_ID.receipt.json`, where `YYYY` is the UTC year of the receipt's `issued_at`. `issued_at` may carry any offset, so the folder year can differ from the local date: a receipt issued at `2026-12-31T23:30:00-02:00` is filed under `2027/`.
 
 ### Body and representation
 
-| `representation` | Inline body | Payloads | Binding (`RAW-HASH-MISMATCH` when broken) |
-|---|---|---|---|
-| `verbatim` | The admitted UTF-8 bytes, when they fit in `inline_max_bytes` (default 262144). | none | `sha256(body) == content_hash` and `len(body) == content_bytes`. |
-| `extracted` | The extraction text, for a binary whose extraction fits inline. | original, and the extraction if it is stored as a blob | `sha256(body) == extraction.content_hash`. |
-| `none` | Empty. Used for text over the inline limit, or a binary without an inline extraction. | original, plus an optional extraction blob | The body must be empty. |
+| `representation` | Inline body | `payload` | `extraction` | Binding (`RAW-HASH-MISMATCH` when broken) |
+|---|---|---|---|---|
+| `verbatim` | The admitted UTF-8 bytes, when they fit in `inline_max_bytes` (default 262144). | not allowed | not allowed | `sha256(body) == content_hash` and the body length equals `content_bytes`. |
+| `extracted` | The extraction text, for a binary whose extraction fits inline. | the original | required, without `extraction.payload` | `sha256(body) == extraction.content_hash`. |
+| `none` | Empty. Used for text over the inline limit, or a binary without an inline extraction. | the original | optional; when present it names `<stem>.extracted.raw.blob` | The body must be empty. |
 
-The body starts right after the newline that ends the closing `---`. Its bytes are never normalised (no end-of-line, whitespace or Unicode changes) and must be valid UTF-8. A frontmatter block over `frontmatter_max_bytes` (default 16384) is `RAW-FRONTMATTER-OVERSIZE`; a body over `inline_max_bytes` is `RAW-OVERSIZE`. A file name that does not match the pattern, or a `<hash8>` that differs from `content_hash`, is `RAW-HASH-MISMATCH`. All raw codes are listed in [diagnostics](/atlas/reference/diagnostics/).
+The body starts right after the newline that ends the closing `---`. Its bytes are never normalised (no end-of-line, whitespace or Unicode changes) and must be valid UTF-8. A payload pointer's object ID and size must match `content_hash` and `content_bytes` (or the extraction's hash), and the receipt's payload list.
+
+### Raw diagnostics
+
+Compile checks envelopes, payload pointers and receipts on every run. A plain compile checks LFS pointers but does not hash the stored objects; `atlas compile --verify-payloads`, `atlas evidence verify` and `atlas ingest` do. The full list of codes is in [diagnostics](/atlas/reference/diagnostics/), and fixes are in [evidence and Git LFS](/atlas/troubleshooting/evidence-and-lfs/).
+
+| Problem | Code |
+|---|---|
+| The file name does not match `YYYY-MM-DD-<slug>-<hash8>.raw.md` | `page_contract` (`envelope filename must be YYYY-MM-DD-<slug>-<hash8>.raw.md`) |
+| A missing or malformed field, a bad timestamp or ULID, a body that is not UTF-8 | `frontmatter` |
+| `<hash8>` differs from `content_hash`, the inline body does not match its hash or size, or a pointer's object ID or size does not match | `RAW-HASH-MISMATCH` |
+| The inline body is over `inline_max_bytes` (default 262144) | `RAW-OVERSIZE`. It applies to the inline body only, never to payloads. |
+| The frontmatter is over `frontmatter_max_bytes` (default 16384) | `RAW-FRONTMATTER-OVERSIZE` |
+| A payload is wrongly named, absent, not an LFS pointer, or its object is missing when hashed | `RAW-PAYLOAD-MISSING` |
+| The raw lines are missing from the root `.gitattributes`, or Git resolves the wrong attributes: envelopes need `-filter -text`, payloads `filter=lfs diff=lfs merge=lfs -text` | `RAW-ATTRIBUTES` |
+| No receipt with the envelope's `receipt_id` | `RAW-RECEIPT-MISSING` |
+| A receipt that is malformed, over 8192 bytes, in the wrong year folder, for another envelope, or that disagrees with the envelope | `ADM-RECEIPT-INVALID` |
+| An admitted object over `approval_threshold_bytes` (default 100 MiB) without `large_object_approval.ref_id` in its receipt, or over the 2 GiB absolute cap | `ADM-RECEIPT-INVALID` |
+| A payload blob that no envelope names and whose pointer is over the 2 GiB cap | `page_contract` |
+| A receipt verdict of `transformed` on an envelope whose `redaction` is not `transformed` | `RAW-REDACTION-UNDISCLOSED` |
+| A `source.uri` that carries credentials | `RAW-SOURCE-CREDENTIAL` |
+| Raw files in a store whose contract does not enable raw | `RAW-CAPABILITY-DISABLED` |
+| A committed envelope, payload or receipt changed or deleted | `RAW-MUTATED` |
+| A payload blob no envelope names, or a capture no page derives from | `RAW-ORPHAN` (non-blocking warning) |
+| A broken raw edge | `SELECTOR-INVALID`; overlapping ranges are `SELECTOR-OVERLAP` (non-blocking warning) |
+
+At ingest time, a denial code from the admission command that Atlas does not recognise is reported as `ADM-INTERNAL`; see [atlas ingest](/atlas/reference/cli/ingest/).
 
 ## Raw derived_from edges
 
-A memory page cites evidence with a `relates_to` entry whose `kind` is `derived_from` and whose `path` ends in `.raw.md`. Raw edges are numbered from 1 in the order they appear; `atlas evidence <page> --edge N` reads edge N. `atlas evidence selector` prints a paste-ready edge:
+A memory page cites evidence with a `relates_to` entry whose `kind` is `derived_from` and whose `path` ends in `.raw.md`. Raw edges are numbered from 1 in the order they appear; `atlas evidence show PAGE --edge N` reads edge N. `atlas evidence selector` prints a paste-ready edge:
 
 ```yaml
 relates_to:
-- path: notes/2026-12-01-meeting-a3a00eaa.raw.md
+- path: notes/2026-12-01-meeting-eecabea4.raw.md
   kind: derived_from
-  target_hash: sha256:a3a00eaa275325774ccb1ac6dc15972d5f2ef4af54d51a5533434d218dec4159
+  target_hash: sha256:eecabea4c702b4eb10d816c4b982fbae9d9c6e09d62235154d255cd67f013809
   selector:
     representation: verbatim
     line_start: 2
     line_end: 2
-    quote_hash: sha256:9850dd6bebd0bc87d71ee5964af661d791f0fd8f3f872cf380f5a17bee62e8a9
+    quote_hash: sha256:4695737f05c954acd46a02af4cedcc9b7b963c5752d057b516656dc0d38639fa
 ```
 
 | Field | Required | Rule |
 |---|---|---|
-| `path` | yes | An envelope in the same store. It may be relative to the store root or to the page's folder. A path moved by `atlas mv` is followed through `.atlas/redirects.yaml`. Any `atlas://` or other `://` target is rejected: cross-store raw edges are invalid. |
-| `kind` | yes | `derived_from` (or `role: derived_from`). |
+| `path` | yes | An envelope in the same store. Compile tries the path from the store root first, then from the page's folder, then follows `.atlas/redirects.yaml` for a capture moved by `atlas mv`. A path that starts with `/` never resolves. Any `atlas://` or other `://` target is rejected: cross-store raw edges are invalid. |
+| `kind` | yes | `derived_from`. `role: derived_from` is accepted as an alias. |
 | `target_hash` | yes | Must equal the envelope's `content_hash`. |
-| `selector` | no | Without a selector the edge cites the whole representation. |
-| `selector.representation` | with any range | `verbatim` or `extracted`. It must match the envelope's representation; `extracted` is also accepted on a `none` envelope with an extraction. |
+| `selector` | no | Without a selector the edge cites the whole capture, and is valid on any representation. |
+| `selector.representation` | with any range | `verbatim` or `extracted`. It must match the envelope's representation; `extracted` is also accepted on a `none` envelope with an extraction payload. A selector on a `none` envelope without one is invalid: `representation none has no addressable text`. |
 | `selector.line_start`, `selector.line_end` | as a pair | 1-based, inclusive integers. Start ≤ end ≤ line count. |
 | `selector.page_start`, `selector.page_end` | as a pair | 1-based, inclusive. Needs `extraction.page_map`. Every page in the range must be in the map. With pages and lines both set, the lines must fall inside the pages. |
 | `selector.heading` | no | A string that must occur in the selected bytes. |
 | `selector.quote_hash` | no | `sha256:` of exactly the selected bytes. `atlas evidence selector` computes it. |
+
+Write `selector` as a nested mapping, as above. On a SCHEMA 1.x page whose header is not valid YAML as a whole, compile still reads the top-level `relates_to` block as YAML on its own, so a nested selector survives; on a SCHEMA 2.0 page the whole header must be valid YAML. See [how frontmatter is read](#how-frontmatter-is-read).
 
 Any violation is critical `SELECTOR-INVALID`. Two ranged selectors on the same page that overlap on the same envelope are reported as `SELECTOR-OVERLAP`, a non-blocking warning. An envelope that no page derives from is `RAW-ORPHAN`, also a non-blocking warning.
 
@@ -448,7 +592,11 @@ Any violation is critical `SELECTOR-INVALID`. Two ranged selectors on the same p
 - `scripts/atlas_cli/commands/ingest.py`
 - `scripts/atlas_cli/commands/evidence.py`
 - `scripts/atlas_cli/core/raw.py`
+- `scripts/atlas_cli/core/receipts.py`
 - `scripts/atlas_cli/core/provenance.py`
+- `scripts/atlas_cli/core/frontmatter.py`
+- `scripts/atlas_cli/core/compile_v015.py`
+- `scripts/atlas_cli/core/jdex.py`
 - `scripts/atlas_cli/core/retrieve.py`
 - `scripts/atlas_cli/core/eligibility.py`
 - `scripts/atlas_cli/core/mesh_scope.py`

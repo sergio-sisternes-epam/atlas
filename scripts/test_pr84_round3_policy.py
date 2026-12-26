@@ -179,10 +179,15 @@ class CacheAuthentication(PolicyCase):
         self.assertIn("no last-known-good cache", state.unknown_reason)
 
     def test_committed_cache_is_never_trusted(self):
-        cache = self._prime_then_outage(str(self.source))
-        git(self.root, "add", "-f", str(cache.relative_to(self.root)))
+        self._bind(self.digest)
+        cache = self._prime_then_outage()
+        self.assertFalse(cache.is_relative_to(self.root))
+        local = self.root / ".atlas/policy/test-issuer/fleet-policy.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        cache.replace(local)
+        git(self.root, "add", "-f", str(local.relative_to(self.root)))
         git(self.root, "commit", "-q", "-m", "commit a policy cache")
-        state = fleet_policy.load_state(STORE_ID, str(self.source), self.root, LATER_DT)
+        state = fleet_policy.load_state(STORE_ID, None, self.root, LATER_DT)
         self.assertIsNone(state.policy)
         self.assertIsNotNone(state.unknown_reason)
 

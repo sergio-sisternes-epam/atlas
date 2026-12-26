@@ -11,13 +11,14 @@ export const RULES = [
 	{ id: 'github-token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}/g },
 	{ id: 'aws-key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
 	{ id: 'slack-token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}/g },
-	{ id: 'openai-style-key', re: /\bsk-[A-Za-z0-9]{20,}\b/g },
+	{ id: 'openai-style-key', re: /\bsk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,}\b)/g },
 	{ id: 'private-key', re: /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/g },
 	{ id: 'secret-store-ref', re: /\bop:\/\/[^\s"'<>]+/g },
 	{ id: 'home-path', re: /(?:\/home\/|\/Users\/)[A-Za-z0-9._-]+\//g },
 	{
 		id: 'email',
-		re: /(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|net|invalid)|users\.noreply\.github\.com)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
+		// A sentence-ending full stop is fine, but a longer label or another domain label is not.
+		re: /(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|net|invalid)|users\.noreply\.github\.com)(?!\.?[\w-]))[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
 	},
 ];
 

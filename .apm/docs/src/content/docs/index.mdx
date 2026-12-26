@@ -1,9 +1,9 @@
 ---
 title: Atlas
-description: Atlas is a distributed Semantic Knowledge Network built on git and markdown, with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.
+description: Atlas is a distributed Semantic Knowledge Network built on Git and Markdown, with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.
 template: splash
 hero:
-  tagline: A Semantic Knowledge Network built from technologies LLMs already know — git and markdown — with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.
+  tagline: A Semantic Knowledge Network built from technologies LLMs already know — Git and Markdown — with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.
   image:
     dark: ../../assets/atlas-mark-on-dark.svg
     light: ../../assets/atlas-mark.svg
@@ -24,9 +24,9 @@ hero:
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 import LayerStack from '../../components/LayerStack.astro';
 
-## Knowledge that lives in git, not in a black box
+## Knowledge that lives in Git, not in a black box
 
-An Atlas store is an ordinary git repository of markdown pages with YAML
+An Atlas store is an ordinary Git repository of Markdown pages with YAML
 frontmatter. A single contract file (`CONTRACT.json`) says what a valid page
 looks like, and a Python CLI checks every change against it. Agents write the
 pages; `atlas compile` decides whether the store is green; `atlas recall`
@@ -36,8 +36,8 @@ is enabled, a hashed quote of the original evidence.
 
 <CardGrid>
 	<Card title="Git-native truth" icon="seti:git">
-		Pages are markdown files in a repository you already own. History,
-		review, branching and backup are plain git.
+		Pages are Markdown files in a repository you already own. History,
+		review, branching and backup are plain Git.
 	</Card>
 	<Card title="Deterministic compile" icon="approve-check">
 		`atlas compile` validates the contract, frontmatter, links and layer
@@ -92,32 +92,40 @@ Read [SGM(R) memory layers](/atlas/concepts/memory-layers/) for the rules each
 layer must satisfy, and [Raw evidence and provenance](/atlas/concepts/raw-evidence/)
 for how Atlas binds a memory to a hashed selection of its source.
 
-## Opt-in capabilities
+## Contract capabilities, mesh and fleet policy
 
-These capabilities are part of the store contract. Each one is opt-in:
-store outputs are unchanged for stores that do not enable `capabilities.raw`
-or `capabilities.jdex`.
+Two **contract capabilities** are enabled per store in the `capabilities`
+block of `CONTRACT.json`: raw evidence and JDex numbering. Every store's
+`atlas compile --json` report includes `capabilities`, `policy`, `jdex`,
+`raw` and `eligibility` summaries, whether or not a capability is enabled.
 
 <CardGrid>
 	<LinkCard
 		title="Raw evidence"
 		href="/atlas/concepts/raw-evidence/"
-		description="*.raw.md envelopes, Git LFS payloads, signed admission receipts, atlas ingest and atlas evidence."
+		description="*.raw.md envelopes, Git LFS payloads, signed admission receipts, host-pinned trust, atlas ingest and atlas evidence."
 	/>
 	<LinkCard
 		title="JDex numbering"
 		href="/atlas/concepts/jdex/"
 		description="Johnny.Decimal addresses, a registry, transactional atlas mv, redirects and receipt-backed migrations."
 	/>
+</CardGrid>
+
+The mesh and fleet policy are not contract capabilities. The mesh is
+configured per project in `atlas-mesh.json`; fleet policy is bound by the
+host and can require a managed store to adopt JDex.
+
+<CardGrid>
 	<LinkCard
 		title="Mesh and privacy"
 		href="/atlas/concepts/mesh-and-privacy/"
-		description="atlas:// references, mesh membership, restricted pages withheld from every mesh view."
+		description="atlas:// references, mesh membership, and restricted pages and raw evidence withheld from mesh recall results."
 	/>
 	<LinkCard
 		title="Fleet policy"
 		href="/atlas/concepts/fleet-policy/"
-		description="Policy bindings, digest pinning, a 14-day last-known-good cache and fail-closed compliance."
+		description="Policy bindings, digest pinning, a 14-day outage cache and fail-closed compliance."
 	/>
 </CardGrid>
 
@@ -129,4 +137,10 @@ or `capabilities.jdex`.
 	<LinkCard title="How Atlas works" href="/atlas/concepts/how-atlas-works/" description="Stores, contract, compile, recall and the agent path router." />
 	<LinkCard title="Licence and credits" href="/atlas/project/licence-and-credits/" description="Atlas's licence and the upstream specifications and patterns it builds on." />
 	<LinkCard title="Troubleshooting" href="/atlas/troubleshooting/" description="Runbooks for compile failures, evidence, policy and moves." />
+	<LinkCard title="Reference" href="/atlas/reference/" description="Every CLI command, diagnostic, exit code, file and configuration format." />
 </CardGrid>
+
+## Sources
+
+`README.md`, `SKILL.md`, `CHANGELOG.md`, `references/contracts/0.14.0/CONTRACT.json`,
+`scripts/atlas_cli/commands/validate.py`, `scripts/atlas_cli/core/capabilities.py`

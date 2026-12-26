@@ -6,6 +6,7 @@ disposable temporary directory. Nothing here reaches the network.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -26,10 +28,48 @@ if str(SCRIPTS) not in sys.path:
 
 RAW_ATTRS = "*.raw.md   -filter -text\n*.raw.blob filter=lfs diff=lfs merge=lfs -text\n"
 STORE_ID = "example.org/test-owner/test-store"
+TEST_HOST_SHA256 = hashlib.sha256(STORE_ID.partition("/")[0].encode()).hexdigest()
 DOMAIN = "test-domain"
 NOW = "2026-12-20T10:00:00Z"
 
 MEMORY_BODY = "This memory page records a synthetic fact for deterministic tests of Atlas.\n"
+
+
+def configure_checker(config: Path) -> None:
+    """Exercise the pinned subprocess adapter without a deployed JDex package."""
+    directory = config / "atlas"
+    directory.mkdir(parents=True, exist_ok=True)
+    checker = directory / "synthetic_checker.py"
+    checker.write_text(f"import sys\nsys.path.insert(0, {str(SCRIPTS)!r})\n" + """
+import datetime as dt
+import json
+from pathlib import Path
+from atlas_cli.core import jdex
+
+command, source, *args = sys.argv[1:]
+if command == "check-index":
+    jdex.parse_registry_text(Path(source).read_text())
+    print(json.dumps({"findings": []}))
+else:
+    rows = [json.loads(line) for line in Path(source).read_text().splitlines()]
+    registry = Path(args[args.index("--jdex") + 1])
+    if command == "inbox-age":
+        now = dt.datetime.fromisoformat(args[args.index("--now") + 1].replace("Z", "+00:00"))
+        paths = jdex.inbox_age(rows, int(args[args.index("--days") + 1]), now)
+        print(json.dumps({"stale": [{"path": p} for p in paths]}))
+    elif command == "check-tree":
+        reg = jdex.parse_registry_text(registry.read_text())
+        root = next((p for p in registry.parents if (p / ".git").exists()), registry.parents[2])
+        issues = jdex.builtin_check(root, reg, rows, registry.name, None)
+        print(json.dumps({"findings": [{"code": i["jd_code"], "severity": "error",
+                                        "message": i["msg"], "path": i["path"]} for i in issues]}))
+        sys.exit(int(bool(issues)))
+""", encoding="utf-8")
+    (directory / "deployment.json").write_text(json.dumps({
+        "receipt_host": STORE_ID.split("/")[0],
+        "jdex_checker": {"path": str(checker), "version": "0.1.1", "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()},
+        "migration_holder": "test-steward",
+    }), encoding="utf-8")
 
 
 def env_clean() -> dict[str, str]:
@@ -37,6 +77,9 @@ def env_clean() -> dict[str, str]:
     for key in ("ATLAS_FLEET_POLICY", "ATLAS_RAW_ADMISSION_CMD", "ATLAS_ADMISSION_ALLOWED_SIGNERS", "ATLAS_JDEX_CHECKER", "TMPDIR"):
         env.pop(key, None)
     env["XDG_CONFIG_HOME"] = env.get("ATLAS_TEST_XDG") or tempfile.mkdtemp(prefix="atlas-xdg-")
+    if not env.get("ATLAS_TEST_XDG"):
+        atexit.register(shutil.rmtree, env["XDG_CONFIG_HOME"])
+        configure_checker(Path(env["XDG_CONFIG_HOME"]))
     env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = "Test Steward"
     env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = "steward@example.invalid"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -51,9 +94,22 @@ for _k in ("ATLAS_FLEET_POLICY", "ATLAS_RAW_ADMISSION_CMD", "ATLAS_ADMISSION_ALL
     os.environ.pop(_k, None)
 
 
-def atlas(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None, check: int | None = None) -> subprocess.CompletedProcess[str]:
+def synthetic_host():
+    return patch("atlas_cli.core.receipts.FLEET_HOST_SHA256", TEST_HOST_SHA256)
+
+
+def atlas(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None, check: int | None = None,
+          fleet_host: bool = False) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(ATLAS)]
+    if not fleet_host:
+        # Substitute the fixture pin in the test process only, never via a CLI switch or environment override.
+        command = [sys.executable, "-c", (
+            f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
+            f"from atlas_cli.core import receipts; receipts.FLEET_HOST_SHA256 = {TEST_HOST_SHA256!r}; "
+            "from atlas_cli.cli import main; main()"
+        )]
     proc = subprocess.run(
-        [sys.executable, str(ATLAS), *args],
+        [*command, *args],
         capture_output=True,
         text=True,
         cwd=str(cwd) if cwd else None,
@@ -144,6 +200,14 @@ def commit_all(root: Path, msg: str) -> str:
     return git(root, "rev-parse", "HEAD")
 
 
+def migration_origin(root: Path) -> Path:
+    remote = root.with_name(root.name + ".git")
+    git(root, "init", "-q", "--bare", str(remote))
+    git(root, "remote", "add", "origin", str(remote))
+    git(root, "push", "-q", "origin", "refs/heads/atlas")
+    return remote
+
+
 def tree(root: Path) -> str:
     return git(root, "rev-parse", "HEAD^{tree}")
 
@@ -228,7 +292,7 @@ def synthetic_capture(
     payloads = []
     rels = {"envelope": env_rel}
     if payload is not None:
-        pname = f"2026-12-01-{slug}-{content_hash[7:15]}.original.raw.blob"
+        pname = f"2026-12-01-{slug}-{content_hash[7:15]}.raw.blob"
         fm.append(f"payload: {pname}")
         write(root, f"{folder}/{pname}", lfs_pointer(payload))
         if hydrate:
@@ -243,7 +307,7 @@ def synthetic_capture(
         fm.append("  tool: synthetic-extractor/1")
         receipt_extraction = {"content_hash": ehash, "byte_size": len(extraction), "method": "synthetic-extractor", "version": "1"}
         if representation == "none":
-            ename = f"2026-12-01-{slug}-{content_hash[7:15]}.extraction.raw.blob"
+            ename = f"2026-12-01-{slug}-{content_hash[7:15]}.extracted.raw.blob"
             fm.append(f"  payload: {ename}")
             write(root, f"{folder}/{ename}", lfs_pointer(extraction))
             if hydrate:
@@ -305,7 +369,13 @@ def locked_contracts_dir() -> Path | None:
 class TmpCase(unittest.TestCase):
     """unittest base with a per-test temp dir (``self.tmp``); works under pytest and plain python."""
 
+    fleet_host = False
+
     def setUp(self) -> None:
+        if not self.fleet_host:
+            pin = synthetic_host()
+            pin.start()
+            self.addCleanup(pin.stop)
         self._td = tempfile.mkdtemp(prefix="atlas-v015-")
         self.tmp = Path(self._td)
 

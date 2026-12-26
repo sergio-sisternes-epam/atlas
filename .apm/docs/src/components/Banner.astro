@@ -1,6 +1,8 @@
 ---
-// Shows an "older version" notice on snapshot builds, then any page banner.
+// Shows an "older version" notice on snapshot builds, then the separate draft
+// notice (latest build only), then any page banner.
 import DefaultBanner from '@astrojs/starlight/components/Banner.astro';
+import DraftNotice from './DraftNotice.astro';
 import { SITE_ROOT, resolveDocsEnv } from '../lib/versioning.mjs';
 
 const docs = resolveDocsEnv(process.env);
@@ -14,6 +16,7 @@ const docs = resolveDocsEnv(process.env);
 		</div>
 	)
 }
+<DraftNotice />
 <DefaultBanner />
 
 <style>

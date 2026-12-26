@@ -1,0 +1,45 @@
+---
+// Subtle notice on the latest docs while they describe an untagged release.
+// Deliberately separate from the older-version notice in Banner.astro.
+import { SITE_ROOT, resolveDraftRelease } from '../lib/versioning.mjs';
+
+const release = resolveDraftRelease(process.env);
+---
+
+{
+	release && (
+		<div class="atlas-draft" role="note" data-pagefind-ignore>
+			<span class="atlas-draft__label">{release} draft</span>
+			These pages describe {release}, which is not tagged yet; the CLI and package report the
+			previous release until it ships. <a href={`${SITE_ROOT}project/changelog/`}>See the changelog</a>.
+		</div>
+	)
+}
+
+<style>
+	.atlas-draft {
+		padding: 0.375rem var(--sl-nav-pad-x);
+		background-color: var(--sl-color-bg-nav);
+		color: var(--sl-color-gray-2);
+		border-bottom: 1px solid var(--sl-color-hairline-shade);
+		font-size: var(--sl-text-xs);
+		line-height: var(--sl-line-height-headings);
+		text-align: center;
+		text-wrap: balance;
+	}
+
+	.atlas-draft__label {
+		margin-inline-end: 0.5rem;
+		padding: 0 0.375rem;
+		border: 1px solid var(--sl-color-accent);
+		border-radius: 0.25rem;
+		color: var(--sl-color-accent-high);
+		font-weight: 600;
+		white-space: nowrap;
+	}
+
+	.atlas-draft a {
+		color: inherit;
+		text-decoration: underline;
+	}
+</style>

@@ -3,10 +3,10 @@ title: Compile failures
 description: Runbooks for the compile findings you will meet most often, each with the real message, the cause and the fix.
 ---
 
-Each runbook below starts with the exact text compile prints, then gives the cause and the fix. Finding ids are the bracketed tokens in the output and the `id` field in `--json`. To learn how to read the output and how severity maps to exit codes, start with [Troubleshooting](/atlas/troubleshooting/). The full catalogue is in [Diagnostics](/atlas/reference/diagnostics/).
+Each runbook below starts with the exact text compile prints, then gives the cause and the fix. Finding ids are the bracketed tokens in the output and the `id` field in `--json`. To learn how to read the output and how severity maps to exit codes, start with [Troubleshooting](/atlas/troubleshooting/). [Diagnostics](/atlas/reference/diagnostics/) lists more finding ids by producer.
 
 :::tip
-Run `atlas compile --root . --dry-run` while you fix things. It reports the same findings but does not write `mesh.json` or publish the recall index.
+Run `atlas compile --root . --dry-run` while you fix things. It reports the same findings but writes nothing: no `mesh.json`, Git ignore entries, policy cache, eligibility manifest or recall index.
 :::
 
 ## `internal_links`
@@ -69,11 +69,20 @@ relates_to:
 [okf_compliance] decisions/notype.memory.md: missing type
 ```
 
-**Cause.** Every concept page needs a `---` frontmatter block with a non-empty `type`. A concept page is any `.md` file except:
+**Cause.** Every concept page needs a frontmatter block with a non-empty `type`. The block starts with `---` on the first line and ends at the next line that starts with `---`; without both, compile reports `missing frontmatter`. A concept page is any `.md` file except:
 
-- `index.md` and `log.md`
-- `.raw.md` envelopes
-- files under the top-level `staging/`, `templates/`, `mesh/`, `schema.d/`, `.atlas/` or `.atlas-index/` folders On SCHEMA 2.0 stores, frontmatter is parsed as safe YAML. Duplicate keys, unsafe tags (`unsafe YAML tag …`), non-mapping documents (`expected a mapping`) and oversized blocks (`frontmatter exceeds size limit`) are rejected.
+- `index.md` and `log.md`, which need no frontmatter
+- `.raw.md` envelopes, and symbolic or hard links to raw evidence files
+- files under the store's staging folder or the top-level `templates/`, `mesh/`, `schema.d/`, `.atlas/` or `.atlas-index/` folders
+
+How compile reads the block depends on the contract's `schema_version`:
+
+| Contract | Reader | Rejected with a critical `frontmatter` finding |
+| --- | --- | --- |
+| SCHEMA 2.0 | Safe YAML | Duplicate keys (`duplicate key 'title'`), unsafe or unsupported tags (`unsafe YAML tag …`), aliases, a block that is not a mapping (`expected a mapping`), more than 1,000,000 bytes (`frontmatter exceeds size limit`), more than 20,000 YAML events, nesting deeper than 32 levels, and other invalid YAML (`invalid YAML frontmatter: …`). |
+| SCHEMA 1.x | The line-based reader | Nothing. Unquoted values such as `title: Retry: policy` stay plain strings, and lines without a `key: value` shape are skipped, so a broken block shows up as `missing frontmatter` or `missing type` instead. |
+
+On SCHEMA 2.0 stores a block that fails to parse is reported even in `index.md` and `log.md`, even for pages outside a `--path` or `--type` focus, and even when the page carries `<!-- atlas-ignore: frontmatter -->`.
 
 **Fix.** Copy the frontmatter from the matching template in `templates/`. [Author knowledge](/atlas/guides/author-knowledge/) has valid examples for every recommended type.
 
@@ -100,9 +109,14 @@ The same id also reports `work_id set but no relates_to kind=implements` and `ty
 [schema_missing_from_index] retries/retries.schema.md: type=schema page retries/retries.schema.md is not cued by retries/index.md
 ```
 
-**Cause.** Progressive disclosure: each folder with pages needs an `index.md`, unless `structure.require_index_in_folders` is false. These `index_md_present` findings are **warnings**. Every schema page must also be linked from its folder's index; `schema_missing_from_index` is **critical** on current-shape stores.
+**Cause.** Compile enforces two index gates:
 
-**Fix.** Create or extend the folder index with a short description and a link per page:
+- `index_md_present` (**warning**, exit 1): the store root has no `index.md`, or a folder with concept pages has none. Set `structure.require_index_in_folders` to `false` to turn off the folder check; the root check always runs.
+- `schema_missing_from_index` (**critical**, stores in the current contract shape): a `type: schema` page is not linked from its own folder's `index.md`.
+
+Compile does not check that an index links every page in its folder. The `index_md_listing` entry that `atlas init` lists among its checks is authoring guidance, not a compile finding.
+
+**Fix.** Create the folder index, and link the folder's schema page from it. Linking each page is good practice but not enforced:
 
 ```markdown
 # Retries
@@ -135,7 +149,7 @@ Related contract and schema findings:
 
 | Id | Example message | Fix |
 | --- | --- | --- |
-| `schema_present` | no contract file at the root; `CONTRACT.json is a symlink; refusing to use it as the contract file` | Keep one regular `CONTRACT.json` at the root. |
+| `schema_present` | The contract file is missing or ambiguous; `CONTRACT.json is a symlink; refusing to use it as the contract file`; `invalid JSON in CONTRACT.json: …` | Keep one regular `CONTRACT.json` at the root. |
 | `stamp_shape` | `a capabilities block requires atlas_release '<capability stamp>' (found '<base stamp>'); restamp required`; `CONTRACT.json atlas_release=… layers=… does not match the current contract shape …` | Fix the stamp or layers. See [Upgrade a store](/atlas/guides/upgrade-a-store/). |
 | `schema_contract`, `schema_v2` | JSON Schema errors in the contract or `capabilities` block | Correct the field named in the message. |
 | `schema_shape` | `SCHEMA.templates must be an object` | Restore the object shape from a fresh `atlas init`. |
@@ -143,7 +157,7 @@ Related contract and schema findings:
 | `structure_mode` | `compile.structure must be an object; mode, if present, must be off, warn, or error` | Fix `compile.structure.mode`. |
 | `schema_cue_claim` | `schema cue on line 7 copies memory-page prose` | Only when `compile.structure.mode` is `warn` or `error`. Rewrite the cue as a short pointer, not copied prose. |
 | `stale_upper_page` | `gist description is not present in its memory parent retries/backoff-ceiling.memory.md` | The gist's `description` must appear in its `type: memory` parent's body or description (whitespace-normalised). Update the gist or the memory. |
-| `memory_contract` | `SCHEMA.memory has an unexpected key: 'extra'`; `SCHEMA.memory.layers must be exactly [...]` | Remove the key, or restore the layers. |
+| `memory_contract` | `SCHEMA.memory has an unexpected key: 'extra'`; `SCHEMA.memory.layers must be exactly [...]` (contracts below SCHEMA 2.0 only) | Remove the key, or restore the layers. |
 
 ## `no_answerable_in_staging`
 
@@ -163,7 +177,7 @@ Deleting staging files discards unreviewed material. Make sure each item has bee
 
 ## Memory rung findings
 
-`missing_gist`, `gist_parent` and `legacy_document` are reported at the store's `memory.rung` severity: `info` by default, `warn` (exit 1) or `error` (exit 2).
+`missing_gist`, `gist_parent`, `legacy_document` and `frame_members` are reported at the store's `memory.rung` severity: `info` by default, `warn` (exit 1) or `error` (exit 2). Change it with `atlas schema memory-rung --set info|warn|error`.
 
 ```text
 [missing_gist] decisions/retry-delay.memory.md: no gist is derived_from this memory page.
@@ -175,20 +189,28 @@ Deleting staging files discards unreviewed material. Make sure each item has bee
 | `missing_gist` | No gist has a `derived_from` edge to this durable page. | Write a gist next to it (see [Author knowledge](/atlas/guides/author-knowledge/)), or run [Optimise a store](/atlas/guides/optimise-a-store/). |
 | `gist_parent` | A gist derives from another gist, or its parents are not in its folder. | Point `derived_from` at a same-folder durable page. |
 | `legacy_document` | `type: document` is a legacy durable object. | Migrate it toward memory or gist with path `memory-migrate`. Nothing is rewritten automatically. |
-| `memory_rung` | `memory.rung` is not `info`, `warn` or `error`. Compile falls back to `info`. | `atlas schema memory-rung --set warn --root .` |
+| `frame_members` | Only on stores whose contract is not yet in the current shape: a folder with gists does not have exactly one frame grouping exactly those gists, or a frame lists the wrong targets. | Fix the frame page's list, or move the store to the current contract shape; see [Upgrade a store](/atlas/guides/upgrade-a-store/). |
+| `memory_rung` (critical) | `memory.rung` is not `info`, `warn` or `error`, or the `memory` block is not an object. Compile falls back to `info` for the ladder. | `atlas schema memory-rung --set warn --root .` (or `info`, or `error`) |
 
-You can silence a rung finding on a single page with `<!-- atlas-ignore: missing_gist -->`, unless `compile.allow_inline_ignores` is false.
+You can silence a ladder finding on a single page with `<!-- atlas-ignore: missing_gist -->` while `compile.allow_inline_ignores` is `true`, which is the default. `memory_rung` itself cannot be ignored.
 
-## `recall_index` and `eligibility_manifest`
+## `recall_index`
+
+**Severity:** critical (exit 2).
 
 ```text
-[recall_index] .atlas/indexes/fts5/…: failed to publish recall generation: <error>
-[eligibility_manifest] …: eligibility manifest not written: <error>
+[recall_index] .atlas/indexes/eligibility: failed to publish eligibility manifest: …
+[recall_index] …: failed to publish recall generation: …
 ```
 
-**Cause.** With recall enabled, an otherwise green full compile publishes an FTS5 generation. A failure there (disk full, permissions, a corrupt index directory) is **critical**. The eligibility manifest used by evidence and recall is written on the same pass; failing to write it is **info**.
+**Cause.** Compile could not write one of its local index outputs. "Publish" in these messages means writing the file locally; nothing is pushed.
 
-**Fix.** Check the permissions and free space on `.atlas/indexes/`, then re-run compile. `atlas recall status --root .` shows the current generation. To rule out publication entirely while you debug, compile with `--dry-run`. See [atlas engine and index](/atlas/reference/cli/engine-index/).
+- The eligibility manifest, which evidence and recall read, is written on every compile without `--dry-run` that has no earlier critical finding. That includes focused runs and stores without a `capabilities` block.
+- A recall generation is written only when a SCHEMA 2.0 recall profile is enabled, the run is not focused and there is still no critical finding.
+
+Typical causes are a full disk, wrong permissions or a damaged index folder.
+
+**Fix.** Check the permissions and free space on `.atlas/indexes/`, then re-run compile. `atlas recall status --root .` shows the current generation. To rule out these writes while you debug, compile with `--dry-run`. See [atlas index](/atlas/reference/cli/engine-index/).
 
 ## `LINK-INTO-INBOX`
 
@@ -230,6 +252,9 @@ You can silence a rung finding on a single page with `<!-- atlas-ignore: missing
 - `scripts/atlas_cli/core/schema.py`
 - `scripts/atlas_cli/core/mesh.py`
 - `scripts/atlas_cli/core/compile_v015.py`
+- `scripts/atlas_cli/core/eligibility.py`
+- `scripts/atlas_cli/core/paths.py`
+- `scripts/atlas_cli/commands/init.py`
 - `references/paths/remember.md`
 - `references/paths/memory-migrate.md`
 - `references/paths/schema.md`

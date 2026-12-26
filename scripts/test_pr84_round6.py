@@ -1,12 +1,14 @@
 """Focused regressions for the sixth PR 84 review pass."""
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from atlas_cli.commands import jdex_cmd
 from atlas_cli.core import raw, receipts, xref
 from atlas_cli.core.compile_v015 import link_findings
 from atlas_cli.core.mesh_scope import node_id
@@ -23,9 +25,9 @@ from v015_testlib import (
     registry_text,
     set_contract,
     status,
-    synthetic_capture,
     write,
 )
+from ws1_evidence_testlib import sign as _sign, synthetic_capture
 
 OTHER_ID = "example.org/test-owner/other"
 MID = "01JFR2V3K0A1B2C3D4E5F6G7H8"
@@ -41,17 +43,6 @@ def _signer(tmp_path: Path) -> tuple[Path, Path]:
     pub = (tmp_path / "admission_key.pub").read_text().strip()
     signers.write_text(f'{receipts.PRINCIPAL} namespaces="{receipts.NAMESPACE}" {pub}\n')
     return key, signers
-
-
-def _sign(receipt_path: Path, key: Path) -> None:
-    data = json.loads(receipt_path.read_text())
-    data["signature"]["value"] = ""
-    proc = subprocess.run(
-        ["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", receipts.NAMESPACE, "-q"],
-        input=receipts.signed_bytes(data), capture_output=True, check=True,
-    )
-    data["signature"]["value"] = proc.stdout.decode("ascii")
-    receipt_path.write_text(json.dumps(data, indent=2) + "\n")
 
 
 def _downgrade(root: Path, cap: dict[str, str]) -> None:
@@ -70,7 +61,8 @@ def test_evidence_show_and_selector_verify_configured_signers(tmp_path):
     _sign(root / secret["receipt"], key)
     derived_page(root, "notes/good.md", good["envelope"], good["content_hash"])
     derived_page(root, "notes/secret.md", secret["envelope"], secret["content_hash"])
-    env = {"ATLAS_ADMISSION_ALLOWED_SIGNERS": str(signers)}
+    write(tmp_path, "atlas/deployment.json", json.dumps({"admission_allowed_signers": str(signers), "receipt_host": STORE_ID.split("/")[0]}))
+    env = {"ATLAS_ADMISSION_ALLOWED_SIGNERS": str(signers), "XDG_CONFIG_HOME": str(tmp_path)}
     show = ("evidence", "--edge", "1", "--max-tokens", "10", "--root", str(root))
 
     code, result = atlas_json(show[0], "notes/good.md", *show[1:], env=env)
@@ -135,7 +127,10 @@ def test_modified_hydrated_and_untracked_blobs_still_fail_integrity(tmp_path):
 
 
 def _applied_migration(tmp_path: Path) -> tuple[Path, str]:
+    from v015_testlib import migration_origin
+
     root = make_store(tmp_path)
+    migration_origin(root)
     draft = tmp_path / "draft-jdex.md"
     draft.write_text(registry_text(closed=False), encoding="utf-8")
     mapping = tmp_path / "mapping.jsonl"
@@ -226,6 +221,109 @@ def test_inbound_refs_from_restricted_pages_are_validated_but_not_named(tmp_path
     assert "secret/plans.md" not in text and f"{OTHER_ID}:<withheld>" not in text
     assert [f["code"] for f in findings].count("LINK-INTO-INBOX") == 2
     assert f"{OTHER_ID}:notes/open.md" in text and "withheld restricted page" in text
+
+
+def _mesh(*stores: tuple[str, Path]):
+    """Patch ``xref.members`` with a mesh of ``stores``: every member except the asking root."""
+    return patch.object(
+        xref, "members", side_effect=lambda r: [(sid, p) for sid, p in stores if p.resolve() != Path(r).resolve()]
+    )
+
+
+def test_consumer_staging_drafts_are_not_inbound_dependencies(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    data = contract(other)
+    data["structure"]["staging_dir"] = "work/drafts"
+    set_contract(other, data)
+    inbox = node_id(STORE_ID, "10 Projects/10.01 Inbox/item.md")
+    for rel in ("staging/draft.md", "work/drafts/draft.md", "work/drafts/deep/draft.md", ".atlas-ingest-x1/draft.md"):
+        write(other, rel, page("Draft", body=f"Unpublished draft linking {inbox}.\n"))
+    write(other, "work/published.md", page("Published", body=f"See {node_id(STORE_ID, 'notes/alpha.md')}.\n"))
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        refs = xref.inbound(root, STORE_ID)
+        findings = link_findings(root, {"atlas_id": STORE_ID}, migration_check=True)
+        own = link_findings(other, {"atlas_id": OTHER_ID}, migration_check=False)
+        pages = [r.page for r in xref.refs_in(other, OTHER_ID)]
+    assert [(r.page, r.target_path) for r in refs] == [("work/published.md", "notes/alpha.md")]
+    assert findings == [] and own == [] and pages == ["work/published.md"]
+
+
+def test_incomplete_consumer_inspection_is_not_zero_references(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    data = {"store_key": STORE_ID, "link_impact": {"inbound": [{"consumer": OTHER_ID, "references": 1}]}}
+    target = other / "notes/alpha.md"
+    original = Path.read_text
+
+    def check():
+        assert "JDEX-LINK-UNRESOLVED" in jdex_cmd._consumer_problems(root, data)[0]
+        finding, = link_findings(root, {"atlas_id": STORE_ID}, True)
+        assert finding["code"] == "JDEX-LINK-UNRESOLVED" and finding["blocking"]
+        assert target.name not in finding["msg"]
+
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        for error in (PermissionError(), OSError()):
+            def fail(path, *args, **kwargs):
+                if path == target:
+                    raise error
+                return original(path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", fail):
+                check()
+        target.write_bytes(b"not utf8: \xff")
+        check()
+    write(tmp_path, "atlas-mesh.json", "{")
+    check()
+
+
+def test_raw_aliases_are_not_references_and_never_named(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    inbox = node_id(STORE_ID, "10 Projects/10.01 Inbox/rawsecret-target.md")
+    write(other, "notes/typed.md", f"---\ntype: raw\n---\nCaptured {inbox}\n")
+    write(other, "notes/disguised.md", f"---\ntitle: Retry: policy\ntype: 'raw' # evidence\n---\nCaptured {inbox}\n")
+    envelope = write(other, "notes/capture.raw.md", f"---\ntype: raw\n---\nCaptured {inbox}\n")
+    os.link(envelope, other / "notes/envelope-alias.md")
+    payload = write(other, "notes/capture.raw.blob", f"Hydrated payload {inbox}\n")
+    os.link(payload, other / "notes/payload.md")
+    staged = write(other, "staging/held.raw.blob", f"Staged payload {inbox}\n")
+    os.link(staged, other / "notes/staged-payload.md")
+    pruned = write(other, "templates/drafts/kept.raw.blob", f"Template payload {inbox}\n")
+    os.link(pruned, other / "notes/template-payload.md")
+    foreign = write(root, "notes/evidence.raw.blob", f"Target-store payload {inbox}\n")
+    os.link(foreign, other / "notes/cross-store.md")
+    # A legacy SCHEMA 1.x page with a colon in a value is still a live reference.
+    write(other, "notes/legacy.md", page("Retry: policy", body=f"See {node_id(STORE_ID, 'notes/alpha.md')}.\n"))
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        refs = xref.inbound(root, STORE_ID)
+        findings = link_findings(root, {"atlas_id": STORE_ID}, migration_check=True)
+        own = link_findings(other, {"atlas_id": OTHER_ID}, migration_check=True)
+    assert [(r.page, r.target_path) for r in refs] == [("notes/legacy.md", "notes/alpha.md")]
+    assert findings == [] and own == []
+    text = json.dumps([findings, own, [r.__dict__ for r in refs]])
+    assert "rawsecret" not in text and "Inbox" not in text
+
+
+def test_deeply_nested_consumer_header_does_not_abort_inbound_scan(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    deep = "nested: " + "[" * 700 + "]" * 700
+    write(other, "notes/deep.md", f"---\n{deep}\n---\nSee {node_id(STORE_ID, 'notes/alpha.md')}.\n")
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        refs = xref.inbound(root, STORE_ID)
+    assert [(r.page, r.target_path) for r in refs] == [("notes/deep.md", "notes/alpha.md")]
+
+
+def test_malformed_consumer_structure_keeps_default_staging_pruned(tmp_path):
+    root = make_store(tmp_path)
+    other = make_store(tmp_path, "other", atlas_id=OTHER_ID)
+    data = contract(other)
+    data["structure"] = "not a mapping"
+    set_contract(other, data)
+    write(other, "staging/draft.md", page("Draft", body=f"See {node_id(STORE_ID, '10 Projects/10.01 Inbox/item.md')}.\n"))
+    with _mesh((STORE_ID, root), (OTHER_ID, other)):
+        assert xref.inbound(root, STORE_ID) == []
 
 
 if __name__ == "__main__":

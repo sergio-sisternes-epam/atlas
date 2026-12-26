@@ -59,6 +59,25 @@ Other paths (remember, work, landscape, an Autogenesis Run) may call `atlas reca
    ```bash
    python3 <atlas-skill>/scripts/atlas.py recall run "<query>" --root <root> --json
    ```
+   **Eligibility.** Raw evidence and staging are never searched. Recall also hides
+   evidence paths in snippets, metadata and mesh titles, including plain-text paths
+   into a permitted mesh member (classified with that member's raw rules) and any path
+   beneath a directory symlink (not traversed); a path that leaves the store into an
+   excluded or unmounted member is hidden unread. Paths with spaces (JDex folders such
+   as `10 Projects/10.11 Alpha/`) are recognised whole, and snippets are cut only after
+   redaction. Relation previews resolve
+   from the store root first, Markdown links from the page first; an excluded
+   destination cannot fall back to another page. `--include-archived`
+   adds closed JDex IDs and `XX.09 Archive/` content (archive folders are historical
+   even with JDex off); `--include-exits` is independent. Each store reports its
+   eligibility mode, manifest digest and exclusion counts in JSON. `--fleet-policy`
+   overrides the environment and host binding for freshness checks; policy outages
+   do not prevent offline recall. If eligibility itself cannot be established, store
+   recall exits 2 rather than searching everything. SCHEMA 1.x pages keep legacy
+   frontmatter parsing, but a YAML spelling of `type: raw` (quotes, comments, block
+   scalars) still marks raw evidence; an unreadable `type` or `sensitivity` entry
+   fails closed.
+
    Mesh scope (federated recall over the members of the project's `atlas-mesh.json`):
    `recall run "<query>" --root <root> --scope store|mesh [--rrf-k N] [--engine E] [--limit N] [--json]`.
    Precedence: `--scope` > top-level `recall.scope` > `store`; `--rrf-k` > top-level `recall.rrf_k` > 60 (integer 1-1000). Each member runs its own engine and index; hits carry `atlas_id` and `uri` (`atlas://<atlas-id>/<path>`, with `%`, `#`, `?` and whitespace in the path percent-encoded), excluded and `invalid` members are never read and are listed with their status and `reason`, all-words hits (tier 1) always precede any-word retry hits (tier 2), and `sensitivity: restricted` pages are never returned. `--limit 0` returns every hit from every member, whatever its engine. Exit 2 for `--profile`, `--allow-partial` or a negative `--limit` with mesh scope, `--rrf-k` in store scope, a bad k or no mesh listing the store; exit 1 with `complete: false` when a member fails. A listed root counts even when the row is excluded, has an id that is not an index path, or is a subpath or pathless row: discovery does not read that store, and with no `--scope` plus `recall.scope: mesh` recall federates and reports the member excluded or invalid (`invalid_atlas_id`) rather than reading it as a store. Explicit `--scope store` still searches that store alone, because exclusion applies only in mesh scope and the flag overrides the project setting. Overlap is lexical: a row whose path equals or contains another row's path is overlapping and is not read, except a path under a directory every walk skips, which still does not count.

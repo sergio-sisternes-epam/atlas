@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveUrl } from './check-links.mjs';
 import { scan } from './check-sanitise.mjs';
+import { SITE_DIR } from './lib.mjs';
 import { checkManifest, readManifest } from './versions.mjs';
 import {
+	DEFAULTS,
+	SITE_ORIGIN,
 	isCrossVersionRoot,
 	rebaseHref,
 	rebaseLinksHastPlugin,
 	resolveDocsEnv,
+	resolveDraftRelease,
 	validateManifest,
 } from '../src/lib/versioning.mjs';
 
@@ -19,6 +27,49 @@ test('relative and anchored links resolve against the page URL', () => {
 	assert.deepEqual(resolveUrl('#top', '/atlas/'), { path: '/atlas/', hash: 'top' });
 });
 
+test('dist checks same-origin pages, assets and fragments but skips other origins and version roots', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'atlas-docs-links-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const files = [
+		'scripts/check-links.mjs', 'scripts/lib.mjs', 'scripts/versions.mjs',
+		'src/lib/versioning.mjs', 'public/versions.json',
+	];
+	for (const file of files) {
+		cpSync(join(SITE_DIR, file), join(dir, file));
+	}
+	mkdirSync(join(dir, 'dist'));
+	writeFileSync(join(dir, 'dist/icon.svg'), '<svg/>');
+	const check = (html, env = {}) => {
+		writeFileSync(join(dir, 'dist/index.html'), html);
+		return spawnSync(process.execPath, ['scripts/check-links.mjs'], {
+			cwd: dir, encoding: 'utf8', env: { ...process.env, ...DEFAULTS, ...env },
+		});
+	};
+	const host = new URL(SITE_ORIGIN).host;
+	const broken = check(`
+		<a href="${SITE_ORIGIN}/atlas/missing/">Missing</a>
+		<img src="//${host}/atlas/missing.svg">
+		<a href="${SITE_ORIGIN}/atlas/#absent">Missing anchor</a>
+		<a href="//${host}/outside/">Outside the base</a>`);
+	assert.equal(broken.status, 1, broken.stderr);
+	assert.match(broken.stderr, /\/atlas\/missing\/ does not exist/);
+	assert.match(broken.stderr, /\/atlas\/missing\.svg does not exist/);
+	assert.match(broken.stderr, /#absent is not an id/);
+	assert.match(broken.stderr, /leaves the site base/);
+
+	const snapshot = check(`
+		<a id="top" href="//${host}/atlas/v0.14/#top">Top</a>
+		<img src="${SITE_ORIGIN}/atlas/v0.14/icon.svg">
+		<a href="${SITE_ORIGIN}/atlas/">Latest</a>
+		<a href="https://${host}:8443/missing/">Other port</a>
+		<a href="http://${host}/missing/">Other scheme</a>
+		<a href="//example.org/">External</a>
+		<a href="mailto:docs@example.org">Email</a>`,
+		{ DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' });
+	assert.equal(snapshot.status, 0, snapshot.stderr);
+	assert.match(snapshot.stdout, /2 internal links and assets/);
+});
+
 test('sanitiser flags secrets and real addresses but not versions or examples', () => {
 	const ids = (text) => scan(text).map((h) => h.id);
 	assert.deepEqual(ids('atlas 0.14.2 / jdex 0.1.1 and v0.13.0-beta.13'), []);
@@ -27,6 +78,20 @@ test('sanitiser flags secrets and real addresses but not versions or examples', 
 	assert.deepEqual(ids('op://vault/item/field'), ['secret-store-ref']);
 	assert.deepEqual(ids(`token ghp_${'a'.repeat(36)}`), ['github-token']);
 	assert.deepEqual(ids('path /home/alice/project'), ['home-path']);
+});
+
+test('sanitiser detects project and service-account keys with URL-safe characters', () => {
+	for (const prefix of ['sk-proj-', 'sk-svcacct-']) {
+		const key = prefix + 'FAKE_key-123-'.repeat(2);
+		assert.deepEqual(scan(key), [{ id: 'openai-style-key', index: 0, match: key }]);
+	}
+});
+
+test('sanitiser exempts only complete example and noreply domains', () => {
+	for (const address of ['someone@example.org.company.test', 'someone@example.org-company.test', 'bot@users.noreply.github.com.test']) {
+		assert.deepEqual(scan(address), [{ id: 'email', index: 0, match: address }]);
+	}
+	assert.deepEqual(scan('Contact someone@example.org, <bot@users.noreply.github.com> or someone@example.net.'), []);
 });
 
 test('versions manifest is valid and matches the default DOCS_VERSION', () => {
@@ -60,6 +125,15 @@ test('docs env defaults to the latest build at /atlas/ and guards snapshot bases
 	assert.throws(() => resolveDocsEnv({ DOCS_BASE: '/other/' }), /DOCS_BASE must be/);
 	assert.throws(() => resolveDocsEnv({ DOCS_VERSION: '0.15' }), /DOCS_VERSION/);
 	assert.throws(() => resolveDocsEnv({ DOCS_IS_LATEST: 'yes' }), /DOCS_IS_LATEST/);
+});
+
+test('draft notice shows only on the latest build and stays separate from snapshots', () => {
+	assert.equal(resolveDraftRelease({ DOCS_DRAFT_RELEASE: 'v0.15.0' }), 'v0.15.0');
+	assert.equal(resolveDraftRelease({ DOCS_DRAFT_RELEASE: '' }), null);
+	const snapshot = { DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' };
+	assert.equal(resolveDraftRelease({ ...snapshot, DOCS_DRAFT_RELEASE: 'v0.14.9' }), null);
+	assert.throws(() => resolveDraftRelease({ DOCS_DRAFT_RELEASE: 'v0.16.0' }), /does not belong to v0\.15/);
+	assert.throws(() => resolveDraftRelease({ DOCS_DRAFT_RELEASE: 'next' }), /DOCS_DRAFT_RELEASE/);
 });
 
 test('snapshot builds rebase /atlas/ links and skip other versions in link checks', () => {

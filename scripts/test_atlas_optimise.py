@@ -115,6 +115,39 @@ class OptimiseTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
+    def test_raw_aliases_and_typed_raw_pages_never_enter_the_inventory(self) -> None:
+        root = shared_parent_store(self.base)
+        payload = root / "templates" / "payload.raw.blob"
+        page(payload, f"""
+type: memory
+title: Payload memory
+created: 2026-10-05
+description: Payloadsentinel evidence that reads like a memory.
+relates_to:
+  - path: notes/topic.md
+    kind: related
+""", "## Content\n\nPayloadsentinel evidence that must never become gist input.\n\n- [Topic](topic.md)")
+        os.link(payload, root / "notes" / "leak.md")
+        page(root / "notes" / "typed.md", """
+type: raw
+title: Typed capture
+created: 2026-10-05
+description: Payloadsentinel captured text.
+relates_to:
+  - path: notes/topic.md
+    kind: related
+""", "## Content\n\nPayloadsentinel captured text under an ordinary name.\n\n- [Topic](topic.md)")
+        store = atlas_optimise.Store(root)
+        names = {p.relative_to(root).as_posix() for p in store.md_files}
+        self.assertIn("notes/topic.md", names)
+        self.assertFalse({"notes/leak.md", "notes/typed.md"} & names)
+        self.assertFalse({"notes/leak.md", "notes/typed.md"} & set(store.pages))
+        referrers = atlas_optimise._referrers(store, "notes/topic.md")
+        self.assertIn("notes/topic.gist.md", referrers)
+        self.assertFalse({"notes/leak.md", "notes/typed.md"} & set(referrers))
+        code, planned = plan(root)
+        self.assertNotIn("payloadsentinel", json.dumps(planned).lower())
+
     def test_target_required(self) -> None:
         root = shared_parent_store(self.base)
         before = tree_hash(root)

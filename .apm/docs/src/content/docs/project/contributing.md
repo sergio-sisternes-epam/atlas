@@ -52,9 +52,14 @@ The **Atlas CI** workflow runs on every pull request:
 | --- | --- |
 | Python tests | `scripts/run_tests.py` and the release-version surfaces. |
 | APM package integrity | `apm audit --no-policy --no-drift` over the committed primitives. |
-| Consumer install | Installs the checked-out package into a disposable consumer for the `agent-skills` target and the stable multi-runtime set, asserts `SKILL.md` is present, and fails if `site/`, any eval spec or any part of the docs site was installed; then `apm audit --ci --no-policy --no-fail-fast`. |
+| Consumer install | Installs the checked-out package into a disposable consumer for the `agent-skills` target and the stable multi-runtime set and asserts `.agents/skills/atlas/SKILL.md` is present. It fails if the installed skill contains `site/`, if any `*.eval.yaml` file or `evals` path was installed, or if any `astro.config.*`, `content.config.ts` or `src/content/docs` path was installed; then it runs `apm audit --ci --no-policy --no-fail-fast`. It checks nothing else; in particular it does not assert that the review skills are absent, and `apm.yml` lists `.apm/skills/code-review/` and `.apm/skills/panel-review/` under `includes`. |
 | No site/ on main (docs-branch guard) | The default branch is `main`, no `site/` or `DOCS_BRANCH*` files are tracked, and `docs-site.yml` stays a stub. |
 | Release readiness decision | Records `pr-validated` or `blocked` from the jobs above. |
+
+The **APM package integrity** and **Consumer install** jobs run for pull
+requests from branches of this repository, pushes to `main`, workflow calls
+and manual dispatches from `main`; they are skipped for pull requests from
+forks.
 
 The separate **Rust CLI CI** workflow (`.github/workflows/rust-ci.yml`) runs
 on every pull request and push to `main` with `contents: read`:
@@ -157,9 +162,10 @@ three guards make sure it stays that way:
 
 1. The **Consumer install** CI job fails if any `astro.config.*`,
    `content.config.ts` or `src/content/docs` path appears in a consumer
-   install.
-2. The **Atlas docs (Astro)** workflow's first step fails if any Astro
-   source is tracked outside `.apm/docs/`.
+   install. It does not run for pull requests from forks.
+2. The **Atlas docs (Astro)** workflow's first step fails if any tracked
+   `astro.config.*`, `content.config.ts` or `src/content/docs/**` path lies
+   outside `.apm/docs/`.
 3. `scripts/test_ci_activation.py` asserts both of the above, plus the
    `.apm/docs/ export-ignore` line in `.gitattributes`, as part of the
    Python test suite.
@@ -170,12 +176,12 @@ the orphan `docs` branch.
 
 ### Run it locally
 
-You need Node.js 22.12 or newer (`.apm/docs/.nvmrc`) and npm.
+You need Node.js 22.23.4 or newer and npm. `.apm/docs/.nvmrc` selects Node.js 22.
 
 ```bash
 cd .apm/docs
 npm ci
-npm run dev          # http://localhost:4321/atlas/
+npm run dev          # local development server; open the /atlas/ path it prints
 ```
 
 | Script | What it does |
@@ -215,9 +221,10 @@ and by anchored entries in the root `.gitignore`.
 ### Building and publishing in CI
 
 The **Atlas docs (Astro)** workflow (`.github/workflows/docs.yml`) runs on
-pull requests and pushes to `main` that touch `.apm/docs/**`: it installs
-with `npm ci`, runs `test:scripts`, `check` and `build`, and uploads the
-built site as a preview artefact on pull requests. It has `contents: read`
+pull requests and pushes to `main` that touch `.apm/docs/**` or the workflow
+file itself, and on manual dispatch: it installs with `npm ci`, runs
+`test:scripts`, `check` and `build`, and uploads the built site as a preview
+artefact on pull requests. It has `contents: read`
 only. The deploy job is opt-in: it runs only on a manual dispatch from `main`
 with `publish` set **and** the repository variable `ATLAS_DOCS_PUBLISH` set to
 `true`, and only that job receives `pages: write` and `id-token: write`.
@@ -240,6 +247,12 @@ older release is a **snapshot** served from `/atlas/<version>/` (for example
   reader is viewing an older version, with a link to the latest docs. Content
   links stay written as `/atlas/...`; snapshot builds rewrite them to their
   own base.
+- **A separate draft notice.** While the latest docs describe an untagged
+  release, `DOCS_DRAFT_RELEASE` (default in `src/lib/versioning.mjs`, currently
+  `v0.15.0`) makes the latest build show a small `v0.15.0 draft` notice
+  (`src/components/DraftNotice.astro`). It is independent of the older-version
+  banner: snapshot builds never show it, and an empty value turns it off. The
+  value must belong to `DOCS_VERSION`.
 - **No copied Markdown.** `npm run build:snapshots` checks out each older
   entry's tag in a temporary Git worktree, builds its `.apm/docs` with that
   entry's base, and copies the result into `dist/<version>/`. The workflow
@@ -256,9 +269,19 @@ new latest. For example, when v0.16 ships:
 ]
 ```
 
-Also update the `DOCS_VERSION` default in `src/lib/versioning.mjs`;
-`npm run test:scripts` and `npm run check` fail until it matches the latest
-entry.
+Release checklist for the documentation site:
+
+1. Before tagging a release, set the `DOCS_DRAFT_RELEASE` default in
+   `src/lib/versioning.mjs` to `''` so the tagged sources (and the snapshot
+   later built from them) carry no draft notice.
+2. Make sure the release tag contains `.apm/docs/astro.config.mjs`;
+   `npm run build:snapshots` fails for a tag without the site.
+3. When the next line starts, update the manifest as above and the
+   `DOCS_VERSION` default in `src/lib/versioning.mjs`; `npm run test:scripts`
+   and `npm run check` fail until it matches the latest entry. Update the
+   default-version assertions in `scripts/checks.test.mjs`, which hard-code
+   the current line (`v0.15`), and set `DOCS_DRAFT_RELEASE` to the next
+   untagged release if the latest docs describe one.
 
 ## Sources
 
@@ -266,7 +289,8 @@ entry.
 `.github/workflows/docs-site.yml`, `.gitattributes`, `.gitignore`,
 `.apm/docs/package.json`, `.apm/docs/public/versions.json`,
 `.apm/docs/src/lib/versioning.mjs`, `.apm/docs/scripts/build-snapshots.mjs`,
-`scripts/test_ci_activation.py`,
+`.apm/docs/scripts/checks.test.mjs`, `.apm/docs/src/components/DraftNotice.astro`,
+`apm.yml`, `scripts/test_ci_activation.py`,
 `scripts/test_vally_evals.py`, `.github/workflows/rust-ci.yml`,
 `.github/workflows/rust-release.yml`, `scripts/test_rust_parity.py`,
 `scripts/install_rust_binary.py`, `scripts/requirements-rust-release.txt`,

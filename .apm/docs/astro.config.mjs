@@ -4,7 +4,7 @@ import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
 import starlightLinksValidator from 'starlight-links-validator';
 import starlightLlmsTxt from 'starlight-llms-txt';
-import { rebaseLinksIntegration, resolveDocsEnv } from './src/lib/versioning.mjs';
+import { SITE_ORIGIN, rebaseLinksIntegration, resolveDocsEnv } from './src/lib/versioning.mjs';
 
 // Versioned builds: DOCS_BASE (default /atlas/), DOCS_VERSION (default v0.15)
 // and DOCS_IS_LATEST (default true). /atlas/ serves the latest docs; release
@@ -15,7 +15,7 @@ const docs = resolveDocsEnv(process.env);
 // The site lives under .apm/docs on purpose: APM never copies .apm/ into a
 // consumer when it installs the Atlas skill, so the docs cannot leak.
 export default defineConfig({
-	site: 'https://sergio-sisternes-epam.github.io',
+	site: SITE_ORIGIN,
 	base: docs.base,
 	trailingSlash: 'always',
 	integrations: [
@@ -25,7 +25,7 @@ export default defineConfig({
 		starlight({
 			title: 'Atlas',
 			description:
-				'Atlas is a distributed Semantic Knowledge Network built on git and markdown, with a schema and a deterministic CLI that keep agents inside pre-defined, extensible domains.',
+				'Atlas is a distributed Semantic Knowledge Network built on Git and Markdown, with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains.',
 			logo: {
 				light: './src/assets/atlas-mark.svg',
 				dark: './src/assets/atlas-mark-on-dark.svg',
@@ -74,7 +74,7 @@ export default defineConfig({
 				}),
 				starlightLlmsTxt({
 					description:
-						'Atlas is a distributed Semantic Knowledge Network built from git repositories and markdown. A store contract (CONTRACT.json) and a deterministic Python CLI (compile, recall, ingest, evidence, mv, jdex) keep agents inside pre-defined, extensible domains.',
+						'Atlas is a distributed Semantic Knowledge Network built from Git repositories and Markdown. A store contract (CONTRACT.json) and a deterministic Python CLI (compile, recall, ingest, evidence, mv, jdex) keep agents inside pre-defined, extensible domains.',
 					customSets: [
 						{
 							label: 'Concepts',
@@ -168,6 +168,7 @@ export default defineConfig({
 						{ label: 'Diagnostics', slug: 'reference/diagnostics' },
 						{ label: 'Exit codes', slug: 'reference/exit-codes' },
 						{ label: 'Environment variables', slug: 'reference/environment' },
+						{ label: 'Host deployment and trust', slug: 'reference/deployment' },
 						{ label: 'CONTRACT.json', slug: 'reference/contract' },
 						{ label: 'atlas-mesh.json', slug: 'reference/atlas-mesh-json' },
 						{ label: 'Page types and frontmatter', slug: 'reference/page-types' },

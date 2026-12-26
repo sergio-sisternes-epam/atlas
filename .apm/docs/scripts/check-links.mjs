@@ -5,15 +5,16 @@
 // Exits 0 when everything resolves, 1 otherwise, 2 when dist is missing.
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { readManifest } from './versions.mjs';
-import { isCrossVersionRoot } from '../src/lib/versioning.mjs';
+import { SITE_ORIGIN, isCrossVersionRoot } from '../src/lib/versioning.mjs';
 import { BASE, DIST_DIR, distCandidates, rel, requireDist, urlForDistFile, walk } from './lib.mjs';
 
 const ATTR = /<(a|img|link|script)\b[^>]*?\s(href|src)\s*=\s*(["'])(.*?)\3/gi;
 const ID = /\sid\s*=\s*(["'])(.*?)\1/g;
-const EXTERNAL = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+const site = new URL(SITE_ORIGIN);
 
 export function resolveUrl(href, pageUrl) {
-	const url = new URL(href, `https://docs.invalid${pageUrl}`);
+	const url = new URL(href, site.origin + pageUrl);
+	if (url.protocol !== site.protocol || url.host !== site.host) return null;
 	return { path: url.pathname, hash: decodeURIComponent(url.hash.replace(/^#/, '')) };
 }
 
@@ -46,8 +47,10 @@ function main() {
 		const pageUrl = urlForDistFile(page);
 		for (const m of html.matchAll(ATTR)) {
 			const href = m[4].replace(/&amp;/g, '&');
-			if (!href || EXTERNAL.test(href)) continue;
-			const { path, hash } = resolveUrl(href, pageUrl);
+			if (!href) continue;
+			const resolved = resolveUrl(href, pageUrl);
+			if (!resolved) continue;
+			const { path, hash } = resolved;
 			// Links to another version's root (the old-version banner) are served by a different build.
 			if (isCrossVersionRoot(path, BASE, manifest)) continue;
 			if (!path.startsWith(BASE)) {

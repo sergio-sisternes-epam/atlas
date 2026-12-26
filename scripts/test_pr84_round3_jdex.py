@@ -23,6 +23,7 @@ from v015_testlib import (  # noqa: E402
     commit_all,
     git,
     make_store,
+    migration_origin,
     page,
     registry_text,
     status,
@@ -38,6 +39,7 @@ class LegacyMappingMarksRegistry(TmpCase):
         write(self.root, "notes/misc/index.md", "# Misc\n\n- [Old](old.md)\n")
         write(self.root, "notes/misc/old.md", page("Old misc"))
         commit_all(self.root, "legacy layout with an undated subfolder")
+        migration_origin(self.root)
         self.draft = self.tmp / "draft-jdex.md"
         self.draft.write_text(registry_text(closed=False), encoding="utf-8")
         mapping = self.tmp / "mapping.jsonl"
@@ -97,12 +99,18 @@ def _two_system_registry() -> str:
 class ArchiveCloseScopedToSystem(TmpCase):
     def setUp(self) -> None:
         super().setUp()
-        self.root = make_store(self.tmp, jdex=dict(JDEX_CAP))
-        write(self.root, REGISTRY_REL, _two_system_registry())
+        self.reg = "A01/00 System/00.00 JDex/jdex.md"
+        self.root = make_store(self.tmp, jdex={**JDEX_CAP, "registry": self.reg})
+        write(self.root, self.reg, _two_system_registry().replace(
+            "Synthetic two-system registry.", "Synthetic two-system registry for deterministic archive closure tests."))
+        # A compliant tree: whole-ID closure runs the staged compile gate.
+        for folder in ("A01/10 Projects/10.11 First", "B02/10 Projects/10.11 Second"):
+            write(self.root, f"{folder}/index.md", "# Index\n")
+        write(self.root, "A01/00 System/00.00 JDex/index.md", "# JDex\n\n- [Registry](jdex.md)\n")
         commit_all(self.root, "two systems")
 
     def states(self) -> dict[str, str]:
-        reg = jdex.parse_registry_text((self.root / REGISTRY_REL).read_text(encoding="utf-8"))
+        reg = jdex.parse_registry_text((self.root / self.reg).read_text(encoding="utf-8"))
         return {f"{i.sys}.{i.id}": i.status for i in reg.ids()}
 
     def test_close_qualified_id_only_touches_selected_system(self) -> None:
@@ -111,12 +119,12 @@ class ArchiveCloseScopedToSystem(TmpCase):
         self.assertEqual(self.states(), {"A01.00.00": "open", "A01.10.11": "open", "B02.10.11": "closed"})
 
     def test_ambiguous_bare_id_is_rejected_without_writing(self) -> None:
-        before = (self.root / REGISTRY_REL).read_text(encoding="utf-8")
+        before = (self.root / self.reg).read_text(encoding="utf-8")
         head = git(self.root, "rev-parse", "HEAD")
         code, data = atlas_json("jdex", "archive", "--close", "10.11", "--root", str(self.root), "--now", NOW)
         self.assertEqual(code, 3, data)
         self.assertFalse(data["ok"])
-        self.assertEqual((self.root / REGISTRY_REL).read_text(encoding="utf-8"), before)
+        self.assertEqual((self.root / self.reg).read_text(encoding="utf-8"), before)
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), head)
 
 

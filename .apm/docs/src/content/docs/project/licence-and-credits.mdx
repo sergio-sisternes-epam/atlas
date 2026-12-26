@@ -16,8 +16,7 @@ These are specifications and patterns that inform Atlas, not copied code:
 - **[Open Knowledge Format (OKF)](https://github.com/open-knowledge-format/open-knowledge-format)**
   is a vendor-neutral Markdown and YAML frontmatter specification introduced
   by Google Cloud in June 2026 and now community-maintained. The specification
-  is licensed under Apache-2.0. Atlas currently targets OKF v0.2. Atlas also
-  provides a separate OKF skill under Apache-2.0.
+  is licensed under Apache-2.0. Atlas currently targets OKF v0.2.
 - **[LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)**
   is an idea described by Andrej Karpathy in a public prose file in April
   2026. It has no separate code licence; Atlas builds on the pattern, not on
@@ -28,9 +27,17 @@ These are specifications and patterns that inform Atlas, not copied code:
 See [Why Atlas exists](/atlas/concepts/why-atlas/) for how these patterns
 inform Atlas's design and what Atlas adds on top.
 
+## Separately installed dependency
+
+The **`okf` skill** ([sergio-sisternes-epam/okf](https://github.com/sergio-sisternes-epam/okf))
+is the format authority that Atlas defers to for OKF rules. It is a separate
+package, not part of Atlas: `apm.yml` declares it as an APM dependency, and
+APM installs it from the Atlas marketplace (`okf@atlas`) alongside Atlas. It
+is distributed under its own Apache-2.0 licence and notice.
+
 ## Sources
 
-`LICENSE`, `NOTICE`,
+`LICENSE`, `NOTICE`, `apm.yml`, `README.md`,
 [Open Knowledge Format](https://cloud.google.com/blog/products/data-analytics/how-the-open-knowledge-format-can-improve-data-sharing),
 [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f),
 [Johnny.Decimal](https://johnnydecimal.com/)

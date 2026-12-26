@@ -1,112 +1,199 @@
 ---
 title: atlas ingest
-description: Admit a source as a raw evidence capture — admission, verification, deduplication and one local commit.
+description: Prepare a verified raw capture and its memory, gist and schema chain in a local checkout, ready for the trusted publisher.
 ---
 
-`atlas ingest` turns a source file into a published **raw capture**: an envelope (`*.raw.md`), any Git LFS payload pointers, and a signed admission receipt under `.atlas/receipts/`, all in one local commit. Atlas never decides admission itself. It runs an external admission command (by default `atlas-raw-admission` on `PATH`), or accepts a bundle that has already been admitted, then verifies everything before it writes. If anything fails, the store is left unchanged. Nothing is pushed. See [Raw evidence](/atlas/concepts/raw-evidence/) and [Capture evidence](/atlas/guides/capture-evidence/).
+`atlas ingest` prepares one raw capture locally. The capture is an envelope (`*.raw.md`), any Git LFS payload pointers, and a signed admission receipt under `.atlas/receipts/`. Ingest also builds the memory, gist and schema pages that cite the capture. Atlas never decides admission itself. In source mode it runs the admission executable pinned by the host deployment. In bundle mode it imports a capture that was admitted elsewhere. Either way it verifies everything in a private copy of the store, checks that the copy compiles, and only then swaps the copy in.
+
+Ingest pushes nothing. A successful run ends in `awaiting_trusted_publisher` (or `staged` with `--no-commit`). The capture is published only when a trusted publisher has pushed it and the server has accepted it. See [Raw evidence](/atlas/concepts/raw-evidence/), [Capture evidence](/atlas/guides/capture-evidence/) and [Host deployment and trust](/atlas/reference/deployment/).
 
 ## Synopsis
 
-```bash
-atlas ingest SOURCE --dir <folder> --slug <slug> --policy <file> --signing-key <key> --public-key <key> --audit-log <file> [OPTIONS]
-atlas ingest --bundle <dir> [--lfs-objects <dir>] [OPTIONS]
+```text
+atlas ingest SOURCE --dir FOLDER --slug SLUG --policy FILE --signing-key FILE --public-key FILE --audit-log FILE [OPTIONS]
+atlas ingest --bundle DIR [--lfs-objects DIR] [OPTIONS]
 ```
+
+## Requirements
+
+- **Host deployment.** `deployment.json` grants this store's `atlas_id` and security domain in `raw_ingest_stores`, names `admission_allowed_signers`, and sets `receipt_host`. Source mode also needs the `raw_admission` pin. Bundle mode needs everything except that pin. See [Host deployment and trust](/atlas/reference/deployment/).
+- **Raw enabled.** `capabilities.raw.enabled` is true in a valid contract, and the root `.gitattributes` has the raw lines. See [raw activation](/atlas/concepts/raw-evidence/#turning-it-on).
+- **A self-contained checkout.** The store is the root of a plain Git clone: `.git` is a real directory, not a file, and the repository has no linked worktrees. A mounted submodule or a linked worktree is refused. The store must not sit inside another store.
+- **Room beside the store.** Ingest writes its workspace and a full copy of the store into the store's parent directory. It needs write permission there and enough space for the copy.
+- **Atomic exchange.** Ingest swaps the prepared copy and the live store with Linux `renameat2(RENAME_EXCHANGE)`. There is no fallback on other platforms or filesystems.
+- **A green store.** The prepared copy must compile with exit 0 (no critical findings and no blocking warnings), including `--verify-payloads`. Every existing payload's LFS object must be present locally, and the store must hold no orphan captures.
+- **A clean tree.** The working tree must be clean unless you pass `--no-commit`. Paths under `.atlas/indexes`, `.atlas/policy` and the lock file are ignored.
+- **`ssh-keygen`**, to verify receipt signatures.
 
 ## Arguments
 
 | Argument | Meaning |
 |---|---|
-| `SOURCE` | Source file to admit. Required unless `--bundle` is given. |
+| `SOURCE` | File to admit. Required unless `--bundle` is given. |
 
 ## Options
 
 | Option | Value | Default | Meaning |
 |---|---|---|---|
-| `--root` | text | current directory | Atlas store root. |
-| `--dir` | text | — | Store-relative folder for the envelope (required with `SOURCE`). |
-| `--slug` | text | — | Envelope slug, `[a-z0-9][a-z0-9-]{0,79}` (required with `SOURCE`). |
-| `--date` | text | today (UTC) | Capture date `YYYY-MM-DD`. |
-| `--title` | text | — | Envelope title (descriptive frontmatter). |
-| `--origin` | `internal`, `third-party`, `user`, `derived` | — | Origin override. |
-| `--description` | text | — | Description override. |
+| `--root` | path | current directory | Store root: the self-contained checkout. |
+| `--dir` | folder | — | Store-relative folder for the envelope. Required with `SOURCE`. Must not start with `.` or lie inside the staging folder. |
+| `--slug` | `[a-z0-9][a-z0-9-]{0,79}` | — | Envelope slug. Required with `SOURCE`. |
+| `--date` | `YYYY-MM-DD` | today (UTC) | Date in the envelope file name. |
+| `--title` | text | admission's value | Overrides the envelope `title`. |
+| `--origin` | `internal`, `third-party`, `user`, `derived` | admission's value | Overrides the envelope `origin`. |
+| `--description` | text | admission's value | Overrides the envelope `description`. |
 | `--sensitivity` | `public`, `internal`, `restricted` | `internal` | Passed to admission. |
-| `--media-type` | text | `text/plain` | Passed to admission. |
-| `--source-uri` | text | — | Passed to admission. |
-| `--bundle` | text | — | Pre-admitted bundle directory (envelope, pointers, receipt). |
-| `--lfs-objects` | text | — | LFS object directory for `--bundle` payloads. |
-| `--admission-cmd` | text | `$ATLAS_RAW_ADMISSION_CMD` or `atlas-raw-admission` | Admission command. |
-| `--policy` | text | — | Admission policy JSON (required with `SOURCE`). |
-| `--signing-key` | text | — | Admission signing key, held by the admission service (required with `SOURCE`). |
-| `--public-key` | text | — | Required with `SOURCE`. |
-| `--audit-log` | text | — | Required with `SOURCE`. |
-| `--quota-approvals` | text | — | Passed to admission when set. |
+| `--media-type` | MIME type | `text/plain` | Passed to admission. |
+| `--source-uri` | URI | — | Passed to admission. Must not carry credentials (`RAW-SOURCE-CREDENTIAL`). |
+| `--policy` | path | — | Admission policy. Required in source mode. |
+| `--signing-key` | path | — | The admission service's signing key. Required in source mode. |
+| `--public-key` | path | — | Required in source mode. |
+| `--audit-log` | path | — | Required in source mode. |
+| `--quota-approvals` | path | — | Passed to admission when set. |
 | `--policy-version` | text | — | Passed to admission when set. |
 | `--large-object-approval-ref-id` | text | — | Passed to admission when set. |
-| `--allowed-signers` | text | — | Verify the receipt signature with `ssh-keygen -Y verify`. |
-| `--link` | text | — | Memory page to receive a `derived_from` edge. |
-| `--no-commit` | flag | off | Stage instead of committing. |
+| `--bundle` | directory | — | Import a pre-admitted bundle, or resume from an `.atlas-ingest-*` workspace. |
+| `--lfs-objects` | directory | — | Extra LFS objects for `--bundle` payloads, laid out as `aa/bb/OID` or flat. |
+| `--link` | page | — | Existing memory page to receive the `derived_from` edge. |
+| `--admission-cmd` | path | — | Match-only guard. If set, it must equal the deployment's `raw_admission.path` exactly; it cannot select another executable. |
+| `--allowed-signers` | path | — | Match-only guard. If set, it must equal the deployment's `admission_allowed_signers`; it cannot supply a signers file. |
+| `--no-commit` | flag | off | Leave the chain staged instead of committing. |
 | `--json` | flag | off | Machine-readable output. |
 | `--help` | flag | | Show help and exit. |
 
+Pass the policy, key and audit-log paths as absolute paths that your operators provide. Atlas does not read them; it hands them to the admission executable.
+
 ## Behaviour
 
-1. **Lock and preflight.** Ingest takes the store writer lock `.atlas-upgrade.lock` (busy → exit `5`). It refuses with exit `3` unless the contract loads, `capabilities.raw.enabled` is true, the store is a Git repository root, and `.gitattributes` has the raw rules. A dirty working tree is also refused unless you pass `--no-commit`; paths under `.atlas/indexes`, `.atlas/policy` and the lock file are ignored for this check.
-2. **Admission command.** The command is taken from `--admission-cmd`, then `$ATLAS_RAW_ADMISSION_CMD` (split shell-style), then `atlas-raw-admission` on `PATH`. If none is found, ingest exits `5`. The command runs in a private temporary workspace outside the store, with a 300 s timeout, as:
-   `<cmd> admit <source> --artifact-path <dir>/<date>-<slug>-<hash8>.raw.md --policy … --signing-key … --public-key … --audit-log … --output-dir <workspace> --sensitivity … --media-type …`, plus `--source-uri`, `--quota-approvals`, `--policy-version` and `--large-object-approval-ref-id` when set. A non-zero exit, or a `DENY` or missing verdict on the last stdout line, exits `4`. If admission transforms the bytes, ingest re-admits under the new hash name.
-3. **Bundle mode.** `--bundle` skips admission. The bundle must hold exactly one envelope and one receipt and must not cross any symlinks. LFS objects are looked up in the bundle's `.git/lfs/objects/` and in `--lfs-objects`.
-4. **Verification (fail closed).** Ingest checks the envelope fields, the receipt schema, path and `artifact_path` binding, the receipt-to-envelope match, each payload pointer, and the SHA-256 and size of each LFS object. It also checks that the declared payloads equal the bundle's pointers. When `--allowed-signers` (or `$ATLAS_ADMISSION_ALLOWED_SIGNERS`) is set, it verifies the embedded signature with `ssh-keygen -Y verify -I kings-guard-admission -n atlas-admission-receipt-v1`; the signer must be `ssh-ed25519`.
-5. **Deduplication.** If a capture with the same `content_hash` already exists in the same `security_domain`, ingest verifies the existing capture and returns it. Repeat acquisitions never mutate the canonical capture. With `--link`, the edge is added and committed as `atlas ingest: link <file>`.
-6. **Publish.** Ingest writes the LFS objects, pointers, envelope and receipt with exclusive create (it never overwrites), adds an idempotent `derived_from` edge with `target_hash` to the `--link` page, re-runs the store-side raw checks, then stages and commits exactly those paths as `atlas ingest: <envelope file>`. On any failure the written files are removed, the link page is restored and new LFS objects are deleted.
+1. **Lock.** Ingest takes the store writer lock `.atlas-upgrade.lock` for this exact request. A busy lock exits 5.
+2. **Preflight** (exit 3). In order: the contract loads and its stamp matches its shape; no overlay changes raw capabilities; `capabilities.raw.enabled` is true (`RAW-CAPABILITY-DISABLED`); the store is a Git repository root (`RAW-ATTRIBUTES`); the deployment grants this store and domain (`ADM-RAW-DISABLED`); fleet policy can establish the store's confidentiality (`ADM-POLICY-UNKNOWN`); the store is not `confidential_local_only` (`ADM-RAW-DISABLED`); `.gitattributes` is correct (`RAW-ATTRIBUTES`).
+3. **Request checks.** `--link` must name a page of a gist-parent type (`memory`, `experience`, `decision`, `lesson`, `recipe`, `document`, `page` or `protostar`) inside the store, outside staging, not a symlink and not a raw file (exit 2). The tree must be clean (exit 3, `dirty`). Source mode needs `--dir`, `--slug` and the four admission paths (exit 2).
+4. **Admission** (source mode). Ingest checks the pinned executable (exit 5) and the signer trust (exit 4) before it runs anything. It then runs, with a 300-second timeout:
+   `PIN admit SOURCE --artifact-path DIR/DATE-SLUG-HASH8.raw.md --policy … --signing-key … --public-key … --audit-log … --output-dir WORKSPACE --sensitivity … --media-type …`, plus `--source-uri`, `--quota-approvals`, `--policy-version` and `--large-object-approval-ref-id` when set. `HASH8` is the first eight hex digits of the source's SHA-256. The last line on stdout must be a JSON object with a `verdict`. A non-zero exit, a missing verdict or `DENY` is a denial: exit 4 with the message `admission denied`. The admission's `code` is kept only if Atlas recognises it, otherwise it becomes `ADM-INTERNAL`. The admission's message is never shown. If admission transformed the bytes, ingest re-admits under the new hash name.
+5. **Bundle mode.** `--bundle` skips the admission run. The bundle holds exactly one envelope at its store-relative path, exactly one receipt under `.atlas/receipts/` and any payload pointers. LFS objects come from the bundle's `.git/lfs/objects/` or from `--lfs-objects`. Preflight, the deployment grant and signer trust still apply.
+6. **Verification** (exit 4, code of the first problem). Ingest checks the envelope fields, the receipt schema (including `receipt_host`), the receipt path `.atlas/receipts/YEAR/ID.receipt.json`, the receipt's `artifact_path`, the receipt-to-envelope match and the payload pointers. It then verifies the mandatory receipt signature, hashes every LFS object, and checks that the declared payloads equal the bundle's pointers.
+7. **Deduplication.** If a capture with the same `content_hash` and security domain already exists, ingest re-verifies that capture, including its signature and payload bytes, and reuses it. A different sensitivity is refused (`ADM-RECEIPT-MISMATCH`). Repeat acquisitions never change the existing capture.
+8. **Chain.** In a private copy of the store, ingest writes the capture and completes the chain:
+   - **memory**: the `--link` page, which gets a `derived_from` edge with `target_hash`; otherwise an existing page that already derives from the capture; otherwise a new `admission-ID.memory.md` beside the envelope.
+   - **gist**: an existing gist in the memory's folder that derives from it, or a new `STEM.gist.md` (for example `notes/summary.memory.gist.md`).
+   - **schema**: an existing schema in that folder related to the gist, or a new `STEM.schema.md`, with a cue line appended to the folder's `index.md`.
+9. **Gate.** Ingest stages the paths and validates the copy: raw checks with payload hashing, provenance, no orphan capture (`RAW-ORPHAN`), a complete chain (`page_contract`), then a dry-run compile with `--verify-payloads` that must exit 0 (`validation`). With `--no-commit`, it validates exactly what is staged.
+10. **Install.** Unless `--no-commit`, ingest commits the paths as `atlas ingest: ENVELOPE-FILE-NAME`. If the live store changed meanwhile, it stops (exit 3, `dirty`). It then exchanges the copy with the live store directory. When nothing changed, for example a duplicate whose chain already exists, there is no commit and no exchange.
 
-:::caution
-A published raw capture is immutable: compile reports any later edit as `RAW-MUTATED`. Check `--dir`, `--slug` and `--sensitivity` before you admit. `restricted` evidence is shown only when `ATLAS_EVIDENCE_AUTHORISED=1`.
+`--link` rewrites the linked page's frontmatter as plain YAML, so comments in that frontmatter are lost.
+
+:::caution[Reopen the store after ingest]
+The exchange replaces the store directory. A shell or editor that was inside the old directory still sees the old tree. Run `cd "$store"` again, also after `--no-commit`.
 :::
+
+## Checkpoint and resume
+
+Ingest keeps its working state in a private sibling directory, `.atlas-ingest-REQUEST`, next to the store. It is mode `0700` and is named after a digest of the full request: store, source bytes and every option. Once the capture is verified, ingest saves it in `capture/` and records its progress in `manifest.json`. The manifest holds a `phase` and an info finding `RAW-STAGED` (`verified capture pending local publication`).
+
+- **Interrupted or failed after verification.** The workspace stays, and the error ends with `resume verified capture with --bundle WORKSPACE`. Rerun the same command with the same options, or pass that workspace to `--bundle`. Ingest re-verifies the saved capture and rebuilds the copy. An interrupted run's lock is reclaimed only by the identical request.
+- **Failed before verification, or succeeded.** The workspace is removed.
+
+Recall and mesh scans skip `.atlas-ingest-*` directories.
 
 ## Output
 
-Text: `atlas ingest — published <envelope> (receipt <receipt>)`, one `payload:` line per payload, then `commit: <sha>`. A dedup prints `atlas ingest — deduplicated: <envelope>`. A failure prints `atlas ingest — FAIL [<code>]: <message>`.
+Text, on success:
 
-`--json` on success: `ok`, `root`, `deduplicated`, `envelope`, `receipt`, `receipt_id`, `verdict`, `content_hash`, `representation`, `payloads`, `signature_verified`, `linked`, `commit` (`null` with `--no-commit`). Dedup: `ok`, `root`, `deduplicated: true`, `envelope`, `content_hash`, `linked`, `commit`. Failure: `ok: false`, `code`, `error`, `root`.
+```text
+atlas ingest — prepared notes/2026-12-20-meeting-notes-97361c02.raw.md (receipt .atlas/receipts/2026/01MAES5KN07ZZRKPGAK0MHMFSC.receipt.json)
+commit: 9f2c4e1a7b3d5f60817a2b4c6d8e0f1a2b3c4d5e
+awaiting_trusted_publisher; not pushed
+```
+
+The line format comes from `commands/ingest.py`; the names and hashes are illustrative. One `  payload: PATH` line follows the first line for each payload. A duplicate prints `atlas ingest — deduplicated: ENVELOPE` instead. With `--no-commit`, there is no `commit:` line and the last line is `staged; not pushed`. A failure prints `atlas ingest — FAIL [CODE]: MESSAGE`.
+
+`--json` on success has `ok`, `root`, `deduplicated`, `envelope`, `receipt`, `receipt_id`, `verdict`, `content_hash`, `representation`, `payloads`, `signature_verified` (always `true`), `linked`, `commit`, `chain` and `handoff`. Excerpt:
+
+```text
+"chain": {"raw": "notes/…raw.md", "memory": "notes/summary.memory.md", "gist": "notes/summary.memory.gist.md", "schema": "notes/summary.memory.schema.md"},
+"handoff": {"state": "awaiting_trusted_publisher", "revision": "9f2c4e1a…", "lfs_oids": [], "remote_published": false}
+```
+
+`handoff.revision` is the local `HEAD` (`null` with `--no-commit`) and `lfs_oids` lists the payload objects the publisher must upload. `remote_published` is always `false`. On failure: `ok: false`, `code`, `error`, `root`.
 
 ## Exit codes
 
-| Code | Meaning |
-|---|---|
-| `0` | Published, or deduplicated. |
-| `2` | Usage: missing source or required flag, bad `--slug`/`--date`/`--dir`, bad `--link` page or frontmatter. |
-| `3` | Refused: raw capability disabled, no contract, not a Git root, `.gitattributes` problems, dirty tree, conflicted `--link`. |
-| `4` | Admission denied or verification failed (`ADM-*`, `RAW-*`, destination already exists). |
-| `5` | Admission unavailable, or store writer lock busy. |
+| Stage | Code | Exit |
+|---|---|---|
+| Lock busy | `lock` | `5` |
+| Contract or stamp problem | the contract finding, for example `stamp_shape` | `3` |
+| Raw not enabled | `RAW-CAPABILITY-DISABLED` | `3` |
+| Not a Git root, or `.gitattributes` wrong | `RAW-ATTRIBUTES` | `3` |
+| No deployment grant, or a confidential local store | `ADM-RAW-DISABLED` | `3` |
+| Fleet policy cannot establish confidentiality | `ADM-POLICY-UNKNOWN` | `3` |
+| Dirty tree, `--link` conflict, or the store changed during ingest | `dirty` | `3` |
+| Missing or bad argument, bad `--link` | `usage` | `2` |
+| Admission executable not pinned, untrusted, timed out or failed to start | `ADM-INTERNAL` | `5` |
+| Signers not configured or a guard mismatch | `ADM-SIGNER-UNTRUSTED` | `4` |
+| Admission denied | a recognised `ADM-*` code, otherwise `ADM-INTERNAL` | `4` |
+| Capture failed verification | `frontmatter`, `page_contract`, `RAW-*`, `ADM-RECEIPT-*`, `ADM-UNSIGNED`, `ADM-SIGNATURE-INVALID` | `4` |
+| Duplicate differs or fails re-verification | `ADM-RECEIPT-MISMATCH`, `ADM-RECEIPT-INVALID` | `4` |
+| Destination exists | `destination` | `4` |
+| Prepared copy fails the gate | `RAW-ORPHAN`, `page_contract`, `validation`, or the first critical finding | `4` |
+| Unexpected error: checkout not self-contained, unsafe workspace, exchange unavailable, Git failure | `ADM-INTERNAL` | `4` |
+
+`0` means prepared locally, or deduplicated. For each code, see [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/).
 
 ## Examples
 
+Admit a text file into a self-contained clone and link it to an existing memory page. The paths are operator-provided:
+
 ```bash
-atlas ingest ~/exports/meeting.txt --dir notes --slug meeting \
-  --policy admission/policy.json --signing-key admission/key --public-key admission/key.pub \
-  --audit-log admission/audit.jsonl --allowed-signers admission/allowed_signers \
-  --link notes/decision.memory.md
+set -euo pipefail
+store=/srv/admission/example-atlas
+SOURCE=/srv/admission/inbox/meeting-notes.txt
+ADM=/etc/atlas-client/admission
+test -d "$store/.git"
+atlas ingest "$SOURCE" --root "$store" --dir notes --slug meeting-notes \
+  --policy "$ADM/policy.json" --signing-key "$ADM/admission-ed25519" \
+  --public-key "$ADM/admission-ed25519.pub" --audit-log "$ADM/audit.log" \
+  --link notes/summary.memory.md
+cd "$store"
 ```
 
-A store without the raw capability:
+`test -d "$store/.git"` fails for a mounted submodule, whose `.git` is a file.
+
+Real refusals from scratch stores. A store without raw enabled:
 
 ```text
-$ atlas ingest ../src.txt --dir notes --slug meeting --json
+$ atlas ingest "$SOURCE" --root "$store" --dir notes --slug meeting-notes --json
 {
   "ok": false,
   "code": "RAW-CAPABILITY-DISABLED",
   "error": "capabilities.raw.enabled is false; raw ingestion is refused",
-  "root": "<store>"
+  "root": "/srv/admission/example-atlas"
 }
 [exit 3]
 ```
 
-Next: cite the capture with [atlas evidence selector](/atlas/reference/cli/evidence/) and gate with [atlas compile](/atlas/reference/cli/compile/). For failures, see [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/).
+Raw enabled, but `ATLAS_RAW_ADMISSION_CMD` names a different file from the pin:
+
+```text
+atlas ingest — FAIL [ADM-INTERNAL]: untrusted admission command: ATLAS_RAW_ADMISSION_CMD differs from the deployment pin
+[exit 5]
+```
+
+An admission executable that prints `{"verdict":"DENY","code":"VENDOR-SECRET-HIT","message":"token found at line 3"}` and exits 1. The unrecognised code and the message are not passed through:
+
+```text
+atlas ingest — FAIL [ADM-INTERNAL]: admission denied
+[exit 4]
+```
+
+Next: cite the capture with [atlas evidence selector](/atlas/reference/cli/evidence/) and hand the revision to your trusted publisher.
 
 ## Sources
 
+- `references/raw-jdex.md`
 - `scripts/atlas_cli/cli.py`
 - `scripts/atlas_cli/commands/ingest.py`
+- `scripts/atlas_cli/core/ingest_workspace.py`
+- `scripts/atlas_cli/core/deployment.py`
 - `scripts/atlas_cli/core/raw.py`
 - `scripts/atlas_cli/core/receipts.py`
-- `scripts/atlas_cli/core/capabilities.py`
 - `scripts/atlas_cli/core/schema_upgrade.py`

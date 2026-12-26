@@ -3,7 +3,7 @@ title: Organise stores
 description: Choose between one store and a multi-store mesh, then lay out store roots, mounts, folders and atlas ids so they stay valid.
 ---
 
-An Atlas *store* is a folder whose root holds a `CONTRACT.json`. A *project* is the Git repository you work in. It can mount one store or several, and it records each mount as a row in `atlas-mesh.json`. This guide covers when one store is enough, when to split, and how to lay out roots, mounts and folders so that `atlas compile` and `atlas recall` keep working.
+An Atlas *store* is a folder whose root holds exactly one contract file. New stores use `CONTRACT.json`; an older store may still carry a legacy contract file, which [Upgrade a store](/atlas/guides/upgrade-a-store/) migrates. A *project* is the Git repository you work in. It can mount one store or several, and it records each mount as a row in `atlas-mesh.json`. This guide covers when one store is enough, when to split, and how to lay out roots, mounts and folders so that `atlas compile` and `atlas recall` keep working.
 
 For the model behind these choices, read [How Atlas works](/atlas/concepts/how-atlas-works/) and [Mesh and privacy](/atlas/concepts/mesh-and-privacy/).
 
@@ -15,10 +15,58 @@ Start with one store. Split only when one of these is true:
 | --- | --- |
 | Sensitivity | A store has one confidentiality posture. Raw evidence is admitted against the store's `capabilities.raw.security_domain`, and the fleet policy records one `confidentiality_boundary` per store. Restricted material that must never leave a boundary belongs in its own store. |
 | Ownership | Each store has one steward and one review path. A team that needs to approve its own changes should own its own store. |
-| Cadence | Compile gates, JDex migrations and `atlas mv` all take a writer lock on one store. Fast-moving notes should not block a slow, curated reference store. |
+| Cadence | Store writers such as `atlas mv`, JDex migrations and `atlas ingest` take one writer lock per store (compile does not). Each store also has one review and publication path. Fast-moving notes should not queue behind a slow, curated reference store. |
 | Audience | Mesh recall fuses several stores at query time, but each store is still read and ranked on its own. You can mount a store into many projects without copying it. |
 
 Do **not** split simply to make folders. Folders, folder schemas and index pages organise one store. A mesh is for content with different owners, sensitivity or cadence.
+
+## Day-one topology
+
+Start with a **shared** store. `atlas store init` creates (or reuses) an orphan `atlas` branch on the project's own `origin` and mounts it at `.atlas/<id>/`. It is the default strategy of both the CLI and the Atlas skill's init path. A shared mount covers reading, recall, compile, authoring, `atlas mv` and coordinated JDex migration. The [Quickstart](/atlas/getting-started/quickstart/) explains how its walkthrough relates to this default.
+
+Branch out only when you need something the default mount cannot do:
+
+- **A dedicated repository** (`--strategy dedicated`) when several projects mount the same store or the store needs its own permissions. A dedicated store on `main` can run JDex migration only with `--local-only`.
+- **A standalone, self-contained checkout** of the store's branch for raw evidence ingest. A mounted submodule cannot ingest.
+- **A separate checkout for a migration**, if you prefer not to run JDex migration inside the project's mount. It must be on `atlas` and have an `origin`.
+
+The matrix below shows exactly which operations each layout supports.
+
+## Store topology capability matrix
+
+Columns:
+
+- **Embedded root.** The contract sits in a subfolder of a project repository, for example `atlas/`. The store has no Git repository of its own.
+- **Shared submodule.** A mount of the `atlas` branch on the project's `origin`, created by `atlas store init`.
+- **Dedicated submodule.** A mount of a separate store repository, usually on `main`.
+- **Standalone clone.** The store repository cloned on its own: a real `.git` directory at the store root and no linked worktrees.
+
+| Operation | Embedded root | Shared submodule (`atlas`) | Dedicated submodule (`main`) | Standalone clone |
+| --- | --- | --- | --- | --- |
+| Read, `atlas recall`, mesh recall | Yes | Yes | Yes | Yes |
+| `atlas compile` | Yes | Yes | Yes | Yes |
+| Author and commit pages | Yes, in the project repository | Yes. Commit and push in the mount, then commit the new gitlink in the project. | Yes, as for shared | Yes |
+| `atlas mv` | No | Yes | Yes | Yes |
+| `atlas ingest` | No | No | No | Yes |
+| `atlas jdex migrate --dry-run` | No | Yes | Yes | Yes |
+| `atlas jdex migrate --apply` (coordinated) | No | Yes | No; `--local-only` only | Only on `atlas` with `origin`; otherwise `--local-only` |
+| `atlas jdex migrate --publish` | No | Yes | No | Only on `atlas` with `origin` |
+| Publication branch | The project's own branches | `atlas` on the project's `origin` | The store repository's branch (`main` after `store init`) | The branch it tracks; trusted raw publication and JDex publication use `atlas` |
+| Derived indexes | The enclosing work tree's `.atlas/indexes/`, under a `local/...` id unless a mesh row lists the store | The project's `.atlas/indexes/<type>/<mesh id>/` | As for shared | The clone's own `.atlas/indexes/<type>/<id>/`, with the id taken from `origin` |
+
+What the cells mean:
+
+- **`atlas mv` and `atlas jdex migrate`** need the store root to be the top of a Git repository with at least one commit. In an embedded root they refuse, for example `atlas mv needs the store root to be a Git repository with at least one commit` (exit `2`). `atlas mv` and JDex apply also need a clean working tree and the store's writer lock, and they commit locally only.
+- **`atlas ingest`** needs a self-contained checkout. An embedded root fails the preflight with `RAW-ATTRIBUTES` (`raw ingestion needs the store to be a Git repository root`, exit `3`); a submodule (whose `.git` is a file) or a linked worktree is refused with `atomic ingest requires a self-contained Git checkout` (exit `4`). Ingest also needs `capabilities.raw` enabled, a deployment grant and Linux. It never pushes: a trusted publisher pushes `atlas`. See [Capture evidence](/atlas/guides/capture-evidence/).
+- **Coordinated JDex apply** requires `origin`'s `atlas` branch to be at the plan's base revision, otherwise it stops with `remote atlas is not at baseline; reconcile publication before retrying` (exit `4`). **Publish** also requires the local `atlas` branch to be checked out (`publication requires the local atlas branch`), an `origin` (`publication requires origin`) and the current authoritative fleet policy. Coordinated apply also needs the deployment's `migration_holder`; see [Host deployment and trust](/atlas/reference/deployment/). Stores with the `confidential_local_only` boundary always use `--local-only` and are never published by the tool. See [JDex migration](/atlas/guides/jdex-migration/).
+- **The shared branch ruleset.** When `atlas store init` could protect `atlas` on GitHub, pushes to it go through a pull request. On other hosts protect the branch yourself.
+- **Derived indexes** belong to the consuming project, never to the store's history. Atlas adds them to the local `info/exclude` file so that they stay out of commits.
+
+### Moving between columns
+
+`atlas store rehost` moves a mounted store between the shared and dedicated columns. It removes the old mount, including its `.git/modules` directory, and it can reuse an existing `atlas` branch without moving any history. Before every rehost, follow the [rehost preflight](/atlas/reference/cli/store/#before-you-rehost): make an independent `git bundle` backup and check the destination's history. To recover from a bad rehost, clone that bundle (`git clone "$BACKUP" restored-store`) and push the branch you need to a remote you control.
+
+To get a standalone clone for ingest, clone the store repository on its own. For a shared store, clone the project repository with `--branch atlas --single-branch`. Never run ingest inside the project's mount.
 
 ## Step 1: Pick the storage strategy
 
@@ -27,7 +75,7 @@ Do **not** split simply to make folders. Folders, folder schemas and index pages
 | Strategy | Where history lives | When to use |
 | --- | --- | --- |
 | `shared` (default) | An orphan `atlas` branch on the consumer repository's own `origin` | One project, one team, and you want the store next to the code without a second repository. |
-| `dedicated` | A separate, already existing repository given with `--remote` | Several projects mount the same store, or the store needs its own permissions. |
+| `dedicated` | A separate repository, which must already exist, given with `--remote` | Several projects mount the same store, or the store needs its own permissions. |
 
 ```bash
 # shared: orphan branch "atlas" on this repository's origin
@@ -37,18 +85,17 @@ atlas store init --strategy shared
 atlas store init --strategy dedicated --remote https://github.com/example-org/example-atlas.git
 ```
 
-For `shared`, Atlas creates the orphan `atlas` branch and runs `atlas init` on it. It commits `Initialize Atlas SCHEMA`, pushes the branch and then asks GitHub to protect it with a ruleset. On self-hosted hosts the ruleset step only warns.
+For `shared`, what happens depends on the branch that already exists:
 
-| Option | Value | Default | Meaning |
-| --- | --- | --- | --- |
-| `--strategy` | `shared` or `dedicated` | `shared` | Storage strategy. |
-| `--remote` | Git URL | consumer `origin` (shared) | Required for `dedicated`. It must already exist. |
-| `--ssh` | flag | off | Use an SSH remote. |
-| `--cwd` | path | current directory | Project directory. |
-| `--schema-version` | `1.0` or `2.0` | `1.0` | Envelope version of the new contract. |
-| `--json` | flag | off | Machine-readable output. |
+- **No `atlas` branch.** Atlas creates an empty orphan `atlas` branch, pushes it, mounts it, runs `atlas init` in the mount, commits `Initialize Atlas SCHEMA` and pushes that commit.
+- **An `atlas` branch with a contract file.** Atlas reuses it as it is and only mounts it.
+- **An `atlas` branch without a contract file.** Atlas refuses (exit `2`) and never populates it.
 
-You can move a store's history between strategies later with `atlas store rehost --destination-strategy shared|dedicated`. It moves history only and does not import pages. See [atlas store](/atlas/reference/cli/store/).
+A failed push is only a warning, so a command that exits `0` may still have left the branch unpushed. After a successful push, Atlas asks GitHub to protect `atlas` with a ruleset, but only for `github.com` or `*.ghe.com` remotes with the `gh` CLI installed; everywhere else it warns. Read every warning, and check the branch on the host.
+
+Both strategies leave the project with uncommitted changes: the submodule, `.gitmodules` and `atlas-mesh.json`. Review and commit them. A dedicated init also leaves its contract commit unpushed in the mount. Options, exact messages and output are in [atlas store](/atlas/reference/cli/store/).
+
+You can move a store's history between strategies later with `atlas store rehost --destination-strategy shared|dedicated`. It moves history only, does not import pages, and removes the old mount, so run its preflight first (see [Moving between columns](#moving-between-columns)).
 
 :::note
 If you already have a store, mount it instead of creating a new one. Mounting is covered next.
@@ -129,11 +176,11 @@ Rows must not carry credential-like fields. `token`, `pat`, `password`, `secret`
 
 ## Step 4: Choose the store root
 
-The store root is the folder that holds `CONTRACT.json`. Pass it with `--root` (the default is the current directory):
+The store root is the folder that holds the store's contract file. Pass it with `--root` (the default is the current directory):
 
 - **Dedicated repository.** The root is the repository root (`subpath: ""`).
 - **Shared branch.** The root is the `atlas` branch checkout at `.atlas/<id>/`.
-- **Embedded store.** The contract sits in a subfolder such as `atlas/` or `references/atlas/`. Point `--root`, and the CI `ATLAS_ROOT` or `root` input, at that folder. CI refuses a root that does not hold a `CONTRACT.json`.
+- **Embedded store.** The contract sits in a subfolder such as `atlas/` or `references/atlas/`. Point `--root`, and the CI `ATLAS_ROOT` or `root` input, at that folder. CI refuses a root that does not hold exactly one contract file. An embedded root cannot run `atlas mv`, JDex migration or ingest; see the [matrix](#store-topology-capability-matrix).
 
 To create a contract in an empty folder, run `atlas init`. It writes `CONTRACT.json`, a `templates/` folder with the default page templates, a root `index.md` and a `log.md`:
 
@@ -199,23 +246,35 @@ Mesh rows must use the canonical form. A non-canonical id gives the error `store
 
 ## Step 7: Check the layout
 
+Resolve the store id to its mount root first, stop if it does not resolve, and then pass the quoted path on:
+
 ```bash
-atlas compile --root .atlas/github.com/example-org/example-atlas
-atlas resolve github.com/example-org/example-atlas
+set -euo pipefail
+store="$(atlas resolve github.com/example-org/example-atlas)"
+test -n "$store"
+atlas compile --root "$store"
 atlas index status
 ```
 
-`atlas resolve` maps an id to its mount root. `atlas index status` lists every mesh row with a `MOUNTED` column and the effective recall engine. In mesh recall, a row whose mount is missing is reported as `unmounted` and is never read. To search several stores at once, continue with [Federated recall](/atlas/guides/federated-recall/).
+`atlas resolve` maps an id to its mount root through the mesh row's `path` and `subpath`. It looks up live files only; it does not follow redirects or historical addresses. `atlas index status` lists every mesh row with a `MOUNTED` column and the effective recall engine. In mesh recall, a row whose mount is missing is reported as `unmounted` and is never read. To search several stores at once, continue with [Federated recall](/atlas/guides/federated-recall/).
 
 ## Sources
 
 - `scripts/atlas_cli/commands/storecmd.py`
+- `scripts/atlas_cli/core/gitops.py`
+- `scripts/atlas_cli/core/github_driver.py`
 - `scripts/atlas_cli/commands/mount.py`
+- `scripts/atlas_cli/commands/mv.py`
+- `scripts/atlas_cli/commands/ingest.py`
+- `scripts/atlas_cli/core/ingest_workspace.py`
+- `scripts/atlas_cli/commands/jdex_cmd.py`
+- `scripts/atlas_cli/core/index_location.py`
 - `scripts/atlas_cli/core/meshfile.py`
 - `scripts/atlas_cli/schemas/atlas-mesh.schema.json`
 - `scripts/atlas_cli/core/identity.py`
 - `scripts/atlas_cli/commands/validate.py`
 - `references/paths/init.md`
 - `references/paths/mount.md`
+- `references/paths/migrate.md`
 - `references/ci/github-actions.compile.yml`
 - `SKILL.md`

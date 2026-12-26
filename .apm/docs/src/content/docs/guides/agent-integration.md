@@ -14,7 +14,7 @@ apm marketplace add sergio-sisternes-epam/atlas-marketplace --name atlas
 apm install atlas@atlas
 ```
 
-The `--name atlas` flag is required: the dependency on `okf@atlas` resolves through that catalogue name. Public github.com consumers need no personal access token for either command.
+The `--name atlas` flag is required: the dependency on `okf@atlas` resolves through that catalogue name. Public GitHub consumers need no personal access token for either command.
 
 Contributors checking a release can install an immutable tag directly once it exists:
 
@@ -22,12 +22,16 @@ Contributors checking a release can install an immutable tag directly once it ex
 apm install sergio-sisternes-epam/atlas#vX.Y.Z
 ```
 
-The package manifest (`apm.yml`) declares:
+The package manifest (`apm.yml`) declares, in excerpt (metadata such as
+`description`, `author` and `keywords` omitted):
 
 ```yaml
 name: atlas
-version: 0.15.0
+version: 0.14.2
 type: hybrid
+includes:
+  - .apm/skills/code-review/
+  - .apm/skills/panel-review/
 dependencies:
   apm:
     - name: okf
@@ -37,21 +41,28 @@ dependencies:
     - click>=8.0
 ```
 
-| Dependency | Role |
-| --- | --- |
-| `okf@atlas` | The Open Knowledge Format skill, which is the format authority. Atlas defers pure format questions to it and does not re-implement OKF rules. |
-| `jsonschema`, `click` | Required by the CLI. Declared in `apm.yml`. |
-| `PyYAML` | Imported when the CLI loads `atlas compile`, `ingest`, `evidence`, `mv`, `jdex` and `memory-migrate`, through the raw, JDex and policy modules. Listed in `scripts/requirements.txt` (`jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0`) and pinned in `scripts/requirements-ci.txt`, but **not** declared in `apm.yml`. |
+The manifest's `dependencies.python` list is what APM records; it is not the
+set the CLI needs at runtime. `scripts/requirements.txt` is the authoritative
+runtime list:
 
-Install the full requirements into the interpreter your agent uses:
+| Dependency | Declared in `apm.yml` | Needed at runtime |
+| --- | --- | --- |
+| `okf@atlas` | Yes, as an APM dependency. | Not by the CLI. It is the Open Knowledge Format skill, the format authority: Atlas defers pure format questions to it and does not re-implement OKF rules. |
+| `jsonschema` | `>=4.0` | `>=4.18`, from `scripts/requirements.txt`. |
+| `click` | `>=8.0` | `>=8.0`. |
+| `PyYAML` | No. | `>=6.0`. The CLI imports it at start-up, so no command runs without it, not even `--version`. `scripts/requirements-ci.txt` pins it for CI. |
+
+Install the runtime requirements into the interpreter your agent uses. From
+the project root, with `ATLAS_SKILL` set as in
+[A shorter command](/atlas/getting-started/install/#a-shorter-command):
 
 ```bash
-python3 -m pip install -r <atlas-skill>/scripts/requirements.txt
+python3 -m pip install -r "$ATLAS_SKILL/scripts/requirements.txt"
 ```
 
 ## Step 2: Pick install targets
 
-APM deploys the skill into each target runtime's skill folder. The repository's CI installs the package into disposable consumers with two target sets and requires `.agents/skills/atlas/SKILL.md` to exist in both. For example:
+APM deploys the skill into each target runtime's skill folder. The repository's `Consumer install` CI job installs the package into disposable consumers with these two target sets and requires `.agents/skills/atlas/SKILL.md` to exist after each:
 
 ```bash
 apm install atlas@atlas --target agent-skills
@@ -60,10 +71,10 @@ apm install atlas@atlas --target claude,codex,copilot,cursor,gemini,grok-build,k
 
 The `agent-skills` target is the shared Agent Skills layout, `.agents/skills/atlas/`. Packages are cached under `apm_modules/`, and resolved versions are recorded in `apm.lock.yaml`.
 
-`<atlas-skill>` on these pages is the installed skill folder, for example `.agents/skills/atlas`. Agents run the CLI from there: `python3 <atlas-skill>/scripts/atlas.py <verb>`. They never resolve it relative to the consumer project.
+The installed skill folder, for example `.agents/skills/atlas`, is what these pages call `$ATLAS_SKILL`; the [`atlas` shorthand](/atlas/getting-started/install/#a-shorter-command) runs `python3 "$ATLAS_SKILL/scripts/atlas.py"`. Agents run the CLI from the card's `skill_path` and never resolve it relative to the consumer project.
 
 :::caution
-The installed skill folder is not a store. Never initialise, mount or write knowledge under `<atlas-skill>/references/atlas` or anywhere else in the skill package. Stores live in your project's Git repository, for example `.atlas/<host>/<org>/<repo>/`. See [Organise stores](/atlas/guides/organise-stores/).
+The installed skill folder is not a store. Never initialise, mount or write knowledge under `$ATLAS_SKILL/references/atlas` or anywhere else in the skill package. Stores live in your project's Git repository, for example `.atlas/<host>/<org>/<repo>/`. See [Organise stores](/atlas/guides/organise-stores/).
 :::
 
 ## Step 3: Invoke the skill
@@ -76,7 +87,9 @@ In an agent session, address the skill by name:
 /atlas Remember this decision and its source: <decision and source>.
 ```
 
-The skill's own process memory lives in a default store, `github.com/sergio-sisternes-epam/atlas-atlas`. When the skill works on that store, it mounts it at `<git-root>/.atlas/github.com/sergio-sisternes-epam/atlas-atlas`.
+For your project, the agent works on your store, such as the Quickstart's `github.com/example-org/example-project`.
+
+`SKILL.md` also names a **maintainers' default store**, `github.com/sergio-sisternes-epam/atlas-atlas` on `main`, which holds process memory about the Atlas skill itself. It applies when the subject is Atlas; it is not a continuation of your project's store. When the skill works on it, it mounts it at `<git-root>/.atlas/github.com/sergio-sisternes-epam/atlas-atlas`.
 
 ## Step 4: Understand the router
 
@@ -86,22 +99,24 @@ The skill's own process memory lives in a default store, `github.com/sergio-sist
 2. **Load the playbook.** Load the playbook named by `path_module`.
 3. **Follow it.** Run only the `atlas` commands that playbook prescribes.
 
-A formal query or write always starts with path `mount`:
+A formal query or write on an existing store starts with path `mount`. For the Quickstart's shared store:
 
 ```text
 skill: atlas
-skill_path: <resolved Atlas skill directory>
+skill_path: <project>/.agents/skills/atlas
 mode: run
-subject: <project>
+subject: example-project
 path: mount
 path_module: references/paths/mount.md
-intent: <one line>
-atlas_id: example.org/docs-org/alpha-atlas
-ref: main
+intent: recall what we know about CLI pinning
+atlas_id: github.com/example-org/example-project
+ref: atlas
 root: <set after resolve>
 ```
 
-Once `root` is resolved, the agent emits the operational card (`path: recall | remember | work | landscape | schema | configure | ci | memory-migrate`) and loads that module. Explanation paths (`help`, `getting-started`) use `mode: discussion`, skip mount and never run the operation they explain.
+Once `root` is resolved, the agent emits the operational card (`path: recall | remember | work | landscape | schema | configure | ci | memory-migrate`) and loads that module. Mount-first is not the whole routing model: creating a store starts with path `init`, relocating or rehosting one starts with path `migrate`, and the explanation paths (`help`, `getting-started`) use `mode: discussion`, skip mount and never run the operation they explain.
+
+[Agent sessions](/atlas/getting-started/agent-sessions/#worked-scenarios) walks through worked scenarios: creating a store, the designed inventory an agent writes before a `lesson`, live `decision` or `recipe`, a human's request to review first, declined persistence, and handing a rejected thesis to the companion `discuss` skill.
 
 The path registry in `SKILL.md`:
 
@@ -132,20 +147,23 @@ Several hard rules in `SKILL.md` shape every session:
 - **Formal lookup.** It always goes through path `recall` and `atlas recall run` or `atlas graph`. A whole-tree `grep` is not recall.
 - **Staging.** `staging/` never answers.
 - **Writes.** A write is complete only when `atlas compile` exits 0.
+- **Current-theory writes.** A `lesson`, live `decision` or `recipe` needs a designed inventory (path, type, one-line claim, source URIs) before the write. Human approval is not a default gate, but a requested review holds the write.
+- **Wrong frame.** When the human explicitly rejects a comparison or thesis, the agent hands over to the companion `discuss` skill's terminate path, or stops if `discuss` is not installed.
+- **Write home.** Persistence happens only in the active Git repository, never in the skill package.
 - **Schema changes.** These go through path `schema` and the CLI. Agents never hand-edit `CONTRACT.json` or `schema.d/`.
 - **Help.** Help explains; it never executes.
 
-## What is not shipped
+## What is and is not shipped
 
-APM installs the package's whole tree into consumers **except** `.apm/`. Everything that must not reach consumers lives there:
+APM installs the package's whole tree into consumers **except** `.apm/`. Atlas keeps material for its own development there:
 
-| Folder | Contents |
-| --- | --- |
-| `.apm/evals/` | Vally eval specs for the skill. |
-| `.apm/docs/` | The source of this documentation site. |
-| `.apm/skills/` | The `code-review` and `panel-review` skills used to review Atlas's own pull requests. `apm.yml` lists them under `includes`. |
+| Folder | Contents | Shipped to consumers |
+| --- | --- | --- |
+| `.apm/evals/` | Vally eval specs for the skill. | No. |
+| `.apm/docs/` | The source of this documentation site. | No. |
+| `.apm/skills/code-review/`, `.apm/skills/panel-review/` | Skills used to review Atlas's own pull requests. | `apm.yml` lists them under `includes`, so do not assume they are left out. |
 
-The repository's CI installs the package into disposable consumers and fails if any `*.eval.yaml`, `evals` folder or Astro docs source appears in the install. It also fails if a `site/` folder is installed.
+The `Consumer install` CI job checks only specific patterns. After each install it fails if `.agents/skills/atlas/SKILL.md` is missing, or if the install contains `.agents/skills/atlas/site`, a `*.eval.yaml` file, an `evals` folder or Astro docs-site files. It does not check for the review skills. It runs on pushes to `main` and on pull requests from branches in the Atlas repository, and is skipped for pull requests from forks. See [What the package ships](/atlas/getting-started/install/#what-the-package-ships) for the full list of triggers.
 
 ## Step 5: Run the skill evals
 
@@ -180,6 +198,10 @@ Do not run live `vally eval` trials in CI. The specs run against a real agent an
 - `CONTRIBUTING.md`
 - `apm.yml`
 - `SKILL.md`
+- `references/paths/mount.md`
+- `references/paths/remember.md`
+- `references/recipes/gated-memory-building.md`
+- `references/recipes/terminate-wrong-path.md`
 - `references/paths/help.md`
 - `references/raw-jdex.md`
 - `scripts/requirements.txt`

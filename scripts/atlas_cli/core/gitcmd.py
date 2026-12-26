@@ -112,15 +112,15 @@ def dirty_paths(root: Path) -> list[str]:
     raw = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout.decode("utf-8", "surrogateescape")
     items = [p for p in raw.split("\0") if p]
     paths: list[str] = []
-    skip_next = False
-    for item in items:
-        if skip_next:
-            skip_next = False
-            continue
+    i = 0
+    while i < len(items):
+        item = items[i]
         code, path = item[:2], item[3:]
-        if code[0] in "RC":
-            skip_next = True
         paths.append(path)
+        i += 1
+        if any(flag in code for flag in "RC") and i < len(items):
+            paths.append(items[i])
+            i += 1
     return paths
 
 

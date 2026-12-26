@@ -308,17 +308,18 @@ def main() -> int:
             str({k: fb.get(k) for k in ("engine_used", "warning")}),
         )
 
-        # Projection failure -> grep with warning.
+        # An unclassifiable header must fail closed before any engine searches.
         broken = make_store(tmp / "broken", "2.0")
         write(
             broken / "decisions" / "bad.md",
             "---\ntype: decision\ntitle: A\ntitle: B\ncreated: 2026-09-09\n---\n\nranking\n",
         )
-        bp2 = as_json(run(["recall", "run", "ranking", "--root", str(broken), "--engine", "bm25", "--json"]))
+        proc = run(["recall", "run", "ranking", "--root", str(broken), "--engine", "bm25", "--json"])
+        bp2 = as_json(proc)
         check(
-            "projection-failure-falls-back",
-            bp2.get("engine_used") == "grep" and "projection failed" in str(bp2.get("warning")),
-            str({k: bp2.get(k) for k in ("engine_used", "warning")}),
+            "classification-failure-never-falls-back",
+            proc.returncode == 2 and bp2.get("code") == "eligibility_unavailable" and not bp2.get("hits"),
+            str(bp2),
         )
 
         # Default (no flag) stays grep.

@@ -423,6 +423,7 @@ def main() -> int:
 
         code, p, out = cli("recall", "run", "frame", "--engine", "nanograph")
         check("recall-nanograph-exits-hidden", code == 0 and p.get("engine_used") == "nanograph" and p.get("count") == 0, out)
+        check("index-reused", (p.get("nanograph_index") or {}).get("reused") and len([e for e in read_log(log) if e["argv"][:1] == ["init"]]) == 1)
         code, p, out = cli("recall", "run", "frame", "--engine", "nanograph", "--include-exits")
         check("recall-nanograph-exits-shown", [h["path"] for h in p.get("hits", [])] == ["old/dead.md"], out)
         code, p, out = cli("recall", "run", "hub type:decision", "--engine", "nanograph")
@@ -433,7 +434,7 @@ def main() -> int:
         entries = read_log(log)
         inits = [e for e in entries if e["argv"][:1] == ["init"]]
         loads = [e for e in entries if e["argv"][:1] == ["load"]]
-        check("index-reused", len(inits) == 1 and len(loads) == 1, f"inits={len(inits)} loads={len(loads)}")
+        check("different-eligibility-rebuilds", len(inits) == len(loads) == 4, f"inits={len(inits)} loads={len(loads)}")
         # Builds run in a temporary sibling (.tmp-<generation>) published by one atomic rename.
         building = base / f".tmp-{gen}"
         check(
@@ -510,7 +511,8 @@ def main() -> int:
         code, p, out = cli("graph", "neighbours", "cycle/c1.md", "--driver", "nanograph")
         code2, p2, _ = cli("graph", "neighbours", "cycle/c1.md", "--driver", "nanograph")
         check("neighbours-deterministic", code == 0 and p == p2, out)
-        check("index-still-reused", len([e for e in read_log(log) if e["argv"][:1] == ["init"]]) == 1)
+        # Full graph and filtered recall are distinct generations.
+        check("graph-index-still-reused", len([e for e in read_log(log) if e["argv"][:1] == ["init"]]) == len(inits) + 1)
 
         # --- T5: colliding relation kinds get distinct, stable edge types ------
         clash = make_store(tmp / "clash", COLLIDING_PAGES)

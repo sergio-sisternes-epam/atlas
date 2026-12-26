@@ -7,8 +7,8 @@ Every Atlas store has exactly one contract file at its root: `CONTRACT.json`. It
 
 The conceptual background is in [the store contract](/atlas/concepts/store-contract/). This page is the key-by-key reference.
 
-:::note[Stamps]
-`atlas init` writes the **base stamp** in `atlas_release`. Only tooling that also writes a `capabilities` block sets the **capability stamp**. The exact values are in the locked store contract under `references/contracts/` (`compatibility.stamp`); this page uses those two names.
+:::note[Stamps are contract-format versions]
+`atlas_release` records the contract format, not the Atlas product version that `atlas --version` prints. `atlas init` writes `"0.13.0"`. A contract with a `capabilities` block must carry `"0.14.0"`, the capability stamp, which only tooling that also writes a `capabilities` block sets. See [atlas_release stamps](#atlas_release-stamps).
 :::
 
 ## The contract file
@@ -17,20 +17,22 @@ The conceptual background is in [the store contract](/atlas/concepts/store-contr
 |---|---|
 | `CONTRACT.json` present | The contract file. `atlas init` writes it. |
 | `CONTRACT.json` missing | Critical `schema_present`. |
-| `CONTRACT.json` is a symlink | Refused: `CONTRACT.json is a symlink; refusing to use it as the contract file`. `atlas init` also refuses to write through a symlink. |
+| `CONTRACT.json` is a symlink | Critical `schema_present`: `CONTRACT.json is a symlink; refusing to use it as the contract file`. `atlas init` also refuses to write through a symlink. |
+| `CONTRACT.json` is not valid JSON, or not a JSON object | Critical `schema_present`. |
+| A contract file from an earlier Atlas release | See [accepted contract shapes](/atlas/guides/upgrade-a-store/#accepted-contract-shapes). A store with two contract files fails `schema_present`. |
 
 ## What atlas init writes
 
 `atlas init` writes `CONTRACT.json`, `index.md`, `log.md`, and a `templates/` folder with the 11 templates from `references/templates/`. The keys always come out in this order: `schema_version`, `atlas_id`, `title`, `atlas_release`, `structure`, `compile`, `templates`, `types`, `memory`, `query`. With `--schema-version 2.0`, a `recall` block is added at the end.
 
-This is the output of `atlas init` in a folder called `example-atlas`, with `templates.by_type` shortened to two of its ten entries and the stamp value shown by name:
+This is the output of `atlas init` in a folder called `example-atlas`, with `templates.by_type` shortened to two of its ten entries:
 
 ```json
 {
   "schema_version": "1.0",
   "atlas_id": "example-atlas",
   "title": "New Atlas",
-  "atlas_release": "<base stamp>",
+  "atlas_release": "0.13.0",
   "structure": {
     "free_layout": true,
     "staging_dir": "staging",
@@ -103,7 +105,7 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 | `atlas_id` | string | the folder name | yes | Store identity: `host/org/repo` for a mounted store. It must not be empty (`schema_shape`). |
 | `title` | string | `"New Atlas"` | no | Human title. |
 | `description` | string | no | no | Optional human description. |
-| `atlas_release` | string | the base stamp | yes | The stamp that, together with `memory.layers` and the `capabilities` block, picks the contract shape. See [stamps](#atlas_release-stamps). |
+| `atlas_release` | string | `"0.13.0"` | yes | The stamp that, together with `memory.layers` and the `capabilities` block, picks the contract shape. See [stamps](#atlas_release-stamps). |
 | `structure` | object | yes | partly | Layout settings; see [structure](#structure). |
 | `compile` | object | yes | partly | Compile gate settings; see [compile](#compile). |
 | `templates` | object | yes | yes | `directory` (descriptive) and `by_type`, the per-type frontmatter contract. |
@@ -112,12 +114,12 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 | `query` | object | yes | partly | Only `query.search_engine` is read; see [query](#query). |
 | `recall` | object | 2.0 only | yes | Recall policy; see [recall](#recall-schema-20). |
 | `capabilities` | object | no | yes | Optional capabilities; see [capabilities](#capabilities). |
-| `required_root_fields` | string array | no | yes | Overrides the required root keys. Default: `schema_version`, `atlas_id`, `structure`, `compile`. A missing one is critical `schema_shape`. |
+| `required_root_fields` | string array | no | yes | Overrides the root keys that compile requires. Default: `schema_version`, `atlas_id`, `structure`, `compile`. A missing one is critical `schema_shape`. On a SCHEMA 2.0 store it cannot relax anything: `store-v2.schema.json` still requires those four keys (`schema_v2`). |
 | `relations` | object | no | yes (graph) | `relations.recommended_kinds` is reported as the relation vocabulary by `atlas graph`. |
 | `mesh`, `sources_profile` | object | no | no | Descriptive blocks allowed by the 2.0 schema. |
 | `bindings`, `presets` | object | no | yes (2.0) | Policy bindings and extra recall presets, usually contributed by `schema.d/` overlays. Overlay names are namespaced `<contribution-id>:`. |
 
-`validate_schema_shape` also requires `templates`, `templates.by_type`, `structure` and `compile` to be objects when present, and enforces the simplicity budget. All of these failures are critical `schema_shape`.
+`validate_schema_shape` also requires `templates`, `templates.by_type`, `structure` and `compile` to be objects when present, and enforces the simplicity budget, which counts only each type's `frontmatter.required` and `sections.required` lists. All of these failures are critical `schema_shape`, and a contract that fails them is not used for the rest of the run.
 
 ## structure
 
@@ -125,7 +127,7 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 |---|---|---|---|
 | `free_layout` | `true` | no | Declares that folders are free-form. |
 | `staging_dir` | `"staging"` | yes | Name of the staging folder. Compile fails `no_answerable_in_staging` when it holds answerable pages, and `atlas promote` moves pages out of it. Recall never searches it. `atlas init` does not create the folder. |
-| `require_index_in_folders` | `true` | yes | When true, every content folder needs an `index.md` that lists its pages (`index_md_present`, `index_md_listing`). |
+| `require_index_in_folders` | `true` | yes | When true, every folder that holds concept pages needs an `index.md`, or compile gives the blocking warning `index_md_present`. Compile does not check that an index lists every page. Whatever this says, a missing root `index.md` is also `index_md_present`, and every schema page must be linked from its folder's `index.md` (critical `schema_missing_from_index`). |
 | `reserved_names` | `index.md`, `log.md`, `staging`, `schema.d` | no | Names reserved by Atlas. The page walk always skips `staging`, `templates`, `mesh`, `schema.d`, `.atlas`, `.atlas-index` and `.git`, whatever this list says. |
 
 ## compile
@@ -133,17 +135,17 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 | Key | Default | Read | Meaning |
 |---|---|---|---|
 | `hard_fail` | `true` | no | Declares that compile is a hard gate. Compile always exits 2 on a critical finding and 1 on a blocking warning, whatever this says (see [exit codes](/atlas/reference/exit-codes/#atlas-compile)). |
-| `allow_inline_ignores` | `true` | yes | When `false`, `<!-- atlas-ignore: … -->` comments stop silencing `schema_cue_claim` and the memory-ladder findings. The core page checks always honour inline ignores. See [inline ignores](/atlas/reference/diagnostics/#inline-ignores). |
+| `allow_inline_ignores` | `true` | yes | When `false`, `<!-- atlas-ignore: … -->` comments stop silencing `schema_cue_claim` and the memory-ladder findings (`legacy_document`, `missing_gist`, `gist_parent`). The page checks (`frontmatter`, `okf_compliance`, `not_just_links`, `internal_links`, `relates_to`, `page_contract`) honour inline ignores whatever this says. Contract, staging, schema-folder, store-cue and capability findings can never be ignored inline. See [focus and inline ignores](/atlas/reference/cli/compile/#focus-and-inline-ignores). |
 | `min_body_chars` | `40` | yes | Fewer non-link prose characters than this in a body gives `not_just_links`. |
 | `structure.mode` | `"off"` | yes | `off`, `warn` or `error` for the organisation-structure (`schema_cue_claim`) findings. Any other value is critical `structure_mode`. A missing block or key means `off`. |
-| `core_checks` | eight names | no | Lists the core checks for readers. The checks always run; this list does not switch them on or off. |
+| `core_checks` | eight names | no | Lists the core checks for readers. The checks always run; this list does not switch them on or off, and one name (`index_md_listing`) is authoring guidance with no compile finding. |
 | `simplicity_budget.max_required_frontmatter_keys_per_type` | `8` | yes | Maximum length of `templates.by_type.<type>.frontmatter.required`. |
 | `simplicity_budget.max_required_sections_per_type` | `6` | yes | Maximum length of `templates.by_type.<type>.sections.required`. |
 | `page_contract` | see below | yes | Per-page relation rules. |
 
 ### core_checks
 
-The eight names `atlas init` lists match the core findings of `atlas compile`. Each is described in the [diagnostics reference](/atlas/reference/diagnostics/):
+Seven of the eight names `atlas init` lists are core findings of `atlas compile`, described in the [diagnostics reference](/atlas/reference/diagnostics/). The eighth, `index_md_listing`, is authoring guidance only:
 
 | Check | What it enforces |
 |---|---|
@@ -153,8 +155,8 @@ The eight names `atlas init` lists match the core findings of `atlas compile`. E
 | `not_just_links` | The body has at least `min_body_chars` of prose that is not links. |
 | `schema_present` | Exactly one valid contract file exists. |
 | `no_answerable_in_staging` | Nothing answerable is left in the staging folder. |
-| `index_md_present` | Each content folder has an `index.md`. |
-| `index_md_listing` | Each folder `index.md` links every page in its folder. |
+| `index_md_present` | Each folder with concept pages has an `index.md`, and so does the store root (blocking warning). |
+| `index_md_listing` | Guidance: each folder `index.md` should link every page in its folder. Compile does not check this. The related gate is `schema_missing_from_index`: every `type: schema` page must be linked from its own folder's `index.md` (critical). |
 
 ## page_contract
 
@@ -205,20 +207,22 @@ The block may hold no other keys. On a store that is not 2.0, an extra key or a 
 
 ## recall (SCHEMA 2.0)
 
-`recall` is validated against `recall-v1.schema.json`, and only on `schema_version: "2.0"`. `atlas init --schema-version 2.0` and `atlas schema upgrade --apply` write it disabled:
+`recall` is validated against `recall-v1.schema.json`, and only on `schema_version: "2.0"`. `atlas init --schema-version 2.0` and `atlas schema upgrade --apply` write it disabled. The `recall` key as they write it, shown inside a contract object with the other keys left out:
 
 ```json
-"recall": {
-  "version": 1,
-  "enabled": false,
-  "preset": null,
-  "overrides": {},
-  "ceilings": {
-    "max_hits": 100,
-    "max_hops": 3,
-    "max_nodes": 200,
-    "max_edges": 1000,
-    "max_evidence_bytes": 65536
+{
+  "recall": {
+    "version": 1,
+    "enabled": false,
+    "preset": null,
+    "overrides": {},
+    "ceilings": {
+      "max_hits": 100,
+      "max_hops": 3,
+      "max_nodes": 200,
+      "max_edges": 1000,
+      "max_evidence_bytes": 65536
+    }
   }
 }
 ```
@@ -260,7 +264,11 @@ No other keys are allowed (`unevaluatedProperties: false`). See [atlas recall](/
 | `migrated_at` | `YYYY-MM-DD` | none | Set by `atlas jdex migrate --apply`. If present, `migration_receipt` is required. |
 | `migration_receipt` | `^\.atlas/jdex-migration/<ULID>\.json$` | none | The migration receipt. `<ULID>` is 26 Crockford base32 characters. |
 
-`atlas jdex migrate --apply` is the only command that writes `capabilities`. It merges `enabled: true`, `profile`, `registry`, `redirects`, `migrated_at` and `migration_receipt` into `capabilities.jdex`, and sets `atlas_release` to the capability stamp. `atlas jdex migrate --rollback` puts back the `jdex` block that was there before the migration, or removes it. The `raw` block is edited by hand.
+`atlas jdex migrate --apply` is the only command that writes `capabilities`. It merges `enabled: true`, `profile`, `registry`, `redirects`, `migrated_at` and `migration_receipt` into `capabilities.jdex`, and sets `atlas_release` to `"0.14.0"`. `atlas jdex migrate --rollback` puts back the `jdex` block that was there before the migration, or removes it. `atlas schema upgrade --apply` keeps an existing `capabilities` block unchanged.
+
+:::caution[Raw activation is a human steward action]
+No CLI command enables `capabilities.raw`. A human steward activates raw evidence by editing `CONTRACT.json` in a reviewed change and then running `atlas compile`. This is the one supported exception to the rule that a contract changes only through the CLI: agents never hand-edit `CONTRACT.json`, and an agent that needs raw evidence stops and asks the steward. A CLI writer for this step is a planned follow-up before general availability.
+:::
 
 :::caution[Format versus policy]
 The contract decides only whether a store is technically valid. All four raw/JDex combinations are valid. Whether a managed store must use JDex is decided by [fleet policy](/atlas/concepts/fleet-policy/), which is the only source of `JDEX-*` policy findings. A contract parser must never fail a store because JDex is absent.
@@ -268,18 +276,21 @@ The contract decides only whether a store is technically valid. All four raw/JDe
 
 ## atlas_release stamps
 
-`atlas_release` is checked against `memory.layers` and the `capabilities` block. A mismatch is critical `stamp_shape`.
+`atlas_release` names a version of the contract format. It is not the Atlas product version: the product that reads these stamps reports `atlas, version 0.14.2` from `atlas --version`. The stamp is checked against `memory.layers` and the `capabilities` block, and a mismatch is critical `stamp_shape`.
 
 | `atlas_release` | `memory.layers` | Result |
 |---|---|---|
-| base stamp (written by `atlas init`) | `[schema, gist, memory]` | valid |
-| capability stamp (required with a `capabilities` block) | `[schema, gist, memory]` | valid |
+| `"0.13.0"` (written by `atlas init` and by `atlas memory-migrate apply`) | `[schema, gist, memory]` | valid |
+| `"0.13.0-beta.3"`, `"0.13.0-beta.4"`, `"0.13.0-beta.7"` | `[schema, gist, memory]` | valid on read, never written; `atlas memory-migrate apply --batch restamp` moves them to `"0.13.0"` |
+| `"0.14.0"`, the capability stamp (required with a `capabilities` block) | `[schema, gist, memory]` | valid, with or without a `capabilities` block |
 | anything else, or other layers | any | `stamp_shape`: an unknown stamp always fails closed |
+
+The stamps that older contract files carry are listed in [accepted contract shapes](/atlas/guides/upgrade-a-store/#accepted-contract-shapes).
 
 Two rules govern the capability stamp:
 
-- **Capabilities need the capability stamp.** A contract with a `capabilities` key and any other `atlas_release` fails `stamp_shape` with `a capabilities block requires atlas_release '…' (found …); restamp required`. The capability stamp without capabilities is valid.
-- **Readers first.** A store must not add a `capabilities` block or take the capability stamp until every reader and writer of that store understands capabilities. A reader that does not fails such a store, reporting `schema_v2` for the unknown `capabilities` key and `stamp_shape` for the stamp. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
+- **Capabilities need the capability stamp.** A contract with a `capabilities` key, even an empty `{}`, and any other `atlas_release` fails `stamp_shape`, for example `a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`. `"0.14.0"` without capabilities is valid.
+- **Readers first.** A store must not add a `capabilities` block or take the capability stamp until every reader and writer of that store understands capabilities. A reader that does not support capabilities rejects the store: it reports `stamp_shape` for the `"0.14.0"` stamp and, on a SCHEMA 2.0 store, `schema_v2` for the unknown `capabilities` key. A reader supports capabilities when its `atlas compile --json` output has a `capabilities` key. See [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities).
 
 A store must also not disable a capability while it still holds content that depends on it (raw envelopes, a JDex registry, redirects), unless a validated migration removes or converts that content.
 
@@ -288,7 +299,7 @@ To turn capabilities on:
 | Starting point | Command | Result |
 |---|---|---|
 | A store adopting JDex | `atlas jdex migrate --dry-run`, then `--apply` | Adds `capabilities.jdex` and sets the capability stamp. |
-| A store enabling raw evidence | edit `capabilities.raw` by hand | You must also set `atlas_release` to the capability stamp yourself. |
+| A store enabling raw evidence | a human steward edits `capabilities.raw` in a reviewed change (see the caution above) | The steward must also set `atlas_release` to `"0.14.0"`. |
 
 See [upgrade a store](/atlas/guides/upgrade-a-store/).
 
@@ -303,15 +314,16 @@ See [upgrade a store](/atlas/guides/upgrade-a-store/).
 | Allowed root keys | any | `schema_version`, `atlas_id`, `title`, `description`, `structure`, `compile`, `templates`, `types`, `query`, `relations`, `mesh`, `sources_profile`, `required_root_fields`, `bindings`, `presets`, `recall`, `memory`, `atlas_release`, `capabilities` |
 | `recall` block | ignored | validated against `recall-v1.schema.json`; enables `atlas recall activate`, profiles and the compile-built index |
 | `memory` block | checked by compile (`memory_contract`) | checked by the schema: `rung` is `info`, `warn` or `error`; `layers` is a known layer shape; `legacy_types` is const `["document"]` |
+| Page frontmatter | read with a lenient line parser, so `title: Retry: policy` stays one string | parsed as safe YAML (at most 1,000,000 bytes, 20,000 events and nesting depth 32): no aliases, merge keys or custom tags, `true` and dates stay strings, and a duplicate key fails `frontmatter` |
 | Errors | `schema_shape`, `schema_contract` | also `schema_v2`, for example `$.recall.version: …` |
 
-`atlas schema upgrade --to 2.0` previews the change. With `--apply`, it:
+`atlas schema upgrade --to 2.0` previews the change. The preview refuses (`ok=False`, exit `2`) when the contract has a root key that SCHEMA 2.0 does not know (listed under `unknown_keys`), or when the upgraded contract would fail the 2.0 store schema, the capabilities check or the installed overlays (listed under `target_errors` in `--json` output). A `capabilities` block is a known key: an empty block or configured raw and JDex limits pass through unchanged, while invalid capabilities or a `capabilities` block without the `"0.14.0"` stamp refuse the upgrade. With `--apply`, after the same checks pass, it:
 
-- sets `schema_version` to `"2.0"`;
+- sets `schema_version` to `"2.0"`, and keeps every other key, including `atlas_release` and `capabilities`;
 - adds a disabled `recall` block, or forces `enabled: false` on an existing one;
 - writes a compatibility overlay, `schema.d/atlas-compat-v1.json`, with its receipt.
 
-The contract file is replaced atomically, through `<contract>.json.upgrade`, while the store writer lock (`.atlas-upgrade.lock`) is held. Recall stays disabled until you run `atlas recall activate`.
+A refused preview writes nothing and takes no lock. Otherwise the command takes the store writer lock (`.atlas-upgrade.lock`), writes the overlay and receipt, and then replaces `CONTRACT.json` atomically through `CONTRACT.json.upgrade`. If a step fails after the lock is taken, the lock is left for an operator to inspect. Recall stays disabled until you run `atlas recall activate`. See [atlas schema](/atlas/reference/cli/schema/).
 
 ## schema.d overlays
 
@@ -320,32 +332,35 @@ A package can extend a store's contract without editing it, by installing an ove
 | File | Written by | Content |
 |---|---|---|
 | `schema.d/<cid>.json` | `atlas schema install`, `atlas schema new`, `atlas schema upgrade --apply` | The overlay. `<cid>` is a kebab-case contribution id. |
-| `schema.d/<cid>.receipt.json` | the same commands | `{"id": "<cid>", "written": [<paths>], "added_types": [<types>]}`: every path the install wrote, and the types it added. |
+| `schema.d/<cid>.receipt.json` | the same commands | `id`, `written` (the sorted paths the command wrote, including the receipt itself and any `templates/<type>.md` files) and, only when the overlay adds types, `added_types`. |
 
-The effective contract is the core contract with every overlay merged in, file by file in sorted order. The merge rules are:
+The effective contract is the core contract with every overlay merged in, file by file in sorted order. Every overlay finding is critical. The merge rules are:
 
 | Overlay key | Rule | Finding when broken |
 |---|---|---|
-| `contribution_id` | Must equal the file name stem. | `overlay_id` |
+| (the file) | Must be readable JSON holding an object. | `overlay_json` |
+| (the file name) | The stem is the contribution id, and must be a valid one. | `overlay_id` |
+| `contribution_id` | Optional; when present it must equal the file name stem. | `overlay_id` |
 | `claimed_folders` | A list of store folders the package may write. | `overlay_claimed` |
-| `templates.by_type.<type>` | Adds new kebab-case types only. It must not change a core type: `experience`, `decision`, `work`, `document`, `protostar`, `lesson`, `recipe`, `memory`, `gist`, `schema`, or any type the core contract defines. Two overlays must not define the same type. | `overlay_templates`, `overlay_type_name`, `overlay_key_clash` |
-| `types` | Merged as a union with the core lists. | `overlay_key_clash` |
-| `bindings`, `presets` | Merged under the namespace `<cid>:`. An unqualified name is prefixed; a name in another namespace is refused. | `overlay_bindings`, `overlay_key_clash` |
-| `<cid with - replaced by _>` | The single package-metadata slot. It must be an object; it is recorded but never merged or read. | `overlay_key_clash` |
-| `schema_version`, `atlas_id`, `title`, `description`, `structure`, `compile`, `query`, `mesh`, `sources_profile`, `recall`, `memory` | Forbidden: an overlay can never replace a core key. | `overlay_core_clash` |
+| `templates.by_type.<type>` | Adds new kebab-case types only. It must not define a reserved type: `experience`, `decision`, `work`, `document`, `protostar`, `lesson`, `recipe`, `memory`, `gist`, `frame`, `schema`, or any type the core contract defines. Two overlays may define the same type only with identical definitions. | `overlay_templates`, `overlay_type_name`, `overlay_core_type`, `overlay_key_clash` |
+| `types` | `recommended` and `unconstrained` are merged as a union with the core lists. Any other `types` key must not differ from a value already set. | `overlay_key_clash` |
+| `bindings`, `presets` | Must be objects. Merged under the namespace `<cid>:`: an unqualified name is prefixed, and a name in another overlay's namespace is refused. | `overlay_bindings`, `overlay_namespace`, `overlay_key_clash` |
+| `<cid with - replaced by _>` | The single package-metadata slot. On a SCHEMA 2.0 store it must be an object; it is recorded but never merged or read. Two overlays must not claim it. | `overlay_extension`, `overlay_key_clash` |
+| `schema_version`, `atlas_id`, `title`, `description`, `structure`, `compile`, `query`, `mesh`, `sources_profile`, `recall`, `memory`, or any other key the core contract already has | Forbidden: an overlay can never replace a core key. | `overlay_core_clash` |
+| any other new key | Added to the effective contract; only one overlay may own it. | `overlay_key_clash` |
 
-Receipts are checked too. A receipt that lists a path outside `schema.d/` and outside the overlay's claimed folders, or a path that escapes the store, is critical `overlay_receipt`; so is an installed overlay with no receipt. Overlay findings are listed in [diagnostics](/atlas/reference/diagnostics/#schemad-overlay-findings).
+Receipts are checked too. A missing or unreadable receipt, or one whose `written` is not a list, is `overlay_receipt`. A listed path that escapes the store, or that is not under `schema.d/`, `templates/` or one of the overlay's claimed folders, is `overlay_undeclared_root`. Overlay findings are listed in [diagnostics](/atlas/reference/diagnostics/#schemad-overlay-findings).
 
 ## A complete example
 
-A SCHEMA 2.0 store that has adopted both capabilities and set its memory rung to `warn`, shortened in `templates.by_type`. Every value passes `store-v2.schema.json`, `capabilities-v1.schema.json` and the stamp check:
+A SCHEMA 2.0 store that has adopted both capabilities and set its memory rung to `warn`, shortened in `templates.by_type`. Every value passes `store-v2.schema.json`, `capabilities-v1.schema.json` and the stamp check. `"0.14.0"` is the capability stamp, not a product version:
 
 ```json
 {
   "schema_version": "2.0",
   "atlas_id": "example.org/test-owner/test-store",
   "title": "Test Store",
-  "atlas_release": "<capability stamp>",
+  "atlas_release": "0.14.0",
   "structure": {
     "free_layout": true,
     "staging_dir": "staging",
@@ -422,6 +437,7 @@ With this shortened `by_type`, compile would also report `schema_type_contract` 
 
 - `scripts/atlas_cli/commands/init.py`
 - `scripts/atlas_cli/core/schema.py`
+- `scripts/atlas_cli/core/frontmatter.py`
 - `scripts/atlas_cli/core/capabilities.py`
 - `scripts/atlas_cli/core/recall_config.py`
 - `scripts/atlas_cli/core/schema_upgrade.py`

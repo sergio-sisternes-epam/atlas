@@ -16,9 +16,9 @@ for attribution.
 ## The three places
 
 ```text
-<project>/                                  a git repository you work in
+<project>/                                  a Git repository you work in
 ├── atlas-mesh.json                         optional: the stores this project mounts
-├── .agents/skills/atlas/                   the installed package (<atlas-skill>)
+├── .agents/skills/atlas/                   the installed package ($ATLAS_SKILL)
 │   ├── SKILL.md                            router: one path module per intent
 │   ├── references/paths/*.md               guided procedures (mount, recall, remember, …)
 │   ├── references/templates/, contracts/   templates and contract schemas
@@ -33,6 +33,9 @@ for attribution.
     ├── indexes/eligibility/<atlas-id>/     derived eligibility manifest
     └── policy/<issuer>/fleet-policy.json   derived fleet-policy cache
 ```
+
+`$ATLAS_SKILL` stands for the installed package folder; see
+[a shorter command](/atlas/getting-started/install/#a-shorter-command).
 
 | Place | Owns | Changes when |
 | --- | --- | --- |
@@ -58,7 +61,7 @@ contract; they use [`atlas schema`](/atlas/reference/cli/schema/) through path
    followed by [`atlas promote`](/atlas/reference/cli/migrate-and-promote/).
 3. It runs `atlas compile --root <root>`. Anything but exit `0` means the
    write is not done.
-4. The change is committed to the store's git history and reviewed like any
+4. The change is committed to the store's Git history and reviewed like any
    other change.
 
 Three commands are transactional writers that make at most one local commit and never
@@ -76,24 +79,33 @@ remote and is not confidential-local-only).
 `atlas compile` (an alias of `atlas validate`) runs one ordered pipeline:
 
 1. **Contract.** Find the single contract file, check its stamp and shape,
-   validate it against the contract schema (and the SCHEMA 2.0 store schema).
-2. **Focus and memory layers.** Apply `--type`/`--path`, resolve the memory
-   rung, run the schema-folder, schema-cue and memory-layer checks.
-3. **Mesh fragments.** Consolidate mesh fragments; warn (non-blocking) about
-   `atlas://` ids that `atlas-mesh.json` does not list.
+   merge the overlays and validate the result against the contract schema
+   (and the SCHEMA 2.0 store schema).
+2. **Focus and memory layers.** Resolve `--type`/`--path`, check the memory
+   rung, and run the schema-folder, schema-cue and memory-layer checks. The
+   schema-folder checks, including that each folder `index.md` links its
+   schema pages, are always critical.
+3. **Mesh fragments.** Consolidate mesh fragments into `mesh.json`; warn
+   (non-blocking) about `atlas://` ids that `atlas-mesh.json` does not list.
 4. **Staging and pages.** Require `staging/` to be empty, then check every
    page: frontmatter, `type`, body substance (`not_just_links`), inline and
-   reference-style markdown links, `relates_to` targets and page contracts.
-5. **Types and indexes.** Check recommended type contracts and `index.md`
-   presence and listings.
-6. **Capability checks**: capabilities, raw envelopes and
-   payloads, provenance selectors, redirects and cross-store links, JDex
-   rules and the fleet-policy decision.
-7. **Publish.** Only when the run is unfocused and has no critical finding:
-   publish the recall generation (if a recall profile is enabled), write the
-   eligibility manifest (if capability surfaces are active), refresh the
-   preferred engine's index, and make sure derived indexes are ignored by git.
-   `--dry-run` skips every write.
+   reference-style Markdown links, `relates_to` targets and page contracts.
+5. **Types and indexes.** Check recommended type contracts and warn when the
+   root, or a content folder while `structure.require_index_in_folders` is
+   on, has no `index.md`. Compile does not check that an index lists every
+   page.
+6. **Capability checks.** Run on every store: capabilities (absent means raw
+   and JDex off), raw envelopes and payloads, provenance selectors, redirects
+   and cross-store links, JDex rules and the fleet-policy decision.
+7. **Publish.** With no critical finding, publish the eligibility manifest
+   for the whole store, even on a focused run. Only an unfocused run also
+   publishes the recall generation (if SCHEMA 2.0 recall is enabled) or
+   refreshes the preferred engine's index. Every run that is not a dry run
+   makes sure derived indexes are ignored by Git, and `--dry-run` skips every
+   write.
+
+`--type` and `--path` narrow only the page-scoped findings; contract,
+staging, mesh, index and capability checks always cover the whole store.
 
 The exit code is `2` if any critical finding exists, `1` if an actionable
 warning exists, otherwise `0`. Details: [Compile and
@@ -121,7 +133,7 @@ recall](/atlas/concepts/compile-and-recall/) and
 
 A store's identity is its `atlas_id`, normally `host/org/repo` (for example
 `github.com/example-org/example-atlas`). [`atlas id`](/atlas/reference/cli/id-and-resolve/)
-normalises any pointer — a git URL, an SSH remote, an `atlas://` URI — to that
+normalises any pointer — a Git URL, an SSH remote, an `atlas://` URI — to that
 form, and `atlas resolve` maps an id to its mount root or a page URI to a
 file. Pages are addressed across stores as
 `atlas://<atlas-id>/<store-relative path>`.

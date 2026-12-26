@@ -345,6 +345,17 @@ def indexes_base(store: Path) -> Path:
     return resolve(store).project_root / INDEXES_REL
 
 
+def external_project_root(store: Path) -> Path:
+    """New derived artifacts cannot use an in-store standalone index root."""
+    loc = resolve(store)
+    project = loc.project_root.resolve()
+    if project == loc.store:
+        project = loc.store.parent
+    if project.is_relative_to(loc.store):
+        raise IndexLocationError("project root must be outside the store")
+    return project
+
+
 def reject_symlink_escape(anchor: Path, path: Path) -> None:
     """Reject ``path`` when it is outside ``anchor`` or crosses a symlink below it."""
     anchor_r = anchor.resolve()
