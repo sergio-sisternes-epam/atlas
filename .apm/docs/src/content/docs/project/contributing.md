@@ -70,6 +70,7 @@ on every pull request and push to `main` with `contents: read`:
 | Rust clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings`. |
 | Rust minimum version | `cargo check --workspace --all-targets --locked` with the toolchain named by `rust-version` in `rust/Cargo.toml`. |
 | Rust tests | `cargo test --workspace --locked`. |
+| Rust build (*target*) | Each release target (Linux musl x86_64/aarch64 via `cargo zigbuild`, macOS aarch64, Windows x86_64): a `--release --locked` build, clippy with `-D warnings` on the native macOS and Windows runners, and `atlas-rs --version` where the binary runs. |
 | Python-vs-Rust parity | A release build reports the manifest version, then `scripts/test_rust_parity.py` runs with `ATLAS_REQUIRE_RUST_PARITY=1`, so a missing binary fails instead of skipping. |
 
 ## The native Rust CLI
