@@ -294,21 +294,26 @@ pub fn dirty_paths(root: &Path) -> Result<Vec<String>, GitError> {
     .stdout;
     let raw = String::from_utf8_lossy(&raw).into_owned();
     let items: Vec<&str> = raw.split('\0').filter(|p| !p.is_empty()).collect();
+    Ok(porcelain_paths(&items))
+}
+
+/// Paths of `git status --porcelain=v1 -z` items: a rename or copy in either
+/// column is followed by its source path, which is dirty too.
+fn porcelain_paths(items: &[&str]) -> Vec<String> {
     let mut paths = Vec::new();
-    let mut skip_next = false;
-    for item in items {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
+    let mut i = 0;
+    while i < items.len() {
+        let item = items[i];
         let code: String = item.chars().take(2).collect();
         let path: String = item.chars().skip(3).collect();
-        if matches!(code.chars().next(), Some('R') | Some('C')) {
-            skip_next = true;
-        }
         paths.push(path);
+        i += 1;
+        if code.contains(['R', 'C']) && i < items.len() {
+            paths.push(items[i].to_string());
+            i += 1;
+        }
     }
-    Ok(paths)
+    paths
 }
 
 /// Per-path attribute values, in `git check-attr` order.
@@ -354,6 +359,16 @@ pub const CHECK_ATTR_DEFAULT: [&str; 2] = ["filter", "text"];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn porcelain_keeps_rename_and_copy_sources() {
+        let items = ["R  new.md", "old.md", " R a", "b", "M  c", "C  d", "e", "?? f", "RM g"];
+        assert_eq!(
+            porcelain_paths(&items),
+            ["new.md", "old.md", "a", "b", "c", "d", "e", "f", "g"]
+        );
+        assert_eq!(porcelain_paths(&["M  x", "R  y"]), ["x", "y"]);
+    }
 
     #[test]
     fn text_universal_newlines() {

@@ -329,8 +329,18 @@ fn invalid_json(fp: &Path, e: &super::jsonutil::StrictJsonError) -> String {
 }
 
 pub fn load(project: &Path) -> Result<Value, MeshFileError> {
+    load_opts(project, false)
+}
+
+/// `load(project, required=True)`: read a listing, or fail if it cannot be opened.
+pub fn load_required(project: &Path) -> Result<Value, MeshFileError> {
+    load_opts(project, true)
+}
+
+/// `load(project, required=)`: read a listing, or raise if a caller requires it and it cannot be opened.
+pub fn load_opts(project: &Path, required: bool) -> Result<Value, MeshFileError> {
     let fp = mesh_path(project);
-    if !fp.is_file() {
+    if !required && !fp.is_file() {
         return Ok(json!({"version": 1, "stores": []}));
     }
     let text = read_text(&fp)?;

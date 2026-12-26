@@ -20,34 +20,22 @@ use yaml_rust2::parser::{Event, Parser};
 use crate::core::capabilities::{effective, finding};
 use crate::core::fleet_policy::pydt::{self, PyDateTime};
 use crate::core::gitcmd;
-use crate::core::paths::{self, has_symlink_component, join_under};
+use crate::core::paths::{has_symlink_component, join_under};
 use crate::core::pyval;
-use crate::core::raw::pyutil;
-use crate::core::schema::skill_root;
 use crate::pyjson;
 
 type Obj = Map<String, Value>;
 
 pub const JDEX_PROFILE: &str = "0.1.1";
-pub const RESERVED_TOP: [&str; 7] = [
+pub const RESERVED_TOP: [&str; 6] = [
     "CONTRACT.json",
-    "SCHEMA.json",
     "atlas-mesh.json",
     "index.md",
     "log.md",
     ".gitattributes",
     ".gitignore",
 ];
-pub const RESERVED_DIRS: [&str; 8] = [
-    "staging",
-    "schema.d",
-    "tasks",
-    "templates",
-    ".atlas",
-    ".git",
-    "mesh",
-    ".atlas-index",
-];
+pub const RESERVED_DIRS: [&str; 5] = ["staging", "schema.d", "tasks", "templates", ".atlas"];
 
 fn re(p: &str) -> Regex {
     Regex::new(p).unwrap()
@@ -231,13 +219,12 @@ pub fn base_load(text: &str) -> Result<Option<Value>, String> {
     Ok(doc)
 }
 
-/// Python iteration of a truthy value `x or []` (str -> chars, dict -> keys).
-fn py_iter(v: Option<&Value>) -> Vec<Value> {
-    match v {
-        Some(Value::Array(a)) => a.clone(),
-        Some(Value::String(s)) => s.chars().map(|c| Value::String(c.to_string())).collect(),
-        Some(Value::Object(o)) => o.keys().map(|k| Value::String(k.clone())).collect(),
-        _ => Vec::new(),
+/// `o.get(k, [])` that must be a list.
+fn list_or_empty<'a>(o: &'a Obj, k: &str) -> Option<&'a [Value]> {
+    match o.get(k) {
+        None => Some(&[]),
+        Some(Value::Array(a)) => Some(a),
+        Some(_) => None,
     }
 }
 
@@ -288,18 +275,27 @@ pub fn parse_registry_text(text: &str) -> Result<Registry, JdexError> {
             Some(Value::String(c)) if SYS_CODE.is_match(c) => Some(c.clone()),
             Some(_) => return err("system 'sys' must be an uppercase letter followed by two digits"),
         };
-        for c in py_iter(str_or(s, "categories")) {
+        let Some(categories) = list_or_empty(s, "categories") else {
+            return err("system categories must be a list");
+        };
+        for c in categories {
             let Some(c) = c.as_object().filter(|c| c.contains_key("ac")) else {
                 return err("a category must be a mapping with 'ac'");
+            };
+            let Some(zeros) = list_or_empty(c, "zeros") else {
+                return err("category zeros must be a list");
+            };
+            let Some(ids) = list_or_empty(c, "ids") else {
+                return err("category ids must be a list");
             };
             let mut cat = Category {
                 sys: code.clone(),
                 ac: pyval::str_(&c["ac"]),
                 name: str_or(c, "name").map(pyval::str_).unwrap_or_default(),
-                zeros: py_iter(str_or(c, "zeros")).iter().map(pyval::str_).collect(),
+                zeros: zeros.iter().map(pyval::str_).collect(),
                 ids: Vec::new(),
             };
-            for e in py_iter(str_or(c, "ids")) {
+            for e in ids {
                 let Some(e) = e.as_object().filter(|e| e.contains_key("id")) else {
                     return err("an id entry must be a mapping with 'id'");
                 };
@@ -427,9 +423,22 @@ pub fn category_folder(root: &Path, reg: &Registry, cat: &Category) -> Option<St
 
 /// `id_folder(root, reg, ident)`.
 pub fn id_folder(root: &Path, reg: &Registry, ident: &JdexId) -> Option<String> {
-    let cat = path_category(reg, &ident.ac, ident.sys.as_deref())?;
-    let cfolder = category_folder(root, reg, cat)?;
-    for d in listdir_sorted(&root.join(&cfolder))? {
+    id_folders(root, reg, ident).into_iter().next()
+}
+
+/// `id_folders(root, reg, ident)`: registries can contain legacy duplicates.
+pub fn id_folders(root: &Path, reg: &Registry, ident: &JdexId) -> Vec<String> {
+    let Some(cat) = path_category(reg, &ident.ac, ident.sys.as_deref()) else {
+        return Vec::new();
+    };
+    let Some(cfolder) = category_folder(root, reg, cat) else {
+        return Vec::new();
+    };
+    let Some(names) = listdir_sorted(&root.join(&cfolder)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for d in names {
         let rel = format!("{cfolder}/{d}");
         if ID_RE
             .captures(&d)
@@ -437,10 +446,10 @@ pub fn id_folder(root: &Path, reg: &Registry, ident: &JdexId) -> Option<String> 
             && !has_symlink_component(root, &[&rel])
             && root.join(&rel).is_dir()
         {
-            return Some(rel);
+            out.push(rel);
         }
     }
-    None
+    out
 }
 
 /// `expected_id_folder(reg, ident, root)`.
@@ -481,7 +490,7 @@ pub fn closed_folders(root: &Path, reg: &Registry) -> Vec<String> {
     reg.ids()
         .into_iter()
         .filter(|i| i.status == "closed")
-        .filter_map(|i| id_folder(root, reg, i))
+        .flat_map(|i| id_folders(root, reg, i))
         .collect()
 }
 
@@ -535,7 +544,7 @@ pub fn placement_problem(_root: &Path, reg: &Registry, dst: &str, is_dir: bool) 
             return Some(format!("{seg}: .06-.08 are never used (R4)"));
         }
         let zero = format!(".{nn}");
-        if ZEROS.contains(&zero.as_str()) {
+        if ZEROS.contains(&zero.as_str()) && r != "00.00" {
             let cat = path_category(reg, &m[1], sys);
             if cat.is_none_or(|c| !c.zeros.contains(&zero)) {
                 return Some(format!("{seg}: zero {r} is not declared in the JDex (R4)"));
@@ -580,123 +589,86 @@ fn fmt_z(t: &DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn modified(root: &Path, rel: &str, tracked: &BTreeSet<String>) -> String {
-    if tracked.contains(rel)
-        && is_inbox_path(rel)
+fn modified(root: &Path, rel: &str) -> std::io::Result<String> {
+    if is_inbox_path(rel)
         && let Ok(iso) = gitcmd::out(root, &["log", "-1", "--format=%cI", "--", rel], true)
         && !iso.is_empty()
         && let Ok(PyDateTime::Aware(t)) = pydt::fromisoformat(&iso.replace('Z', "+00:00"))
     {
-        return fmt_z(&t.with_timezone(&Utc));
+        return Ok(fmt_z(&t.with_timezone(&Utc)));
     }
-    let p = root.join(rel);
-    let mtime = fs::metadata(&p)
-        .or_else(|_| fs::symlink_metadata(&p))
-        .and_then(|m| m.modified())
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_default();
-    fmt_z(&mtime)
+    let mtime = fs::metadata(root.join(rel))?.modified()?;
+    Ok(fmt_z(&DateTime::<Utc>::from(mtime)))
 }
 
-/// `listing(root)`: JDex adapter-interface rows (reserved Atlas paths excluded).
-pub fn listing(root: &Path) -> Vec<Obj> {
-    let tracked: BTreeSet<String> = if gitcmd::is_repo(root) {
-        gitcmd::tracked_files(root).unwrap_or_default().into_iter().collect()
-    } else {
-        BTreeSet::new()
-    };
+fn row(path: &str, kind: &str, name: &str) -> Obj {
+    let mut r = Obj::new();
+    r.insert("path".into(), json!(format!("/{path}")));
+    r.insert("kind".into(), json!(kind));
+    r.insert("name".into(), json!(name));
+    r
+}
+
+/// `listing(root, registry=)`: JDex files and their parent folders, built
+/// exclusively from the Git index. `Err` is `str(e)` of the raised
+/// `JdexError`, `GitError` or `OSError`.
+pub fn listing(root: &Path, registry: Option<&str>) -> Result<Vec<Obj>, String> {
+    let tracked: BTreeSet<String> = gitcmd::tracked_files(root)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect();
+    if tracked.is_empty() || registry.is_some_and(|r| !r.is_empty() && !tracked.contains(r)) {
+        return Err("JDex requires a Git-tracked store and registry".into());
+    }
     let mut rows: Vec<Obj> = Vec::new();
-    // os.walk(root, followlinks=False): symlinked dirs are listed but not entered.
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((here, rel_dir)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&here) else { continue };
-        let mut dirnames = Vec::new();
-        let mut filenames = Vec::new();
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if e.path().is_dir() {
-                dirnames.push((name, e.file_type().map(|t| t.is_symlink()).unwrap_or(false)));
-            } else {
-                filenames.push(name);
-            }
+    let mut folders: BTreeSet<String> = BTreeSet::new();
+    for rel in &tracked {
+        let first = rel.split('/').next().unwrap_or("");
+        if RESERVED_TOP.contains(&rel.as_str()) || RESERVED_DIRS.contains(&first) {
+            continue;
         }
-        let top = rel_dir.is_empty();
-        dirnames.retain(|(d, _)| !d.starts_with('.') && !(top && RESERVED_DIRS.contains(&d.as_str())));
-        dirnames.sort();
-        filenames.retain(|n| !n.starts_with('.') && !(top && RESERVED_TOP.contains(&n.as_str())));
-        filenames.sort();
-        for (d, _) in &dirnames {
-            let p = if top { d.clone() } else { format!("{rel_dir}/{d}") };
-            let mut r = Obj::new();
-            r.insert("path".into(), json!(format!("/{p}")));
-            r.insert("kind".into(), json!("folder"));
-            r.insert("name".into(), json!(d));
-            rows.push(r);
+        if has_symlink_component(root, &[rel.as_str()]) || !root.join(rel).is_file() {
+            return Err(format!("tracked JDex input is missing or not a regular file: {rel}"));
         }
-        for n in &filenames {
-            let p = if top { n.clone() } else { format!("{rel_dir}/{n}") };
-            let mut r = Obj::new();
-            r.insert("path".into(), json!(format!("/{p}")));
-            r.insert("kind".into(), json!("file"));
-            r.insert("name".into(), json!(n));
-            r.insert("modified".into(), json!(modified(root, &p, &tracked)));
-            rows.push(r);
+        let mut cur = rel.as_str();
+        while let Some(i) = cur.rfind('/') {
+            cur = &cur[..i];
+            folders.insert(cur.to_string());
         }
-        for (d, link) in dirnames.into_iter().rev() {
-            if !link {
-                let p = if top { d.clone() } else { format!("{rel_dir}/{d}") };
-                stack.push((here.join(&d), p));
-            }
-        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let mut r = row(rel, "file", name);
+        let when = modified(root, rel).map_err(|e| crate::core::jsonutil::oserror(&e, &root.join(rel)))?;
+        r.insert("modified".into(), json!(when));
+        rows.push(r);
+    }
+    for folder in &folders {
+        rows.push(row(folder, "folder", folder.rsplit('/').next().unwrap_or(folder)));
     }
     rows.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    rows
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------- checker bridge
 
-/// `find_checker()`.
-pub fn find_checker() -> Option<PathBuf> {
-    let env = std::env::var("ATLAS_JDEX_CHECKER").unwrap_or_default();
-    let env = pyval::strip(&env);
-    if !env.is_empty() {
-        return Some(paths::expanduser(env));
-    }
-    let base = skill_root();
-    for cand in [
-        base.join("apm_modules").join("jdex").join("scripts").join("jdex.py"),
-        base.parent()
-            .unwrap_or(&base)
-            .join("jdex")
-            .join("scripts")
-            .join("jdex.py"),
-    ] {
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    let apm = base.join("apm_modules");
-    if apm.is_dir() {
-        let mut found: Vec<PathBuf> = pyutil::rglob_all(&apm)
-            .into_iter()
-            .filter(|p| p.ends_with("jdex/scripts/jdex.py"))
-            .collect();
-        pyutil::sort_paths(&mut found);
-        return found.into_iter().next();
-    }
-    None
+/// `find_checker(root)`: the deployment-pinned JDex checker.
+pub fn find_checker(root: &Path) -> Result<PathBuf, JdexError> {
+    crate::core::deployment::trusted_command(root, "jdex_checker", "ATLAS_JDEX_CHECKER")
+        .map_err(|e| JdexError(format!("JDex v{JDEX_PROFILE} checker unavailable: {e}")))
 }
 
 pub fn run_checker(checker: &Path, args: &[String]) -> (i32, Obj) {
     let command = &args[0];
     let fail = |m: String| (2, json!({"error": m}).as_object().unwrap().clone());
     let mut cmd = Command::new("python3");
-    cmd.arg(checker).args(args);
+    cmd.arg("-I").arg(checker).args(args);
     let proc = match gitcmd::run_capture(&mut cmd, None, Some(Duration::from_secs(120)), true) {
         Ok(p) => p,
         Err(_) => return fail(format!("{command} checker could not run or returned invalid JSON")),
     };
-    let Ok(stdout) = String::from_utf8(proc.stdout.clone()) else {
+    let (Ok(stdout), Ok(_)) = (
+        String::from_utf8(proc.stdout.clone()),
+        std::str::from_utf8(&proc.stderr),
+    ) else {
         return fail(format!("{command} checker could not run or returned invalid JSON"));
     };
     let stdout = gitcmd::text(stdout.as_bytes());
@@ -735,7 +707,11 @@ pub fn run_checker(checker: &Path, args: &[String]) -> (i32, Obj) {
             return fail(format!("{command} checker returned a malformed {key} row"));
         }
     }
-    (code, payload.as_object().cloned().unwrap_or_default())
+    let payload = payload.as_object().cloned().unwrap_or_default();
+    if key == "findings" && rows.iter().any(|r| r["severity"] == "error") {
+        return (1, payload);
+    }
+    (code, payload)
 }
 
 fn jd_finding(sev: &str, path: &str, msg: &str, store_key: Option<&str>, blocking: Option<bool>, code: &str) -> Obj {
@@ -800,127 +776,118 @@ pub fn run_rules(root: &Path, schema: &Obj, now: &DateTime<FixedOffset>, store_k
         );
     };
     let reg_path = root.join(&reg_rel);
-    let rows = listing(root);
     let now_s = fmt_z(&now.with_timezone(&Utc));
-    let checker = find_checker();
-    let mut findings: Vec<Obj> = Vec::new();
     info.insert("ids".into(), json!(reg.ids().len()));
     info.insert(
         "closed_ids".into(),
         json!(reg.ids().iter().filter(|i| i.status == "closed").count()),
     );
-    if let Some(checker) = checker {
-        info.insert(
-            "checker".into(),
-            json!(
-                checker
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-        );
-        let jd018 = |payload: &Obj| {
-            let e = payload.get("error").map(pyval::str_).unwrap_or_else(|| "None".into());
-            jd_finding("critical", &reg_rel, &format!("JD018: {e}"), store_key, None, "JD018")
-        };
-        let tmp = crate::util::mkdtemp("atlas-jdex-");
-        let Ok(tmp) = tmp else {
-            return (findings, info);
-        };
-        let lst = tmp.join("listing.jsonl");
-        let body: String = rows
-            .iter()
-            .map(|r| pyjson::dumps_with(&Value::Object(r.clone()), &pyjson::Opts::default().unicode()) + "\n")
-            .collect();
-        let _ = fs::write(&lst, body);
-        let s = |p: &Path| p.to_string_lossy().into_owned();
-        let (code, payload) = run_checker(&checker, &["check-index".into(), s(&reg_path)]);
-        if code == 2 {
-            findings.push(jd018(&payload));
-            let _ = fs::remove_dir_all(&tmp);
-            return (findings, info);
+    let jd018 = |e: &str| jd_finding("critical", &reg_rel, &format!("JD018: {e}"), store_key, None, "JD018");
+    let found = find_checker(root)
+        .map_err(|e| e.0)
+        .and_then(|checker| listing(root, Some(&reg_rel)).map(|rows| (checker, rows)));
+    let (checker, rows) = match found {
+        Ok(v) => v,
+        Err(e) => {
+            info.insert("checker".into(), json!("none"));
+            return (vec![jd018(&e)], info);
         }
-        findings.extend(map_jd(&rows_of(&payload, "findings"), store_key, &reg_rel));
-        if code == 0 {
-            let args: Vec<String> = vec![
-                "check-tree".into(),
-                s(&lst),
-                "--jdex".into(),
-                s(&reg_path),
-                "--mode".into(),
-                "live".into(),
-                "--now".into(),
-                now_s.clone(),
-            ];
-            let (code, payload) = run_checker(&checker, &args);
-            if code == 2 {
-                findings.push(jd018(&payload));
-            } else {
-                findings.extend(map_jd(&rows_of(&payload, "findings"), store_key, &reg_rel));
-            }
-            let args: Vec<String> = vec![
-                "inbox-age".into(),
-                s(&lst),
-                "--jdex".into(),
-                s(&reg_path),
-                "--days".into(),
-                days.to_string(),
-                "--now".into(),
-                now_s.clone(),
-            ];
-            let (code, payload) = run_checker(&checker, &args);
-            if code == 2 {
-                findings.push(jd018(&payload));
-            }
-            let stale = payload
-                .get("stale")
+    };
+    let mut findings: Vec<Obj> = Vec::new();
+    info.insert(
+        "checker".into(),
+        json!(
+            checker
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+    );
+    let Ok(tmp) = crate::util::mkdtemp("atlas-jdex-") else {
+        return (findings, info);
+    };
+    let lst = tmp.join("listing.jsonl");
+    let body: String = rows
+        .iter()
+        .map(|r| pyjson::dumps(&Value::Object(r.clone())) + "\n")
+        .collect();
+    let _ = fs::write(&lst, body);
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let (lst_s, reg_s) = (s(&lst), s(&reg_path));
+    let runs: [Vec<String>; 3] = [
+        vec!["check-index".into(), reg_s.clone()],
+        vec![
+            "check-tree".into(),
+            lst_s.clone(),
+            "--jdex".into(),
+            reg_s.clone(),
+            "--mode".into(),
+            "live".into(),
+            "--now".into(),
+            now_s.clone(),
+        ],
+        vec![
+            "inbox-age".into(),
+            lst_s,
+            "--jdex".into(),
+            reg_s,
+            "--days".into(),
+            days.to_string(),
+            "--now".into(),
+            now_s,
+        ],
+    ];
+    for args in runs {
+        let (code, payload) = run_checker(&checker, &args);
+        if code == 2 {
+            let e = payload.get("error").map(pyval::str_).unwrap_or_else(|| "None".into());
+            findings.push(jd018(&e));
+            break;
+        }
+        if args[0] != "inbox-age" {
+            let rows = payload
+                .get("findings")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            info.insert("inbox_stale".into(), json!(stale.len()));
-            for st in stale {
-                let p = st.get("path").map(pyval::str_).unwrap_or_default();
+            findings.extend(map_jd(&rows, store_key, &reg_rel));
+            if args[0] == "check-index" && findings.iter().any(|f| f.get("blocking") == Some(&Value::Bool(true))) {
+                break;
+            }
+            continue;
+        }
+        let stale = payload
+            .get("stale")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        info.insert("inbox_stale".into(), json!(stale.len()));
+        // check-tree can also report JD013; emit it once per path.
+        let mut seen: BTreeSet<String> = findings
+            .iter()
+            .filter(|f| f.get("jd_code").and_then(Value::as_str) == Some("JD013"))
+            .map(|f| pyval::str_(&f["path"]))
+            .collect();
+        for item in stale {
+            let path = item["path"].as_str().unwrap_or("").trim_start_matches('/').to_string();
+            if !seen.contains(&path) {
                 findings.push(jd_finding(
                     "warning",
-                    p.trim_start_matches('/'),
+                    &path,
                     &format!("JD013: inbox item older than {days} days"),
                     store_key,
                     Some(false),
                     "JD013",
                 ));
+                seen.insert(path);
             }
         }
-        let _ = fs::remove_dir_all(&tmp);
-        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut unique = Vec::new();
-        for f in findings {
-            let jd = f.get("jd_code").map(pyval::str_).unwrap_or_default();
-            let key = (jd.clone(), pyval::str_(&f["path"]));
-            if jd == "JD013" && seen.contains(&key) {
-                continue;
-            }
-            seen.insert(key);
-            unique.push(f);
-        }
-        return (unique, info);
     }
-    info.insert("checker".into(), json!("builtin"));
-    findings.extend(builtin_check(root, &reg, &rows, &reg_rel, store_key));
-    let stale = inbox_age(&rows, days, now);
-    info.insert("inbox_stale".into(), json!(stale.len()));
-    for s in stale {
-        findings.push(jd_finding(
-            "warning",
-            &s,
-            &format!("JD013: inbox item older than {days} days"),
-            store_key,
-            Some(false),
-            "JD013",
-        ));
-    }
+    let _ = fs::remove_dir_all(&tmp);
     (findings, info)
 }
 
+// Synthetic checker fixture helpers only. Never use them to certify a store.
 /// `inbox_age(rows, days, now)`.
 pub fn inbox_age(rows: &[Obj], days: i64, now: &DateTime<FixedOffset>) -> Vec<String> {
     let mut stale = Vec::new();
@@ -1146,5 +1113,134 @@ mod tests {
         assert!(is_inbox_path("11 Notes/11.01 Inbox/x.md"));
         assert!(is_archive_path("11.09 Archive/x.md"));
         assert!(is_archive_path("11.09 Archive"));
+        // 00.00 is an ordinary registered ID, not an undeclared zero.
+        assert_eq!(placement_problem(root, &reg, "00 System/00.00 Index/x.md", false), None);
+    }
+
+    #[test]
+    fn registry_lists_must_be_lists() {
+        let doc = |body: &str| format!("## Index\n```yaml\njdex: 1\nsystems:\n{body}```\n");
+        let cases = [
+            ("  - categories: x\n", "system categories must be a list"),
+            ("  - categories:\n", "system categories must be a list"),
+            (
+                "  - categories:\n      - {ac: 10, zeros: .01}\n",
+                "category zeros must be a list",
+            ),
+            (
+                "  - categories:\n      - {ac: 10, ids: {id: 10.11}}\n",
+                "category ids must be a list",
+            ),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(parse_registry_text(&doc(body)).unwrap_err().0, expected, "{body}");
+        }
+        assert!(
+            parse_registry_text(&doc("  - sys: A10\n"))
+                .unwrap()
+                .categories
+                .is_empty()
+        );
+    }
+
+    // Expected rows are Python `jdex.listing` output for the same fixture.
+    #[test]
+    fn listing_uses_the_git_index() {
+        let root = crate::core::pyval::test_dir("jdex-listing");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05+01:00")
+                .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05+01:00")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        assert_eq!(
+            listing(&root, Some("jdex.md")).unwrap_err(),
+            "JDex requires a Git-tracked store and registry"
+        );
+        let mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        for rel in [
+            "CONTRACT.json",
+            "SCHEMA.json",
+            "index.md",
+            "jdex.md",
+            "staging/s.md",
+            "mesh/m.md",
+            "11 Notes/11.11 Alpha/a.md",
+            "11 Notes/11.11 Alpha B/b.md",
+            "11 Notes/11.01 Inbox/i.md",
+            "11 Notes/u.md",
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "x").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        git(&["add", "-A", "--", ".", ":!11 Notes/u.md"]);
+        git(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        assert_eq!(
+            listing(&root, Some("other.md")).unwrap_err(),
+            "JDex requires a Git-tracked store and registry"
+        );
+        let rows: Vec<String> = listing(&root, Some("jdex.md"))
+            .unwrap()
+            .iter()
+            .map(|r| pyjson::dumps(&Value::Object(r.clone())))
+            .collect();
+        let file = |p: &str, n: &str, m: &str| {
+            format!(r#"{{"path": "/{p}", "kind": "file", "name": "{n}", "modified": "{m}"}}"#)
+        };
+        let folder = |p: &str, n: &str| format!(r#"{{"path": "/{p}", "kind": "folder", "name": "{n}"}}"#);
+        let m = "2026-01-01T00:00:00Z";
+        assert_eq!(
+            rows,
+            vec![
+                folder("11 Notes", "11 Notes"),
+                folder("11 Notes/11.01 Inbox", "11.01 Inbox"),
+                file("11 Notes/11.01 Inbox/i.md", "i.md", "2026-01-02T02:04:05Z"),
+                folder("11 Notes/11.11 Alpha", "11.11 Alpha"),
+                folder("11 Notes/11.11 Alpha B", "11.11 Alpha B"),
+                file("11 Notes/11.11 Alpha B/b.md", "b.md", m),
+                file("11 Notes/11.11 Alpha/a.md", "a.md", m),
+                file("SCHEMA.json", "SCHEMA.json", m),
+                file("jdex.md", "jdex.md", m),
+                folder("mesh", "mesh"),
+                file("mesh/m.md", "m.md", m),
+            ]
+        );
+        let reg = parse_registry_text(REG).unwrap();
+        let closed = JdexId {
+            status: "closed".into(),
+            ..reg.find("11.11").unwrap().clone()
+        };
+        assert_eq!(
+            id_folders(&root, &reg, &closed),
+            vec!["11 Notes/11.11 Alpha", "11 Notes/11.11 Alpha B"]
+        );
+        assert_eq!(id_folder(&root, &reg, &closed).as_deref(), Some("11 Notes/11.11 Alpha"));
+        fs::remove_file(root.join("11 Notes/11.11 Alpha/a.md")).unwrap();
+        assert_eq!(
+            listing(&root, Some("jdex.md")).unwrap_err(),
+            "tracked JDex input is missing or not a regular file: 11 Notes/11.11 Alpha/a.md"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

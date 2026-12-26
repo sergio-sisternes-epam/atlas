@@ -530,7 +530,7 @@ pub fn is_active(root: &Path, schema: Option<&Obj>, manifest: Option<&Obj>) -> b
             return true;
         }
     }
-    fleet_policy::resolve_binding(None).is_some()
+    fleet_policy::resolve_binding(None, root).is_some()
 }
 
 #[cfg(test)]

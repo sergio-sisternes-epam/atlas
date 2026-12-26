@@ -684,6 +684,13 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
         Vec::new()
     } else {
         xref::inbound(root, &atlas_id)
+            .map_err(|_| {
+                MvError::new(
+                    3,
+                    "consumer unavailable: incomplete link scan",
+                    Some("JDEX-LINK-UNRESOLVED"),
+                )
+            })?
             .into_iter()
             .filter(|r| r.target_path == src || r.target_path.starts_with(&src_prefix))
             .collect()

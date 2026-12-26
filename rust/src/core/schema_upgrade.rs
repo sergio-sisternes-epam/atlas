@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub type Obj = Map<String, Value>;
 
-pub const KNOWN_ROOT_KEYS: [&str; 18] = [
+pub const KNOWN_ROOT_KEYS: [&str; 19] = [
     "schema_version",
     "atlas_id",
     "title",
@@ -34,6 +34,7 @@ pub const KNOWN_ROOT_KEYS: [&str; 18] = [
     "presets",
     "memory",
     "atlas_release",
+    "capabilities",
 ];
 pub const COMPAT_ID: &str = "atlas-compat-v1";
 pub const LOCK_NAME: &str = ".atlas-upgrade.lock";
@@ -59,12 +60,141 @@ impl std::fmt::Display for UpgradeError {
 pub struct StoreLock {
     pub path: PathBuf,
     pub content: String,
+    /// Raw descriptor holding the `flock` lease of a `resume:` lock.
+    pub fd: Option<i32>,
+    pub recovered: bool,
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::os::raw::c_int;
+
+    unsafe extern "C" {
+        safe fn flock(fd: c_int, operation: c_int) -> c_int;
+        safe fn geteuid() -> u32;
+    }
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    pub const O_NOFOLLOW: c_int = if cfg!(not(any(target_os = "linux", target_os = "android"))) {
+        0x0100
+    } else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+        0o100000
+    } else {
+        0o400000
+    };
+
+    pub fn euid() -> u32 {
+        geteuid()
+    }
+
+    /// `fcntl.flock(fd, LOCK_EX | LOCK_NB)`.
+    pub fn lock(fd: i32) -> std::io::Result<()> {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// `os.close(fd)`.
+    pub fn close_fd(fd: i32) {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: `fd` came from `into_raw_fd` and is closed exactly once here.
+        drop(unsafe { std::fs::File::from_raw_fd(fd) });
+    }
+}
+
+fn held(path: &Path) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, path.display().to_string())
+}
+
+/// `_resumable_lock(path, tag)`: publish a complete identity atomically; the
+/// kernel drops the lease on death.
+#[cfg(unix)]
+fn resumable_lock(path: &Path, tag: &str) -> std::io::Result<StoreLock> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::{AsRawFd, IntoRawFd};
+
+    let content = format!("{tag} {}\n", pyval::uuid4_hex());
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let (mut tmp, name) = crate::core::meshfile::mkstemp(parent, &format!("{LOCK_NAME}."), "")?;
+    let published = sys::lock(tmp.as_raw_fd())
+        .and_then(|_| tmp.write_all(content.as_bytes()))
+        .and_then(|_| match std::fs::hard_link(&name, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        });
+    let unlinked = std::fs::remove_file(&name);
+    if published? {
+        unlinked?;
+        let fd = tmp.into_raw_fd();
+        return Ok(StoreLock {
+            path: path.to_path_buf(),
+            content,
+            fd: Some(fd),
+            recovered: false,
+        });
+    }
+    unlinked?;
+    drop(tmp);
+
+    let info = std::fs::symlink_metadata(path)?;
+    if !info.file_type().is_file() || info.uid() != sys::euid() {
+        return Err(held(path));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::O_NOFOLLOW)
+        .open(path)?;
+    if let Err(e) = sys::lock(f.as_raw_fd()) {
+        return Err(if e.kind() == std::io::ErrorKind::WouldBlock {
+            held(path)
+        } else {
+            e
+        });
+    }
+    let mut raw = Vec::new();
+    (&mut f).take(content.len() as u64 + 1).read_to_end(&mut raw)?;
+    let opened = f.metadata()?;
+    let current = std::fs::metadata(path)?;
+    let same = |m: &std::fs::Metadata| m.dev() == opened.dev() && m.ino() == opened.ino();
+    let token = raw.strip_prefix(tag.as_bytes()).and_then(|r| r.strip_prefix(b" "));
+    let valid = token.is_some_and(|t| {
+        t.len() == 33 && t[32] == b'\n' && t[..32].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if !same(&info) || !same(&current) || !valid {
+        return Err(held(path));
+    }
+    Ok(StoreLock {
+        path: path.to_path_buf(),
+        content: String::from_utf8_lossy(&raw).into_owned(),
+        fd: Some(f.into_raw_fd()),
+        recovered: true,
+    })
+}
+
+#[cfg(not(unix))]
+fn resumable_lock(_path: &Path, _tag: &str) -> std::io::Result<StoreLock> {
+    // Python imports `fcntl` here, which only exists on Unix.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "No module named 'fcntl'",
+    ))
 }
 
 /// Create the store's upgrade/install lock exclusively. An error of kind
 /// `AlreadyExists` is Python's `FileExistsError` (the lock is held).
+///
+/// Prefix a request-specific tag with `resume:` to reclaim only that
+/// request's interrupted lease. All other locks remain strictly exclusive.
 pub fn acquire_store_lock(root: &Path, tag: &str) -> std::io::Result<StoreLock> {
     let path = root.join(LOCK_NAME);
+    if tag.starts_with("resume:") {
+        return resumable_lock(&path, tag);
+    }
     let content = format!("{tag} {}\n", pyval::uuid4_hex());
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -75,23 +205,57 @@ pub fn acquire_store_lock(root: &Path, tag: &str) -> std::io::Result<StoreLock> 
     }
     let mut f = opts.open(&path)?;
     f.write_all(content.as_bytes())?;
-    Ok(StoreLock { path, content })
+    Ok(StoreLock {
+        path,
+        content,
+        fd: None,
+        recovered: false,
+    })
+}
+
+/// Whether `path` (followed) is the file open as `fd` (`os.path.samefile`).
+#[cfg(unix)]
+fn same_file_as_fd(path: &Path, fd: i32) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: borrowed for `fstat` only; ownership stays with the lock.
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let open = file.metadata()?;
+    let current = std::fs::metadata(path)?;
+    Ok(open.dev() == current.dev() && open.ino() == current.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file_as_fd(_path: &Path, _fd: i32) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Remove the lock only if it is still the one this process created.
 pub fn release_store_lock(lock: &StoreLock) -> bool {
-    match std::fs::read(&lock.path) {
-        Ok(b) => match String::from_utf8(b) {
+    let released = (|| -> std::io::Result<bool> {
+        if let Some(fd) = lock.fd
+            && (lock.path.is_symlink() || !same_file_as_fd(&lock.path, fd)?)
+        {
+            return Ok(false);
+        }
+        match String::from_utf8(std::fs::read(&lock.path)?) {
             Ok(t) if t == lock.content => {}
-            _ => return false,
-        },
-        Err(_) => return false,
+            _ => return Ok(false),
+        }
+        match std::fs::remove_file(&lock.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(true),
+        }
+    })()
+    .unwrap_or(false);
+    #[cfg(unix)]
+    if let Some(fd) = lock.fd {
+        sys::close_fd(fd);
     }
-    let _ = std::fs::remove_file(&lock.path);
-    true
+    released
 }
 
-/// Explain an existing lock. Locks are never reclaimed automatically.
+/// Explain an existing lock to unrelated writers.
 pub fn lock_held_message(root: &Path) -> String {
     let holder = std::fs::read(root.join(LOCK_NAME))
         .ok()
@@ -139,6 +303,17 @@ pub fn preview(root: &Path) -> Result<Obj, UpgradeError> {
     } else {
         Vec::new()
     };
+    if unknown.is_empty() {
+        let contract_name = find_contract_path(root)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "CONTRACT.json".into());
+        v2_errs.extend(
+            crate::core::capabilities::validate(&target, &contract_name, false)
+                .iter()
+                .map(|f| format!("{}: {}", pyval::str_(&f["id"]), pyval::str_(&f["msg"]))),
+        );
+    }
     if unknown.is_empty() && v2_errs.is_empty() {
         let (merged, critical, _) = merge_overlays(&target, root);
         v2_errs = critical
@@ -390,10 +565,45 @@ mod tests {
         let other = StoreLock {
             path: lock.path.clone(),
             content: "x\n".into(),
+            fd: None,
+            recovered: false,
         };
         assert!(!release_store_lock(&other));
         assert!(release_store_lock(&lock));
         assert!(!lock.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Same sequence as Python `acquire_store_lock` / `release_store_lock`.
+    #[cfg(unix)]
+    #[test]
+    fn resumable_lock_reclaims_only_its_own_dead_lease() {
+        let root = pyval::test_dir("schema_upgrade_resume_lock");
+        let tag = "resume:jdex-publish 01J abc";
+        let lock = acquire_store_lock(&root, tag).unwrap();
+        assert!(lock.fd.is_some() && !lock.recovered);
+        assert_eq!(std::fs::read_to_string(&lock.path).unwrap(), lock.content);
+        let kind = |t: &str| acquire_store_lock(&root, t).unwrap_err().kind();
+        assert_eq!(kind(tag), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(kind(NEW_LOCK_TAG), std::io::ErrorKind::AlreadyExists);
+        // The process died: its lease is gone but the lock file remains.
+        sys::close_fd(lock.fd.unwrap());
+        assert_eq!(kind("resume:jdex-publish 01J other"), std::io::ErrorKind::AlreadyExists);
+        let again = acquire_store_lock(&root, tag).unwrap();
+        assert!(again.recovered);
+        assert_eq!(again.content, lock.content);
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![LOCK_NAME]);
+        assert!(release_store_lock(&again));
+        assert!(!again.path.exists());
+        let replaced = acquire_store_lock(&root, tag).unwrap();
+        std::fs::remove_file(&replaced.path).unwrap();
+        std::fs::write(&replaced.path, &replaced.content).unwrap();
+        assert!(!release_store_lock(&replaced));
+        assert!(replaced.path.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

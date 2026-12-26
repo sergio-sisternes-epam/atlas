@@ -380,7 +380,10 @@ pub(crate) fn consumer_problems(mesh_root: &Path, data: &Obj) -> Vec<String> {
             _ => return invalid(),
         }
     }
-    let mounted: std::collections::HashSet<String> = xref::members(mesh_root).into_iter().map(|(id, _)| id).collect();
+    let Ok(mounted) = xref::members(mesh_root) else {
+        return vec!["JDEX-LINK-UNRESOLVED: consumer unavailable: incomplete link scan".to_string()];
+    };
+    let mounted: std::collections::HashSet<String> = mounted.into_iter().map(|(id, _)| id).collect();
     wanted
         .into_iter()
         .filter(|c| !mounted.contains(c))
@@ -683,8 +686,8 @@ fn store_report(
         Some(k) if !k.is_empty() => k.to_string(),
         _ => atlas_id(schema),
     };
-    let state = fleet_policy::load_state(&key, flag, &project(root), now, require_header);
-    let decision = fleet_policy::decide(root, Some(schema), &state, now, Some(&key), fleet_compliance);
+    let mut state = fleet_policy::load_state(&key, flag, &project(root), now, require_header, false);
+    let decision = fleet_policy::decide(root, Some(schema), &mut state, now, Some(&key), fleet_compliance);
     let mut findings: Vec<Obj> = decision.into_iter().collect();
     let eff = effective(Some(schema)).jdex;
     let mut inbox_stale = 0i64;

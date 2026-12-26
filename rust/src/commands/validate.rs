@@ -399,6 +399,7 @@ pub fn run_args(a: &ValidateArgs) -> i32 {
             migration_check: a.migration_check,
             now: Some(now_dt),
             schema_v2_validated: raw_contract.as_ref().is_some_and(|c| schema_version(Some(c)) == "2.0"),
+            write_cache: !a.dry_run && a.now.is_none(),
         },
     );
     critical.extend(v015.critical.iter().cloned().map(Value::Object));

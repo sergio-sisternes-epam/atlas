@@ -34,6 +34,8 @@ pub struct LoadOpts {
     /// Reject duplicate mapping keys.
     pub unique_keys: bool,
     pub max_events: Option<usize>,
+    /// Reject collections nested deeper than this while parsing (SCHEMA 2.0 event scan).
+    pub max_depth: Option<usize>,
 }
 
 impl Default for LoadOpts {
@@ -44,6 +46,7 @@ impl Default for LoadOpts {
             strict: false,
             unique_keys: false,
             max_events: None,
+            max_depth: None,
         }
     }
 }
@@ -255,8 +258,26 @@ enum Frame {
 }
 
 impl Builder<'_> {
+    /// Python `key in seen` for hashable keys: `1 == 1.0 == True`; PyYAML
+    /// builds every `.nan` from one shared object, so NaN keys collide too.
     fn hashable_eq(a: &YVal, b: &YVal) -> bool {
-        a == b
+        fn num(v: &YVal) -> Option<f64> {
+            match v {
+                YVal::Bool(b) => Some(f64::from(u8::from(*b))),
+                YVal::Int(i) => Some(*i as f64),
+                YVal::Float(f) => Some(*f),
+                _ => None,
+            }
+        }
+        match (a, b) {
+            (YVal::Int(x), YVal::Int(y)) => x == y,
+            (YVal::Bool(x), YVal::Int(y)) | (YVal::Int(y), YVal::Bool(x)) => i64::from(*x) == *y,
+            _ => match (num(a), num(b)) {
+                (Some(x), Some(y)) => x == y || (x.is_nan() && y.is_nan()),
+                (None, None) => a == b,
+                _ => false,
+            },
+        }
     }
 
     fn load(&mut self, text: &str) -> Result<Option<YVal>, YamlError> {
@@ -314,11 +335,13 @@ impl Builder<'_> {
                     Some((v, anchor))
                 }
                 Event::SequenceStart(anchor, tag) => {
+                    self.check_depth(stack.len())?;
                     self.check_tag(tag.as_ref(), "seq")?;
                     stack.push(Frame::Seq(anchor, Vec::new()));
                     None
                 }
                 Event::MappingStart(anchor, tag) => {
+                    self.check_depth(stack.len())?;
                     self.check_tag(tag.as_ref(), "map")?;
                     stack.push(Frame::Map(anchor, Vec::new(), None));
                     None
@@ -347,6 +370,9 @@ impl Builder<'_> {
                             if self.opts.strict && v == YVal::Str("<<".into()) {
                                 return Err(YamlError("unsupported YAML tag tag:yaml.org,2002:merge".into()));
                             }
+                            if self.opts.unique_keys && matches!(v, YVal::Seq(_) | YVal::Map(_)) {
+                                return Err(YamlError("found an unhashable key".into()));
+                            }
                             if self.opts.unique_keys && items.iter().any(|(k, _)| Self::hashable_eq(k, &v)) {
                                 return Err(YamlError(format!("duplicate key {}", py_repr(&v))));
                             }
@@ -358,6 +384,15 @@ impl Builder<'_> {
             }
         }
         Ok(docs.into_iter().next())
+    }
+
+    fn check_depth(&self, open: usize) -> Result<(), YamlError> {
+        if let Some(max) = self.opts.max_depth
+            && open + 1 > max
+        {
+            return Err(YamlError("frontmatter nesting exceeds limit".into()));
+        }
+        Ok(())
     }
 
     fn check_tag(&self, tag: Option<&Tag>, _kind: &str) -> Result<(), YamlError> {

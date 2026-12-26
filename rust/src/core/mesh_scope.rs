@@ -101,6 +101,42 @@ impl std::fmt::Display for MeshScopeError {
     }
 }
 
+/// `discover` failure: `NoMesh` (a `MeshScopeError` subclass: discovery
+/// completed without a listing for this store) or any other `MeshScopeError`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiscoverError {
+    NoMesh(MeshScopeError),
+    Scope(MeshScopeError),
+}
+
+impl DiscoverError {
+    pub fn is_no_mesh(&self) -> bool {
+        matches!(self, DiscoverError::NoMesh(_))
+    }
+}
+
+impl From<MeshScopeError> for DiscoverError {
+    fn from(e: MeshScopeError) -> Self {
+        DiscoverError::Scope(e)
+    }
+}
+
+impl From<DiscoverError> for MeshScopeError {
+    fn from(e: DiscoverError) -> Self {
+        match e {
+            DiscoverError::NoMesh(e) | DiscoverError::Scope(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for DiscoverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DiscoverError::NoMesh(e) | DiscoverError::Scope(e) => f.write_str(&e.0),
+        }
+    }
+}
+
 /// `index_location.IndexLocation` as a member gives it (`id_source` and
 /// `mode` are both `"mesh"`).
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +156,12 @@ pub trait MeshDeps {
     fn meshfile_load(&self, project: &Path) -> Result<Obj, String>;
     /// `meshfile.load_for_location(project)` (raises `MeshFileError` / `OSError` / `ValueError`).
     fn meshfile_load_for_location(&self, project: &Path) -> Result<Obj, String>;
+    /// `meshfile.load(project, required=True)` (raises `MeshFileError` / `OSError`).
+    fn meshfile_load_required(&self, project: &Path) -> Result<Obj, String> {
+        crate::core::meshfile::load_required(project)
+            .map(|v| v.as_object().cloned().unwrap_or_default())
+            .map_err(|e| e.msg)
+    }
     /// `index_location.mesh_match(start)` -> the match's `directory` (raises `IndexLocationError`).
     fn mesh_match(&self, start: &Path) -> Result<Option<PathBuf>, String>;
     /// `graph.load_source(root, location=location)["pages"]` (raises `GraphError`).
@@ -459,27 +501,144 @@ fn parent_chain(start: &Path) -> Vec<PathBuf> {
     parent.ancestors().map(Path::to_path_buf).collect()
 }
 
+/// Only a missing listing can be skipped during strict lexical discovery.
+fn strict_listing(path: &Path) -> Result<bool, MeshScopeError> {
+    let mode = match std::fs::symlink_metadata(path) {
+        Ok(m) => m.file_type(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(MeshScopeError(format!(
+                "{}: {}",
+                paths::s(path),
+                crate::core::jsonutil::oserror(&e, path)
+            )));
+        }
+    };
+    if mode.is_symlink() {
+        note_skipped_symlink(path, "atlas-mesh.json");
+        return Err(MeshScopeError(format!(
+            "{} is a symlink; mesh scope does not follow it",
+            paths::s(path)
+        )));
+    }
+    if !mode.is_file() {
+        return Err(MeshScopeError(format!(
+            "{} is not a regular mesh listing",
+            paths::s(path)
+        )));
+    }
+    Ok(true)
+}
+
+/// `_discover_lexically(root)`: never resolves the root or candidate member rows.
+fn discover_lexically(deps: &dyn MeshDeps, root: &Path) -> Result<Mesh, DiscoverError> {
+    let start = paths::pure(&if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        paths::cwd().join(root)
+    });
+    let has_parent_part = start.components().any(|c| c == Component::ParentDir);
+    let mut components: Vec<&Path> = start.ancestors().collect();
+    components.reverse();
+    for component in components {
+        match std::fs::symlink_metadata(component) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(MeshScopeError(format!(
+                    "{} is a symlink; mesh scope does not follow it",
+                    paths::s(component)
+                ))
+                .into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if has_parent_part {
+                    return Err(
+                        MeshScopeError(format!("cannot verify mesh discovery root: {}", paths::s(&start))).into(),
+                    );
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(MeshScopeError(format!(
+                    "cannot verify mesh discovery root: {}: {}",
+                    paths::s(&start),
+                    crate::core::jsonutil::oserror(&e, component)
+                ))
+                .into());
+            }
+        }
+    }
+    let start = paths::normpath(&start);
+    let mut found_listing = false;
+    for directory in start.ancestors() {
+        let list = listing(directory);
+        if !strict_listing(&list)? {
+            continue;
+        }
+        let doc = deps
+            .meshfile_load_required(directory)
+            .map_err(|e| MeshScopeError(format!("{}: {e}", paths::s(&list))))?;
+        let rows = stores(&doc);
+        found_listing |= !rows.is_empty();
+        if directory == start
+            || rows.iter().enumerate().any(|(i, row)| {
+                row.as_object()
+                    .is_some_and(|row| lexically_at(&row_root(directory, row, i), &start))
+            })
+        {
+            return Ok(Mesh {
+                project: directory.to_path_buf(),
+                doc,
+            });
+        }
+    }
+    if found_listing {
+        return Err(MeshScopeError(format!(
+            "cannot establish lexical mesh membership for {}",
+            paths::s(&start)
+        ))
+        .into());
+    }
+    Err(DiscoverError::NoMesh(MeshScopeError(format!(
+        "no atlas-mesh.json lists this store: {}",
+        paths::s(&start)
+    ))))
+}
+
 /// The mesh for `root`: a project directory with atlas-mesh.json, or a store one of its rows lists.
 pub fn discover(deps: &dyn MeshDeps, root: &str) -> Result<Mesh, MeshScopeError> {
-    let start = paths::resolve(&paths::expanduser(root));
+    discover_opts(deps, root, false, false).map_err(MeshScopeError::from)
+}
+
+/// `discover(root, strict=, lexical_only=)`.
+///
+/// A symlinked `atlas-mesh.json` is not followed (discovery fails closed).
+/// `lexical_only` never resolves the root or candidate member rows and fails
+/// closed if nonempty ancestor listings have no lexical match.
+pub fn discover_opts(deps: &dyn MeshDeps, root: &str, strict: bool, lexical_only: bool) -> Result<Mesh, DiscoverError> {
+    let root = paths::expanduser(root);
+    if lexical_only {
+        return discover_lexically(deps, &root);
+    }
+    let start = paths::resolve(&root);
     let list = listing(&start);
     refuse_listing_symlink(&list)?;
     if list.is_file() {
-        return load_mesh(deps, &start);
+        return Ok(load_mesh(deps, &start)?);
     }
-    if let Some(project) = member_root_match(deps, &start) {
-        return load_mesh(deps, &project);
+    if let Some(project) = member_root_match(deps, &start, strict)? {
+        return Ok(load_mesh(deps, &project)?);
     }
     if let Some(blocked) = symlink_listing_before_file(&start) {
         refuse_listing_symlink(&blocked)?;
     }
     match deps.mesh_match(&start) {
-        Err(e) => Err(MeshScopeError(e)),
-        Ok(Some(dir)) => load_mesh(deps, &dir),
-        Ok(None) => Err(MeshScopeError(format!(
+        Err(e) => Err(MeshScopeError(e).into()),
+        Ok(Some(dir)) => Ok(load_mesh(deps, &dir)?),
+        Ok(None) => Err(DiscoverError::NoMesh(MeshScopeError(format!(
             "no atlas-mesh.json lists this store: {}",
             paths::s(&start)
-        ))),
+        )))),
     }
 }
 
@@ -521,7 +680,7 @@ fn stores(doc: &Obj) -> Vec<Value> {
     }
 }
 
-fn member_root_match(deps: &dyn MeshDeps, start: &Path) -> Option<PathBuf> {
+fn member_root_match(deps: &dyn MeshDeps, start: &Path, strict: bool) -> Result<Option<PathBuf>, MeshScopeError> {
     for directory in parent_chain(start) {
         let list = listing(&directory);
         if is_symlink_entry(&list) {
@@ -531,15 +690,17 @@ fn member_root_match(deps: &dyn MeshDeps, start: &Path) -> Option<PathBuf> {
         if !list.is_file() {
             continue;
         }
-        let Ok(doc) = deps.meshfile_load_for_location(&directory) else {
-            continue;
+        let doc = match deps.meshfile_load_for_location(&directory) {
+            Ok(doc) => doc,
+            Err(e) if strict => return Err(MeshScopeError(format!("{}: {e}", paths::s(&list)))),
+            Err(_) => continue,
         };
         for (i, row) in stores(&doc).iter().enumerate() {
             let Some(row) = row.as_object() else {
                 continue;
             };
             if lexically_at(&row_root(&directory, row, i), start) {
-                return Some(directory);
+                return Ok(Some(directory));
             }
             if !is_member_id(row.get("id")) {
                 continue;
@@ -548,11 +709,11 @@ fn member_root_match(deps: &dyn MeshDeps, start: &Path) -> Option<PathBuf> {
                 continue;
             };
             if paths::resolve(&candidate) == start {
-                return Some(directory);
+                return Ok(Some(directory));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // --- members -----------------------------------------------------------------
@@ -1361,6 +1522,58 @@ mod tests {
                 .unwrap_err()
                 .0
                 .starts_with("no atlas-mesh.json lists this store")
+        );
+    }
+
+    #[test]
+    fn lexical_discovery_matches_python() {
+        use crate::core::graph::GraphMeshDeps;
+        let dir = crate::core::pyval::test_dir("mesh-lexical");
+        for d in ["p/a", "p/b", "q/c", "r/atlas-mesh.json", "e/s"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink("p", dir.join("link")).unwrap();
+        let listing = |stores: &str| format!(r#"{{"version":1,"stores":[{stores}]}}"#);
+        let row = |path: &str| format!(r#"{{"id":"github.com/o/a","path":"{path}","mesh_member":true}}"#);
+        std::fs::write(dir.join("p/atlas-mesh.json"), listing(&row("a"))).unwrap();
+        std::fs::write(dir.join("q/atlas-mesh.json"), listing(&row("zz"))).unwrap();
+        std::fs::write(dir.join("e/atlas-mesh.json"), listing("")).unwrap();
+        let run = |rel: &str| discover_opts(&GraphMeshDeps, &paths::s(&dir.join(rel)), true, true);
+        let at = |rel: &str| paths::s(&dir.join(rel));
+        assert_eq!(run("p/a").unwrap().project, dir.join("p"));
+        assert_eq!(run("p").unwrap().project, dir.join("p"));
+        assert_eq!(run("p/a/../a").unwrap().project, dir.join("p"));
+        for rel in ["p/b", "q/c", "p/a/x"] {
+            assert_eq!(
+                run(rel).unwrap_err(),
+                DiscoverError::Scope(MeshScopeError(format!(
+                    "cannot establish lexical mesh membership for {}",
+                    at(rel)
+                )))
+            );
+        }
+        assert_eq!(
+            run("link/a").unwrap_err().to_string(),
+            format!("{} is a symlink; mesh scope does not follow it", at("link"))
+        );
+        assert_eq!(
+            run("r").unwrap_err().to_string(),
+            format!("{} is not a regular mesh listing", at("r/atlas-mesh.json"))
+        );
+        assert_eq!(
+            run("nope/x/../y").unwrap_err().to_string(),
+            format!("cannot verify mesh discovery root: {}", at("nope/x/../y"))
+        );
+        // An empty listing is not a membership claim; a nonempty one further up is.
+        let above = dir.ancestors().skip(1).any(|d| d.join(MESH_NAME).is_file());
+        let err = run("e/s").unwrap_err();
+        assert_eq!(err.is_no_mesh(), !above, "{err}");
+        std::fs::write(dir.join("p/atlas-mesh.json"), "{").unwrap();
+        assert!(
+            run("p/a")
+                .unwrap_err()
+                .to_string()
+                .starts_with(&format!("{}: ", at("p/atlas-mesh.json")))
         );
     }
 }

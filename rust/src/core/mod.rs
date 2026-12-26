@@ -28,6 +28,8 @@ pub mod mesh;
 pub mod mesh_recall;
 pub mod mesh_scope;
 pub mod meshfile;
+pub mod migration_history;
+pub mod migration_refs;
 pub mod overlay;
 pub mod owned_lock;
 pub mod paths;

@@ -90,13 +90,21 @@ impl std::fmt::Display for RawError {
     }
 }
 
-/// `load_yaml`: SafeLoader without the timestamp resolver; `Ok(None)` for an empty document.
+/// `load_yaml`: SafeLoader without the timestamp resolver that rejects
+/// duplicate and unhashable mapping keys; `Ok(None)` for an empty document.
 pub fn load_yaml(text: &str) -> Result<Option<Value>, pyyaml::YamlError> {
     let opts = pyyaml::LoadOpts {
         timestamps: false,
+        unique_keys: true,
         ..Default::default()
     };
-    Ok(pyyaml::load(text, &opts)?.map(|v| pyyaml::to_json(&v)))
+    match pyyaml::load(text, &opts) {
+        Ok(v) => Ok(v.map(|v| pyyaml::to_json(&v))),
+        Err(e) if e.0.starts_with("duplicate key ") || e.0 == "found an unhashable key" => {
+            Err(pyyaml::YamlError(format!("while constructing a mapping\n{}", e.0)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// First line of a YAML error's `str()`.
@@ -474,10 +482,19 @@ pub fn load_receipts(root: &Path) -> (Vec<(String, Receipt)>, Vec<Problem>) {
         if !name.ends_with(".receipt.json") {
             continue;
         }
-        let Ok(raw) = std::fs::read(&path) else { continue };
+        let mut raw = Vec::new();
+        let read = std::fs::File::open(&path).and_then(|f| f.take(MAX_RECEIPT_BYTES as u64 + 1).read_to_end(&mut raw));
+        if read.is_err() {
+            continue;
+        }
+        if raw.len() > MAX_RECEIPT_BYTES {
+            problems.push(prob(&rel, format!("receipt exceeds {MAX_RECEIPT_BYTES} bytes")));
+            continue;
+        }
+        // Duplicate JSON keys are rejected at every depth (`_unique_json_pairs`).
         let data = std::str::from_utf8(&raw)
             .ok()
-            .and_then(|t| crate::core::jsonutil::loads(t).ok());
+            .and_then(|t| crate::core::jsonutil::loads_strict(t).ok());
         let Some(data) = data else {
             problems.push(prob(&rel, "receipt is not valid UTF-8 JSON".into()));
             continue;
@@ -487,21 +504,14 @@ pub fn load_receipts(root: &Path) -> (Vec<(String, Receipt)>, Vec<Problem>) {
             continue;
         };
         let rid = or_str(data.get("receipt_id"));
-        let expected_name = format!("{rid}.receipt.json");
-        let year = first_chars(&or_str(data.get("issued_at")), 4);
-        let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let parent_name = parent
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name != expected_name || parent_name != year || parent.parent() != Some(base.as_path()) {
+        if rel != receipt_path_for(&data) {
             problems.push(prob(
                 &rel,
-                format!("receipt path must be {RECEIPTS_DIR}/<issued_at year>/{expected_name}"),
+                format!("receipt path must be {RECEIPTS_DIR}/<issued_at UTC year>/{rid}.receipt.json"),
             ));
         }
-        if raw.len() > MAX_RECEIPT_BYTES {
-            problems.push(prob(&rel, format!("receipt exceeds {MAX_RECEIPT_BYTES} bytes")));
+        if get_receipt(&receipts, &rid).is_some() {
+            problems.push(prob(&rel, "duplicate receipt_id".into()));
         }
         if !rid.is_empty() {
             let rec = Receipt {
@@ -518,14 +528,30 @@ pub fn load_receipts(root: &Path) -> (Vec<(String, Receipt)>, Vec<Problem>) {
     (receipts, problems)
 }
 
+/// Receipt ids whose `.receipt.json` file was rejected by [`load_receipts`].
+pub fn invalid_receipt_ids(problems: &[Problem]) -> BTreeSet<String> {
+    const SUFFIX: &str = ".receipt.json";
+    problems
+        .iter()
+        .filter_map(|p| {
+            let name = Path::new(&p.path).file_name()?.to_string_lossy().into_owned();
+            name.strip_suffix(SUFFIX).map(str::to_string)
+        })
+        .collect()
+}
+
 pub fn get_receipt<'a>(receipts: &'a [(String, Receipt)], rid: &str) -> Option<&'a Receipt> {
     receipts.iter().find(|(k, _)| k == rid).map(|(_, r)| r)
 }
 
+/// Canonical receipt path, or `""` when `issued_at` is not a zoned RFC 3339 timestamp.
 pub fn receipt_path_for(receipt: &Obj) -> String {
+    let Ok(t) = crate::core::receipts::timestamp(receipt.get("issued_at"), false) else {
+        return String::new();
+    };
     format!(
-        "{RECEIPTS_DIR}/{}/{}.receipt.json",
-        first_chars(&or_str(receipt.get("issued_at")), 4),
+        "{RECEIPTS_DIR}/{:04}/{}.receipt.json",
+        chrono::Datelike::year(&t),
         pyval::str_(receipt.get("receipt_id").unwrap_or(&Value::Null))
     )
 }
@@ -1502,7 +1528,7 @@ pub fn validate_store(
         add(&mut report, "RAW-RECEIPT-MISSING", "critical", &p.path, &p.msg);
     }
     for (_, rec) in receipts.iter() {
-        let errs = crate::core::receipts::schema_errors(&Value::Object(rec.data.clone()));
+        let errs = crate::core::receipts::schema_errors(&Value::Object(rec.data.clone()), Some(root));
         if !errs.is_empty() {
             let first: Vec<String> = errs.iter().take(3).cloned().collect();
             add(

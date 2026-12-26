@@ -25,7 +25,7 @@ pub const REASONS: [&str; 5] = [
 ];
 pub const MAX_HOPS: usize = 8;
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\n?\z").unwrap());
-static ULID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9A-HJKMNP-TV-Z]{26}\n?\z").unwrap());
+pub static ULID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9A-HJKMNP-TV-Z]{26}\n?\z").unwrap());
 static INBOX_SEGMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[A-Z][0-9]{2}\.)?[0-9]{2}\.01(?:\s|\z)").unwrap());
 static DRIVE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z]:").unwrap());
@@ -129,24 +129,29 @@ pub fn load(root: &Path) -> (Option<Redirects>, Option<String>) {
     if !path.is_file() {
         return (None, None);
     }
-    let unparseable = |m: String| {
-        let first = crate::util::splitlines(&m)
-            .first()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        (None, Some(format!("unparseable redirects file: {first}")))
-    };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) => return unparseable(oserror(&e, &path)),
+        Err(e) => return unparseable(&oserror(&e, &path)),
     };
     if let Some(msg) = pyval::utf8_decode_error(&bytes) {
-        return unparseable(msg);
+        return unparseable(&msg);
     }
-    let text = String::from_utf8(bytes).unwrap_or_default();
-    let data = match pyyaml::safe_load(&text) {
+    parse(&String::from_utf8(bytes).unwrap_or_default())
+}
+
+fn unparseable(m: &str) -> (Option<Redirects>, Option<String>) {
+    let first = crate::util::splitlines(m)
+        .first()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    (None, Some(format!("unparseable redirects file: {first}")))
+}
+
+/// `_parse(text)`: the YAML document and its `{version: 1, entries: [...]}` shape.
+pub fn parse(text: &str) -> (Option<Redirects>, Option<String>) {
+    let data = match pyyaml::safe_load(text) {
         Ok(d) => d,
-        Err(e) => return unparseable(e.0),
+        Err(e) => return unparseable(&e.0),
     };
     let shape_err = || {
         (
@@ -341,6 +346,9 @@ pub fn validate(root: &Path, store_key: Option<&str>) -> (Vec<Obj>, Vec<Obj>) {
         critical.push(mk("REDIRECT-MALFORMED", &err));
         return (critical, warnings);
     }
+    if crate::core::gitcmd::head_commit(root).is_some() {
+        check_history(root, red.as_ref(), &mut critical, &mk);
+    }
     let Some(red) = red else {
         return (critical, warnings);
     };
@@ -421,12 +429,6 @@ pub fn validate(root: &Path, store_key: Option<&str>) -> (Vec<Obj>, Vec<Obj>) {
     let mapping = map_entries(&red.active());
     for src in &mapping.order {
         let dst = &mapping.to[src];
-        if is_inbox_path(dst) {
-            critical.push(mk(
-                "LINK-INTO-INBOX",
-                &format!("redirect {src} -> {dst} publishes a .01 Inbox address"),
-            ));
-        }
         if root.join(src).exists() {
             critical.push(mk(
                 "REDIRECT-ADDRESS-REUSE",
@@ -460,6 +462,48 @@ pub fn validate(root: &Path, store_key: Option<&str>) -> (Vec<Obj>, Vec<Obj>) {
         }
     }
     (critical, warnings)
+}
+
+/// Committed entries are append-only: each must survive unchanged (`from`,
+/// `moved_at`, `reason`, `migration_id`) at the same index in the current file.
+fn check_history(root: &Path, red: Option<&Redirects>, critical: &mut Vec<Obj>, mk: &dyn Fn(&str, &str) -> Obj) {
+    use crate::core::gitcmd;
+    let revisions = gitcmd::out(root, &["log", "--format=%H", "--", REDIRECTS_FILE], true).unwrap_or_default();
+    for rev in revisions.lines() {
+        let spec = format!("{rev}:{REDIRECTS_FILE}");
+        let Ok(shown) = gitcmd::git(root, &["show", &spec], false, None) else {
+            continue;
+        };
+        // Python decodes with surrogateescape; such text fails the YAML reader.
+        let Ok(text) = String::from_utf8(shown.stdout) else {
+            continue;
+        };
+        let (Some(previous), _) = parse(text.trim()) else {
+            continue;
+        };
+        for (i, old) in previous.entries.iter().enumerate() {
+            let Some(old) = old.as_object() else {
+                continue;
+            };
+            let current = red.and_then(|r| r.entries.get(i)).and_then(Value::as_object);
+            let changed = match current {
+                None => true,
+                Some(cur) => ["from", "moved_at", "reason", "migration_id"]
+                    .iter()
+                    .any(|k| !pyval::eq(old.get(*k).unwrap_or(&Value::Null), cur.get(*k).unwrap_or(&Value::Null))),
+            };
+            if changed {
+                critical.push(mk(
+                    "REDIRECT-MALFORMED",
+                    &format!("committed redirect entries[{i}] was removed or changed"),
+                ));
+                break;
+            }
+        }
+        if !critical.is_empty() {
+            break;
+        }
+    }
 }
 
 /// Append `src -> dst` and flatten earlier entries that pointed at `src` (or
@@ -543,6 +587,44 @@ mod tests {
         assert_eq!(path_problem(&json!("C:x")), Some("must not be absolute"));
         assert!(!is_inbox_path("A10.01 Inbox/x"));
         assert!(is_inbox_path("x/10.01 Inbox") && is_inbox_path("A10.11.01"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn committed_entries_are_append_only() {
+        // Expected findings match Python `redirects.validate` on the same history.
+        let root = pyval::test_dir("redirects-history");
+        let git = |args: &[&str]| crate::core::gitcmd::out(&root, args, true).unwrap();
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(root.join(".atlas")).unwrap();
+        std::fs::create_dir_all(root.join("b/10.01 Inbox")).unwrap();
+        std::fs::write(root.join("b/10.01 Inbox/p.md"), "x").unwrap();
+        let first = "version: 1\nentries:\n- {from: a, to: b/10.01 Inbox, moved_at: '2024-01-02', reason: renamed}\n";
+        std::fs::write(root.join(REDIRECTS_FILE), first).unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "one"]);
+        // A link into an inbox is no longer a finding.
+        assert_eq!(validate(&root, None), (vec![], vec![]));
+        std::fs::write(
+            root.join(REDIRECTS_FILE),
+            "version: 1\nentries:\n- {from: a, to: b/10.01 Inbox, moved_at: '2024-01-03', reason: renamed}\n",
+        )
+        .unwrap();
+        let (crit, _) = validate(&root, Some("k"));
+        assert_eq!(crit.len(), 1);
+        assert_eq!(crit[0]["msg"], "committed redirect entries[0] was removed or changed");
+        assert_eq!(crit[0]["store_key"], "k");
+        std::fs::write(root.join(REDIRECTS_FILE), "").unwrap();
+        assert_eq!(
+            validate(&root, None).0[0]["msg"],
+            "committed redirect entries[0] was removed or changed"
+        );
+        std::fs::write(
+            root.join(REDIRECTS_FILE),
+            format!("{first}- {{from: c, to: b, moved_at: '2024-01-04', reason: renamed}}\n"),
+        )
+        .unwrap();
+        assert!(validate(&root, None).0.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

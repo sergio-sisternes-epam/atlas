@@ -161,7 +161,7 @@ fn build_plan(
         ));
     }
     let store_key = atlas_id(schema);
-    let state = fleet_policy::load_state(&store_key, fleet_policy_src, &project(root), now, true);
+    let state = fleet_policy::load_state(&store_key, fleet_policy_src, &project(root), now, true, false);
     let bound = boundary(schema, Some(&state));
     if bound == "confidential_local_only" && !local_only {
         return Err(E::cmd(6, "confidential_local_only stores require --local-only"));
@@ -187,7 +187,8 @@ fn build_plan(
         },
     };
     let mut reg = jdex::parse_registry_text(&reg_text).map_err(jdex_err)?;
-    if let Some(checker) = jdex::find_checker() {
+    let checker = jdex::find_checker(root).map_err(|e| E::cmdf(2, e.0, "JDEX-RULE"))?;
+    {
         let tmp = crate::util::mkdtemp("atlas-jdex-plan-").map_err(|e| E::Os(e.to_string()))?;
         let p = tmp.join("jdex.md");
         let res = write_text(&p, &reg_text)
@@ -204,16 +205,22 @@ fn build_plan(
     }
     let files_list = gitcmd::tracked_files(root)?;
     let files: HashSet<&str> = files_list.iter().map(String::as_str).collect();
+    let mut blockers: Vec<Value> = Vec::new();
     let inbound_refs = if store_key.is_empty() {
         Vec::new()
     } else {
-        xref::inbound(root, &store_key)
+        xref::inbound(root, &store_key).unwrap_or_else(|_| {
+            blockers.push(blocker(
+                "JDEX-LINK-UNRESOLVED",
+                "consumer unavailable: incomplete link scan".into(),
+            ));
+            Vec::new()
+        })
     };
     let mut moves: Vec<Obj> = Vec::new();
     let mut inbox: Vec<Value> = Vec::new();
     let mut triage: Vec<Value> = Vec::new();
     let mut legacy_units: Vec<Value> = Vec::new();
-    let mut blockers: Vec<Value> = Vec::new();
     let mut targets: HashMap<String, String> = HashMap::new();
     let is_dir_src = |src: &str| {
         let pre = format!("{src}/");
@@ -990,7 +997,7 @@ fn is_ancestor(root: &Path, a: &str, b: &str) -> Result<bool, E> {
 fn check_publish_boundary(root: &Path, flag: Option<&str>, now: Option<&str>) -> Result<(), E> {
     let schema = super::schema_or(root, 4)?;
     let when = fleet_policy::parse_now(now)?;
-    let state = fleet_policy::load_state(&atlas_id(&schema), flag, &project(root), &when, true);
+    let state = fleet_policy::load_state(&atlas_id(&schema), flag, &project(root), &when, true, false);
     if let Some(reason) = state.unknown_reason.as_deref().filter(|r| !r.is_empty()) {
         return Err(E::cmd(6, format!("fleet policy unavailable: {reason}")));
     }

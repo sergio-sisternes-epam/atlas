@@ -2,7 +2,12 @@
 //! `pathlib` semantics (`Path.resolve()`, `str(Path)`, `relative_to`).
 
 use std::cell::RefCell;
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+use crate::core::xref::{self, AliasError, RawCaptures};
 
 pub const SCHEMA_NAME: &str = "SCHEMA.json";
 pub const CONTRACT_NAME: &str = "CONTRACT.json";
@@ -156,9 +161,13 @@ pub fn has_contract_file(root: &Path) -> bool {
     CONTRACT_FILENAMES.iter().any(|n| root.join(n).is_file())
 }
 
+/// A mesh walk's hard-link check for evidence aliases (`raw_alias_check`).
+pub type RawAliasCheck = Rc<dyn Fn(&Metadata) -> bool>;
+
 thread_local! {
     static MESH_WALKS: RefCell<bool> = const { RefCell::new(false) };
     static MESH_SKIPPED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static MESH_RAW_ALIAS: RefCell<Option<RawAliasCheck>> = const { RefCell::new(None) };
 }
 
 pub fn skipping_symlinks() -> bool {
@@ -168,9 +177,20 @@ pub fn skipping_symlinks() -> bool {
 /// Run `f` with mesh-scope symlink skipping on; returns `f`'s result and the
 /// warnings recorded by [`note_skipped_symlink`].
 pub fn mesh_walks<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    mesh_walks_with(None, f)
+}
+
+/// `mesh_walks(raw_alias_check)`: as [`mesh_walks`]; `raw_alias_check`
+/// (or the enclosing walk's check) decides hard-linked pages in [`raw_alias`].
+pub fn mesh_walks_with<T>(raw_alias_check: Option<RawAliasCheck>, f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let prev = MESH_WALKS.with(|m| m.replace(true));
     let prev_skipped = MESH_SKIPPED.with(|m| m.replace(Some(Vec::new())));
+    let prev_alias = MESH_RAW_ALIAS.with(|m| {
+        let inherited = m.borrow().clone();
+        m.replace(raw_alias_check.or(inherited))
+    });
     let out = f();
+    MESH_RAW_ALIAS.with(|m| *m.borrow_mut() = prev_alias);
     let skipped = MESH_SKIPPED.with(|m| m.replace(prev_skipped)).unwrap_or_default();
     MESH_WALKS.with(|m| *m.borrow_mut() = prev);
     (out, skipped)
@@ -299,6 +319,55 @@ pub fn relative_to(path: &Path, base: &Path) -> Option<String> {
     })
 }
 
+/// `os.path.abspath`.
+pub fn abspath(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        normpath(p)
+    } else {
+        normpath(&cwd().join(p))
+    }
+}
+
+/// `os.walk(top, followlinks=False, onerror=...)`, top-down: `visit(dirpath,
+/// &mut dirnames, &filenames)` may prune `dirnames` in place. Returns `false`
+/// when a directory could not be listed (where `onerror` would have run).
+pub type WalkVisitor<'a> = dyn FnMut(&Path, &mut Vec<String>, &[String]) + 'a;
+
+pub fn os_walk_checked(top: &Path, visit: &mut WalkVisitor<'_>) -> bool {
+    let mut complete = true;
+    let mut stack = vec![top.to_path_buf()];
+    'dirs: while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            complete = false;
+            continue;
+        };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in rd {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue 'dirs;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // `os.DirEntry.is_dir()` follows symlinks; errors classify as files.
+            let is_dir = match entry.file_type() {
+                Ok(t) if t.is_symlink() => std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
+                Ok(t) => t.is_dir(),
+                Err(_) => false,
+            };
+            if is_dir { dirs.push(name) } else { files.push(name) }
+        }
+        visit(&dir, &mut dirs, &files);
+        for d in dirs.iter().rev() {
+            let p = dir.join(d);
+            if !is_symlink_entry(&p) {
+                stack.push(p);
+            }
+        }
+    }
+    complete
+}
+
 /// `rel(root, path)`.
 pub fn rel(root: &Path, path: &Path) -> String {
     match relative_to(&resolve(path), &resolve(root)) {
@@ -307,14 +376,66 @@ pub fn rel(root: &Path, path: &Path) -> String {
     }
 }
 
+/// `store_raw_captures(root, include_typed=)`: raw inode inventory for a
+/// store-scope walk of `root`, built on first use.
+///
+/// Covers raw captures and admission receipts in `root` and permitted mesh
+/// members. If discovery fails, hard links cannot be proven safe. Excluded,
+/// unmounted and invalid members are never read.
+pub fn store_raw_captures(root: &Path, include_typed: bool) -> RawCaptures {
+    let root = root.to_path_buf();
+    RawCaptures::new(
+        move || match xref::members(&root) {
+            Ok(members) => Ok(Some(
+                std::iter::once(root.clone())
+                    .chain(members.into_iter().map(|(_, member_root)| member_root))
+                    .collect(),
+            )),
+            Err(e) => {
+                eprintln!("warning: {e}; excluding unverified hard links");
+                Ok(None)
+            }
+        },
+        include_typed,
+    )
+}
+
+/// `raw_alias(root, path, captures)`: symlink and hard-link spellings of
+/// evidence files are not concepts.
+///
+/// `captures` lets one walk share an inventory; by default store scope
+/// inventories `root` and its permitted mesh members.
+pub fn raw_alias(root: &Path, path: &Path, captures: Option<&RawCaptures>) -> Result<bool, AliasError> {
+    let name = resolve(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.ends_with(".raw.md") || name.ends_with(".raw.blob") {
+        return Ok(true);
+    }
+    let info = std::fs::metadata(path).map_err(|e| AliasError::Os(crate::core::jsonutil::oserror(&e, path)))?;
+    if info.nlink() > 1 {
+        if let Some(mesh_alias) = MESH_RAW_ALIAS.with(|m| m.borrow().clone()) {
+            return Ok(mesh_alias(&info));
+        }
+        return match captures {
+            Some(c) => c.aliased_by(&info),
+            None => store_raw_captures(root, true).aliased_by(&info),
+        };
+    }
+    Ok(false)
+}
+
 fn under_skip(root: &Path, path: &Path, staging_dir: &str) -> bool {
     let Ok(r) = resolve(path).strip_prefix(resolve(root)).map(|p| p.to_path_buf()) else {
         return false;
     };
+    let staging = pure(Path::new(staging_dir));
     match r.components().next() {
         Some(Component::Normal(first)) => {
-            let f = first.to_string_lossy();
-            SKIP_DIRS.contains(&f.as_ref()) || f == staging_dir
+            SKIP_DIRS.contains(&first.to_string_lossy().as_ref())
+                || staging == Path::new(".")
+                || r.starts_with(&staging)
         }
         _ => false,
     }
@@ -388,9 +509,14 @@ pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
         return Vec::new();
     }
     let root_res = resolve(root);
+    let staging = pure(&root.join(staging_dir));
     let mesh = skipping_symlinks();
+    let captures = store_raw_captures(root, true);
     let mut found = walk_files(root, &mut |here, name, top| {
-        if top && (SKIP_DIRS.contains(&name) || name == staging_dir) {
+        if top && SKIP_DIRS.contains(&name) {
+            return false;
+        }
+        if pure(&here.join(name)) == staging {
             return false;
         }
         !(mesh && is_symlink_entry(&here.join(name)))
@@ -412,7 +538,9 @@ pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
             if !p.is_file() || !contained(&root_res, p) || under_skip(root, p, staging_dir) {
                 return false;
             }
+            // Python raises the stat error out of the generator; a vanished page is not a concept.
             p.file_name().map(|n| n != SCHEMA_NAME).unwrap_or(true)
+                && !raw_alias(root, p, Some(&captures)).unwrap_or(true)
         })
         .collect()
 }

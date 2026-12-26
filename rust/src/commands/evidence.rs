@@ -166,7 +166,7 @@ fn receipt_consistent(
 ) -> bool {
     rec.is_some_and(|rec| {
         raw::receipt_location_matches(root, env, rec)
-            && receipts::schema_errors(&Value::Object(rec.data.clone())).is_empty()
+            && receipts::schema_errors(&Value::Object(rec.data.clone()), Some(root)).is_empty()
             && raw::check_receipt(env, recs, schema).is_empty()
     })
 }
@@ -625,7 +625,7 @@ pub fn inspect(m: &Matches) -> i32 {
                 "receipt artifact_path does not name this envelope directly or through a redirect",
             ));
         }
-        let errs = receipts::schema_errors(&Value::Object(rec.data.clone()));
+        let errs = receipts::schema_errors(&Value::Object(rec.data.clone()), Some(&r));
         if !errs.is_empty() {
             let first: Vec<String> = errs.iter().take(3).cloned().collect();
             findings.push(frow(
@@ -647,7 +647,7 @@ pub fn inspect(m: &Matches) -> i32 {
         info.insert("security_domain".into(), g("security_domain"));
         info.insert(
             "schema_errors".into(),
-            json!(receipts::schema_errors(&Value::Object(rec.data.clone()))),
+            json!(receipts::schema_errors(&Value::Object(rec.data.clone()), Some(&r))),
         );
         let signers = m
             .str("allowed_signers")

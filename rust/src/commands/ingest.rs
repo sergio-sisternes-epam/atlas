@@ -935,7 +935,7 @@ fn run_workspace(
     let rec_file = safe_bundle_file(&src_root, &rec_rel)?;
     let rec_text = std::fs::read_to_string(&rec_file).map_err(|x| crash(jsonutil::oserror(&x, &rec_file)))?;
     let receipt_value = jsonutil::loads(&rec_text).map_err(|e| crash(format!("{e:?}")))?;
-    let schema_errs = receipts::schema_errors(&receipt_value);
+    let schema_errs = receipts::schema_errors(&receipt_value, Some(r));
     let Value::Object(receipt_data) = receipt_value else {
         return Err(crash("receipt is not a JSON object"));
     };
@@ -1215,7 +1215,7 @@ fn dedup(r: &Path, schema: &Obj, existing: &str, content_hash: &str, o: &Opts) -
     let bad = env.error.is_some()
         || rec.is_none_or(|rec| {
             !raw::receipt_location_matches(r, &env, rec)
-                || !receipts::schema_errors(&Value::Object(rec.data.clone())).is_empty()
+                || !receipts::schema_errors(&Value::Object(rec.data.clone()), Some(r)).is_empty()
         })
         || problems.iter().any(|(_, s, _)| s == "critical");
     if bad {

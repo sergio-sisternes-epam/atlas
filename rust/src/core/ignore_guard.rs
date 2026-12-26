@@ -385,7 +385,18 @@ pub fn guard_indexes(store: &Path) -> GuardResult {
             return r;
         }
     };
-    guard(&project, INDEXES_DIR, code, "derived indexes stay", covers_indexes)
+    guard_project_indexes(&project)
+}
+
+/// `guard_project_indexes(project)`: the `/.atlas/indexes/` guard anchored at a known project.
+pub fn guard_project_indexes(project: &Path) -> GuardResult {
+    guard(
+        project,
+        INDEXES_DIR,
+        "atlas_indexes_ignore_failed",
+        "derived indexes stay",
+        covers_indexes,
+    )
 }
 
 /// Append the mesh write lock and temp-file patterns to `info/exclude`. Never fails.

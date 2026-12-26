@@ -87,7 +87,31 @@ pub fn link_findings(root: &Path, schema: &Obj, migration_check: bool, mesh_root
             .map(|e| pyval::str_or_empty(e.get("to")))
             .collect();
     }
-    for r in xref::inbound(&mesh_root, &store_key) {
+    let scan = xref::scan_inbound(&mesh_root, &store_key, migration_check).and_then(|(mounted, inbound)| {
+        let mut roots = vec![root.to_path_buf()];
+        roots.extend(mounted.iter().map(|(_, m)| m.clone()));
+        let captures = xref::RawCaptures::of(roots);
+        let opts = xref::RefsIn {
+            raw_captures: Some(&captures),
+            strict: migration_check,
+            mesh_root: Some(&mesh_root),
+            ..Default::default()
+        };
+        let outbound = xref::refs_in(root, &store_key, opts)?;
+        Ok((mounted, inbound, outbound))
+    });
+    let Ok((mounted, inbound, outbound)) = scan else {
+        if migration_check {
+            out.push(finding(
+                "JDEX-LINK-UNRESOLVED",
+                "",
+                "consumer unavailable: incomplete link scan".into(),
+                &store_key,
+            ));
+        }
+        return out;
+    };
+    for r in inbound {
         let target = &r.target_path;
         let live = redirects::resolve_path(root, target);
         if jdex::is_inbox_path(target) || live.as_deref().is_some_and(|l| !l.is_empty() && jdex::is_inbox_path(l)) {
@@ -110,7 +134,7 @@ pub fn link_findings(root: &Path, schema: &Obj, migration_check: bool, mesh_root
             ));
         }
     }
-    for r in xref::refs_in(root, &store_key, false) {
+    for r in outbound {
         if r.target_id == store_key {
             continue;
         }
@@ -126,7 +150,10 @@ pub fn link_findings(root: &Path, schema: &Obj, migration_check: bool, mesh_root
             ));
         }
         if migration_check {
-            let mroot = xref::member_root(&mesh_root, &r.target_id);
+            let mroot = mounted
+                .iter()
+                .find(|(id, _)| *id == r.target_id)
+                .map(|(_, m)| m.clone());
             match mroot {
                 None if moved(&r.page, &moved_to) => out.push(finding(
                     "JDEX-LINK-UNRESOLVED",
@@ -162,6 +189,7 @@ pub struct RunOpts<'a> {
     pub migration_check: bool,
     pub now: Option<DateTime<FixedOffset>>,
     pub schema_v2_validated: bool,
+    pub write_cache: bool,
 }
 
 pub fn run(root: &Path, schema: Option<&Obj>, contract: Option<&Obj>, contract_name: &str, o: &RunOpts) -> V015Result {
@@ -288,8 +316,15 @@ pub fn run(root: &Path, schema: Option<&Obj>, contract: Option<&Obj>, contract_n
     let project = crate::core::index_location::resolve(root)
         .map(|l| l.project_root)
         .unwrap_or_else(|_| root.to_path_buf());
-    let state = fleet_policy::load_state(store_key.unwrap_or(""), o.fleet_policy_src, &project, &now, true);
-    if let Some(decision) = fleet_policy::decide(root, Some(schema), &state, &now, store_key, o.fleet_compliance) {
+    let mut state = fleet_policy::load_state(
+        store_key.unwrap_or(""),
+        o.fleet_policy_src,
+        &project,
+        &now,
+        true,
+        o.write_cache,
+    );
+    if let Some(decision) = fleet_policy::decide(root, Some(schema), &mut state, &now, store_key, o.fleet_compliance) {
         res.add(decision);
     }
     res.extras.insert("policy".into(), json!(state.block()));
