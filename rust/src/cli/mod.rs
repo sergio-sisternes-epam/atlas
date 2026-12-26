@@ -445,14 +445,25 @@ fn find_opt<'a>(cmd: &'a Cmd, name: &str) -> Option<&'a Opt> {
     cmd.opts.iter().find(|o| o.decls.contains(&name))
 }
 
+/// Python `int(raw)` for base-10 text: surrounding whitespace, an optional
+/// sign, and single underscores only between digits (PEP 515).
+fn py_int(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return None;
+    }
+    t.replace('_', "").parse().ok()
+}
+
 fn convert(o: &Opt, raw: &str) -> Result<Val, String> {
     let name = o.decls[0];
     match &o.kind {
         Kind::Value(Ty::Text) => Ok(Val::Str(raw.to_string())),
         Kind::Value(Ty::Int) | Kind::Value(Ty::IntRange(..)) => {
-            let v: i64 = match raw.trim().replace('_', "").parse() {
-                Ok(v) => v,
-                Err(_) => {
+            let v: i64 = match py_int(raw) {
+                Some(v) => v,
+                None => {
                     let what = if matches!(o.kind, Kind::Value(Ty::IntRange(..))) {
                         "integer range"
                     } else {
@@ -813,6 +824,19 @@ mod tests {
         assert!(run(&["id"]).is_none());
         assert!(run(&["graph", "neighbours", "x", "--hops", "9"]).is_none());
         assert!(run(&["nope"]).is_none());
+    }
+
+    #[test]
+    fn int_underscores_follow_python_int() {
+        assert_eq!(py_int(" 1_0 "), Some(10));
+        assert_eq!(py_int("-1_000"), Some(-1000));
+        for bad in ["_1", "1_", "1__0", "+_1", "-1_", "_", ""] {
+            assert_eq!(py_int(bad), None, "{bad:?}");
+        }
+        for bad in ["_1", "1_", "1__0"] {
+            assert!(run(&["recall", "run", "q", "--limit", bad]).is_none(), "{bad:?}");
+        }
+        assert_eq!(run(&["recall", "run", "q", "--limit", "1_0"]).unwrap().int("limit"), Some(10));
     }
 
     #[test]
