@@ -1273,7 +1273,8 @@ FAKE_ENGINE = textwrap.dedent(
     log = os.environ.get("FAKE_ENGINE_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({{"args": args, "cwd": os.getcwd()}}) + "\\n")
+            git = {{k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") if k in os.environ}}
+            fh.write(json.dumps({{"args": args, "cwd": os.getcwd(), "git": git}}) + "\\n")
     if "--root" in args:
         root = args[args.index("--root") + 1]
         if os.path.isdir(root):
@@ -1508,6 +1509,105 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(rep["rust"], "skipped (mutating command, store not isolatable)")
         self.assertEqual(rep["status"], "skipped")
         self.assertEqual(self.engine_calls(), [])
+
+    def test_auth_status_writes_credentials_so_only_list_is_read_only(self) -> None:
+        kinds = {args: er.parse_invocation(list(args)).kind for args in (("auth", "list"), ("auth", "status"), ("auth",), ("auth", "logout"))}
+        self.assertEqual(kinds, {("auth", "list"): er.READ_ONLY, ("auth", "status"): er.NOT_ISOLATABLE, ("auth",): er.NOT_ISOLATABLE, ("auth", "logout"): er.NOT_ISOLATABLE})
+        proc = self.atlas("auth", "status", "--ssh", "--host", "example.org", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.report(proc.stderr)["rust"], er.SKIPPED_NOT_ISOLATABLE)
+        self.assertEqual(self.engine_calls(), [])
+        self.assertTrue((self.tmp / "home" / ".config" / "atlas" / "auth.json").is_file())
+
+    def test_isolation_repoints_internal_links_and_refuses_escaping_ones(self) -> None:
+        user = self.store()
+        (user / "real").mkdir()
+        (user / "abs-link").symlink_to(user / "real")
+        (user / "rel-link").symlink_to("real")
+        argv = ["validate", "--root", str(user)]
+        iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+        try:
+            self.assertEqual(Path(os.readlink(iso.copy / "abs-link")), iso.copy / "real")
+            self.assertEqual(os.readlink(iso.copy / "rel-link"), "real")
+        finally:
+            shutil.rmtree(iso.workdir)
+        (self.tmp / "outside").mkdir()
+        for name, target in (("abs-escape", self.tmp / "outside"), ("rel-escape", Path("..", "..", "outside")), ("dangling", self.tmp / "gone")):
+            with self.subTest(name=name):
+                (user / name).symlink_to(target)
+                with self.assertRaisesRegex(er.NotIsolatable, f"symbolic link {name} leads outside the isolation root"):
+                    er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+                (user / name).unlink()
+
+    def test_parallel_internal_absolute_link_is_compared_as_written(self) -> None:
+        user = self.store()
+        (user / "real").mkdir()
+        (user / "abs-link").symlink_to(user / "real")
+        proc = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        store = rep["fs_diff"]["store"]
+        self.assertEqual(store["only_rust"], ["RUST_WAS_HERE"])
+        self.assertNotIn("abs-link", store["content_differs"] + store["only_python"])
+        self.assertEqual(os.readlink(user / "abs-link"), str(user / "real"))
+
+    def test_parallel_output_link_to_a_live_file_skips_rust(self) -> None:
+        user = self.store()
+        out = self.tmp / "user" / "export"
+        out.mkdir()
+        live = self.tmp / "live.json"
+        live.write_text("live\n", encoding="utf-8")
+        (out / "graph.json").symlink_to(live)
+        proc = self.atlas("graph", "export", "--root", str(user), "--out", str(out), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE)
+        self.assertIn("symbolic link graph.json leads outside the isolation root", rep["reason"])
+        self.assertEqual(self.engine_calls(), [])
+
+    def test_contain_git_env_rebases_live_paths_and_refuses_the_rest(self) -> None:
+        source, copy = self.tmp / "src", self.tmp / "copy"
+        source.mkdir()
+        env = {
+            "PATH": "/bin", "GIT_DIR": str(source / ".git"), "GIT_WORK_TREE": str(source),
+            "GIT_INDEX_FILE": str(source / ".git" / "index"), "GIT_COMMON_DIR": ".git", "GIT_PREFIX": "sub/",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+        }
+        before = dict(env)
+        out = er.contain_git_env(env, source, copy)
+        self.assertEqual(env, before)
+        self.assertEqual(
+            {k: out[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "PATH")},
+            {"GIT_DIR": str(copy / ".git"), "GIT_WORK_TREE": str(copy), "GIT_INDEX_FILE": str(copy / ".git" / "index"),
+             "GIT_COMMON_DIR": ".git", "GIT_PREFIX": "sub/", "PATH": "/bin"},
+        )
+        for bad in (
+            {"GIT_DIR": str(self.tmp / "elsewhere" / ".git")},
+            {"GIT_INDEX_FILE": "../index"},
+            {"GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join([str(source / "o"), "/var/objects"])},
+            {"GIT_CONFIG_PARAMETERS": f"'core.worktree'='{source}'"},
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "Core.WorkTree", "GIT_CONFIG_VALUE_0": str(source)},
+            {"GIT_CONFIG_COUNT": "x"},
+        ):
+            with self.subTest(env=bad), self.assertRaises(er.NotIsolatable):
+                er.contain_git_env(bad, source, copy)
+
+    def test_parallel_rust_git_paths_point_into_the_copy(self) -> None:
+        user = self.store()
+        quiet = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=quiet)
+        live = {"GIT_DIR": str(user / ".git"), "GIT_WORK_TREE": str(user), "GIT_INDEX_FILE": str(user / ".git" / "index")}
+        proc = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), **live)
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        call = self.engine_calls()[0]
+        rust_root = Path(call["args"][call["args"].index("--root") + 1])
+        self.assertNotEqual(rust_root, user)
+        self.assertEqual(call["git"], {"GIT_DIR": str(rust_root / ".git"), "GIT_WORK_TREE": str(rust_root), "GIT_INDEX_FILE": str(rust_root / ".git" / "index")})
+        outside = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), GIT_DIR=str(self.tmp / "other.git"))
+        rep = self.report(outside.stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE)
+        self.assertIn("GIT_DIR points outside the isolation root", rep["reason"])
+        self.assertEqual(len(self.engine_calls()), 1)
 
     def test_parallel_with_real_binary_matches_on_implemented_commands(self) -> None:
         found = binary()

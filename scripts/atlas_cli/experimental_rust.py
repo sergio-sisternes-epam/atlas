@@ -34,9 +34,11 @@ classified:
   git work tree), with ``--root``/``--cwd`` rewritten into the copy and output
   directories (``--out``, ``--staging``) redirected; the resulting file trees
   are compared as well as the outputs;
-* commands with effects outside any copyable tree (remote pushes, credential
-  stores, external admission services) or whose isolation cannot be
-  established run Python only and report
+* commands with effects outside any copyable tree (remote pushes, the user's
+  credential configuration, including ``auth status``, external admission
+  services) or whose isolation cannot be established (for example a symbolic
+  link or a repository-local git variable such as ``GIT_DIR`` that leads out
+  of the copy) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``.
 """
 
@@ -46,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -293,7 +296,8 @@ def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
     if command in ("store init", "store rehost"):
         return NOT_ISOLATABLE, "pushes to git remotes"
     if command == "auth":
-        if p.get("action") in ("status", "list"):
+        # ``status`` records the host like ``login``; only ``list`` reads alone.
+        if p.get("action") == "list":
             return READ_ONLY, ""
         return NOT_ISOLATABLE, "writes the user's credential configuration"
     return READ_ONLY, ""
@@ -419,6 +423,7 @@ class Isolation:
     argv: list[str]  # Rust argv (paths rewritten)
     cwd: Path  # Rust working directory
     outs: dict[str, tuple[Path, Path]] = field(default_factory=dict)  # dest -> (python path, rust path)
+    env: dict[str, str] | None = None  # Rust environment (git paths contained); None: unchanged
 
     def replacements(self) -> list[tuple[str, str]]:
         """Rust-side -> user-side path strings, longest first."""
@@ -444,6 +449,95 @@ def _check_gitdirs(copy: Path) -> None:
             raise NotIsolatable("git directory outside the isolation root (linked worktree or external submodule)")
 
 
+def _contain_links(sources: Sequence[Path], copy: Path) -> None:
+    """Re-point absolute links into the copied tree at the copy; refuse links that still leave it.
+
+    ``shutil.copytree(symlinks=True)`` keeps link targets verbatim, so an
+    absolute link (or a relative one that climbs out) would let the Rust run
+    write the live tree. ``sources`` are the spellings of the copied root.
+    """
+    links = []
+    for dirpath, dirnames, filenames in os.walk(copy):
+        links += [Path(dirpath, name) for name in (*dirnames, *filenames) if os.path.islink(os.path.join(dirpath, name))]
+    for link in links:
+        target = os.readlink(link)
+        if not os.path.isabs(target):
+            continue
+        lexical = Path(os.path.normpath(target))
+        for source in sources:
+            if _within(lexical, source):
+                is_dir = os.path.isdir(link)
+                os.unlink(link)
+                os.symlink(copy / lexical.relative_to(source), link, target_is_directory=is_dir)
+                break
+    for link in links:
+        if not _within(Path(os.path.realpath(link)), copy):
+            raise NotIsolatable(f"symbolic link {link.relative_to(copy).as_posix()} leads outside the isolation root")
+
+
+# Repository-local git variables (``git rev-parse --local-env-vars``) that name paths.
+_GIT_PATH_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_CONFIG",
+)
+_GIT_PATH_LIST_VARS = ("GIT_ALTERNATE_OBJECT_DIRECTORIES",)
+# Snapshots describe each repository by its own ``.git``, whatever the caller's environment says.
+_GIT_LOCATION_VARS = frozenset(_GIT_PATH_VARS + _GIT_PATH_LIST_VARS)
+
+
+def _git_config_keys(env: Mapping[str, str]) -> list[str] | None:
+    """Lower-cased keys set through ``git -c`` / ``GIT_CONFIG_COUNT``; ``None`` when unparseable."""
+    keys: list[str] = []
+    params = env.get("GIT_CONFIG_PARAMETERS", "")
+    if params.strip():
+        try:
+            keys += [item.split("=", 1)[0] for item in shlex.split(params)]
+        except ValueError:
+            return None
+    count = env.get("GIT_CONFIG_COUNT", "").strip()
+    if count:
+        try:
+            keys += [env.get(f"GIT_CONFIG_KEY_{i}", "") for i in range(int(count))]
+        except ValueError:
+            return None
+    return [k.lower() for k in keys]
+
+
+def contain_git_env(env: Mapping[str, str], source: Path, copy: Path) -> dict[str, str]:
+    """The isolated Rust run's environment, with repository-local git paths rebased into the copy.
+
+    Inherited unchanged, an absolute ``GIT_DIR``, ``GIT_WORK_TREE`` or
+    ``GIT_INDEX_FILE`` would point the copy's git operations at the live
+    repository. Absolute values inside ``source`` are rebased; relative values
+    without ``..`` resolve under the directory git runs in, which is in the
+    copy, and stay. Anything else, or ``core.worktree`` set through the
+    environment, raises :class:`NotIsolatable`. Python's environment is never
+    changed.
+    """
+    out = dict(env)
+
+    def rebase(name: str, value: str) -> str:
+        if not os.path.isabs(value):
+            if ".." in Path(value).parts:
+                raise NotIsolatable(f"relative {name} leads outside the working directory")
+            return value
+        for candidate in (Path(os.path.normpath(value)), Path(os.path.realpath(value))):
+            if _within(candidate, source):
+                return str(copy / candidate.relative_to(source))
+        raise NotIsolatable(f"{name} points outside the isolation root")
+
+    keys = _git_config_keys(env)
+    if keys is None or "core.worktree" in keys:
+        raise NotIsolatable("git configuration in the environment may move the work tree")
+    for name in _GIT_PATH_VARS:
+        if env.get(name):
+            out[name] = rebase(name, env[name])
+    for name in _GIT_PATH_LIST_VARS:
+        if env.get(name):
+            out[name] = os.pathsep.join(rebase(name, part) for part in env[name].split(os.pathsep) if part)
+    return out
+
+
 def _rewrite(argv: list[str], opts: Sequence[str], value: str) -> list[str]:
     out = list(argv)
     i = 0
@@ -462,8 +556,8 @@ def _rewrite(argv: list[str], opts: Sequence[str], value: str) -> list[str]:
     return out
 
 
-def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path) -> Isolation:
-    """Copy the isolation root and rewrite argv for the Rust run, or raise :class:`NotIsolatable`."""
+def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None) -> Isolation:
+    """Copy the isolation root and rewrite argv (and git paths in ``env``) for the Rust run, or raise :class:`NotIsolatable`."""
     if "--" in argv:
         raise NotIsolatable("'--' in argv")
     p = inv.params
@@ -478,6 +572,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path) -> Isolat
         expected: dict[str, Any] = dict(p)
         rust_cwd = cwd
         source = copy = cwd
+        rust_env = None if env is None else dict(env)
         if not out_only:
             raw_target = p.get(target_dest)
             target = (cwd / raw_target) if raw_target else cwd
@@ -490,6 +585,9 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path) -> Isolat
             copy = workdir / "tree" / root.name
             shutil.copytree(root, copy, symlinks=True)
             _check_gitdirs(copy)
+            _contain_links([source], copy)
+            if env is not None:
+                rust_env = contain_git_env(env, source, copy)
 
             def mapped(path: Path) -> Path:
                 return copy / path.relative_to(source)
@@ -532,6 +630,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path) -> Isolat
                     if _tree_size(py_path) is None:
                         raise NotIsolatable(f"--{dest} too large to copy")
                     shutil.copytree(py_path, rust_path, symlinks=True)
+                    _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path)
                 else:
                     shutil.copy2(py_path, rust_path)
             new_argv = _rewrite(new_argv, inv.options.get(dest, []), str(rust_path))
@@ -540,7 +639,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path) -> Isolat
         check = parse_invocation(new_argv)
         if check.command != inv.command or check.params != expected:
             raise NotIsolatable("argv rewrite could not be verified")
-        return Isolation(workdir, source, copy, new_argv, rust_cwd, outs)
+        return Isolation(workdir, source, copy, new_argv, rust_cwd, outs, rust_env)
     except NotIsolatable:
         shutil.rmtree(workdir, ignore_errors=True)
         raise
@@ -655,7 +754,7 @@ def _git(repo: Path, *args: str) -> str:
             ["git", "-C", str(repo), *args],
             capture_output=True,
             text=True,
-            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR") and k != "GIT_WORK_TREE"} | {"GIT_OPTIONAL_LOCKS": "0"},
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"},
             timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
@@ -746,6 +845,12 @@ def diff_snapshots(py: Mapping[str, str], rust: Mapping[str, str], limit: int = 
         "content_differs": differs[:limit],
         "truncated": max(len(only_py), len(only_rust), len(differs)) > limit,
     }
+
+
+def _normalise_link_targets(snapshot: Mapping[str, str], normalise: Callable[[str], str]) -> dict[str, str]:
+    """Read link targets in a Rust-side snapshot as their user-side paths (links re-pointed at the copy)."""
+    prefix = "symlink:"
+    return {k: prefix + normalise(v[len(prefix):]) if v.startswith(prefix) else v for k, v in snapshot.items()}
 
 
 def _change_count(before: Mapping[str, str], after: Mapping[str, str]) -> int:
@@ -851,7 +956,7 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         rust_skip = SKIPPED_NOT_ISOLATABLE
     elif inv.kind == MUTATING:
         try:
-            iso = prepare_isolation(inv, argv, cwd)
+            iso = prepare_isolation(inv, argv, cwd, env)
         except NotIsolatable as e:
             rust_skip = SKIPPED_NOT_ISOLATABLE
             report["reason"] = f"{inv.reason}; {e}"
@@ -875,7 +980,14 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
             threading.Thread(
                 target=_run_child,
                 args=(rust_args,),
-                kwargs=dict(executable=str(binary), cwd=iso.cwd if iso else cwd, env=env, stdin=subprocess.DEVNULL, capture=True, result=rs),
+                kwargs=dict(
+                    executable=str(binary),
+                    cwd=iso.cwd if iso else cwd,
+                    env=iso.env if iso is not None and iso.env is not None else env,
+                    stdin=subprocess.DEVNULL,
+                    capture=True,
+                    result=rs,
+                ),
             ),
         ]
         for t in threads:
@@ -926,12 +1038,12 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
             path_norm: Callable[[str], str] = lambda s: normalise_paths(s, replacements)  # noqa: E731
             if iso.copy != iso.source and before is not None:
                 after_py = snapshot_tree(iso.source, git_detail="tree")
-                after_rs = snapshot_tree(iso.copy, normalise=path_norm, git_detail="tree")
+                after_rs = _normalise_link_targets(snapshot_tree(iso.copy, normalise=path_norm, git_detail="tree"), path_norm)
                 fs["store"] = diff_snapshots(after_py, after_rs)
                 fs["store"]["python_changes"] = _change_count(before, after_py)
                 fs["store"]["rust_changes"] = _change_count(before, after_rs)
             for dest, (py_path, rust_path) in iso.outs.items():
-                fs[dest] = diff_snapshots(snapshot_tree(py_path), snapshot_tree(rust_path, normalise=path_norm))
+                fs[dest] = diff_snapshots(snapshot_tree(py_path), _normalise_link_targets(snapshot_tree(rust_path, normalise=path_norm), path_norm))
             fs["equal"] = all(v["equal"] for k, v in fs.items() if isinstance(v, dict))
         report["fs_diff"] = fs
         equal = report["exit_code_equal"] and report["stdout_equal"] and report["stderr_equal"] and (fs is None or fs["equal"])

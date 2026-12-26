@@ -55,8 +55,11 @@ Local builds and explicit overrides are not version-checked.
   (or goes to `ATLAS_PARALLEL_DIFF_LOG`). Read-only commands run both engines
   on the same tree. Mutating commands run Rust on a temporary copy of the
   store (or its project or git work tree) with `--root`/`--cwd` rewritten,
-  and compare the resulting file trees as well. Commands that push, write
-  credentials or call external services run Python only, and the report says
+  and compare the resulting file trees as well; the Rust run's repository-local
+  git paths (`GIT_DIR`, `GIT_INDEX_FILE`, ...) are rebased into the copy.
+  Commands that push, write credentials (`auth login`/`status`/`logout`) or
+  call external services run Python only, and so do commands whose copy would
+  keep a symbolic link or git variable leading out of it; the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 
 The implementation and its full classification table are in
