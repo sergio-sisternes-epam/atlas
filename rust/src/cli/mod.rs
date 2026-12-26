@@ -836,7 +836,10 @@ mod tests {
         for bad in ["_1", "1_", "1__0"] {
             assert!(run(&["recall", "run", "q", "--limit", bad]).is_none(), "{bad:?}");
         }
-        assert_eq!(run(&["recall", "run", "q", "--limit", "1_0"]).unwrap().int("limit"), Some(10));
+        assert_eq!(
+            run(&["recall", "run", "q", "--limit", "1_0"]).unwrap().int("limit"),
+            Some(10)
+        );
     }
 
     #[test]
