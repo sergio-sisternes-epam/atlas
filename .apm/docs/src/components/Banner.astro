@@ -1,0 +1,37 @@
+---
+// Shows an "older version" notice on snapshot builds, then the separate draft
+// notice (latest build only), then any page banner.
+import DefaultBanner from '@astrojs/starlight/components/Banner.astro';
+import DraftNotice from './DraftNotice.astro';
+import { SITE_ROOT, resolveDocsEnv } from '../lib/versioning.mjs';
+
+const docs = resolveDocsEnv(process.env);
+---
+
+{
+	!docs.isLatest && (
+		<div class="atlas-outdated" role="note" data-pagefind-ignore>
+			You are viewing documentation for an older version ({docs.version}).{' '}
+			<a href={SITE_ROOT}>Go to the latest documentation</a>.
+		</div>
+	)
+}
+<DraftNotice />
+<DefaultBanner />
+
+<style>
+	.atlas-outdated {
+		padding: var(--sl-nav-pad-y) var(--sl-nav-pad-x);
+		background-color: var(--sl-color-orange-low);
+		color: var(--sl-color-orange-high);
+		border-bottom: 1px solid var(--sl-color-orange);
+		line-height: var(--sl-line-height-headings);
+		text-align: center;
+		text-wrap: balance;
+	}
+
+	.atlas-outdated a {
+		color: inherit;
+		font-weight: 600;
+	}
+</style>

@@ -3,3 +3,6 @@
 # is not the real control: the `no-site-guard` CI job and the release tree
 # guard keep site/ off main and out of every release tag.
 site/ export-ignore
+# The Astro docs site source lives under .apm/docs, which APM never copies
+# into consumers; trim it from source archives as well.
+.apm/docs/ export-ignore

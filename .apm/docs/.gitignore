@@ -1,0 +1,6 @@
+# Build output, caches and dependencies never enter git.
+node_modules/
+dist/
+.astro/
+.DS_Store
+npm-debug.log*

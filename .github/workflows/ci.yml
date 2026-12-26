@@ -110,6 +110,12 @@ jobs:
             echo "::error title=Vally evals installed into consumer::Eval specs live under .apm/evals and must not ship to consumers."
             exit 1
           fi
+          leaked_docs="$(find . -path ./apm_modules -prune -o \( -name 'astro.config.*' -o -name content.config.ts -o -path '*/src/content/docs' \) -print)"
+          if [ -n "$leaked_docs" ]; then
+            echo "$leaked_docs"
+            echo "::error title=Docs site installed into consumer::The Astro docs site lives under .apm/docs and must not ship to consumers."
+            exit 1
+          fi
           apm audit --ci --no-policy --no-fail-fast
 
   no-site-guard:
