@@ -22,13 +22,13 @@ use crate::core::fleet_policy::{self, Instant, PolicyState};
 use crate::core::jdex::{self, JdexId, Registry};
 use crate::core::paths::{has_symlink_component, store_root};
 use crate::core::schema::{find_contract_path, load_schema};
-use crate::core::{gitcmd, index_location, jsonutil, pyval, redirects, xref};
+use crate::core::{gitcmd, index_location, jsonutil, migration_history, migration_refs, pyval, redirects, xref};
 use crate::out;
 use crate::pyjson::{self, Opts};
 
 type Obj = Map<String, Value>;
 
-pub(crate) const MIGRATION_DIR: &str = ".atlas/jdex-migration";
+pub(crate) const MIGRATION_DIR: &str = migration_history::MIGRATION_DIR;
 const BOUNDARIES: [&str; 4] = ["standard", "internal", "epam", "confidential_local_only"];
 
 pub(crate) fn tool_version() -> String {
@@ -50,6 +50,10 @@ pub(crate) enum E {
     Json(String),
     Git(String),
     Jdex(String),
+    /// Any other `ValueError` (migration refs and history checks).
+    Value(String),
+    /// `migration_history.ReusedPath`.
+    Reused(String),
     Mv(MvError),
     Other(String),
 }
@@ -72,7 +76,15 @@ impl E {
     pub(crate) fn msg(&self) -> String {
         match self {
             E::Cmd { msg, .. } => msg.clone(),
-            E::Policy(m) | E::Os(m) | E::Unicode(m) | E::Json(m) | E::Git(m) | E::Jdex(m) | E::Other(m) => m.clone(),
+            E::Policy(m)
+            | E::Os(m)
+            | E::Unicode(m)
+            | E::Json(m)
+            | E::Git(m)
+            | E::Jdex(m)
+            | E::Value(m)
+            | E::Reused(m)
+            | E::Other(m) => m.clone(),
             E::Mv(e) => e.to_string(),
         }
     }
@@ -93,6 +105,26 @@ impl From<fleet_policy::PolicyError> for E {
 impl From<jdex::JdexError> for E {
     fn from(e: jdex::JdexError) -> E {
         E::Jdex(e.0)
+    }
+}
+
+impl From<migration_refs::RefsError> for E {
+    fn from(e: migration_refs::RefsError) -> E {
+        match e {
+            migration_refs::RefsError::Git(g) => E::Git(g.0),
+            migration_refs::RefsError::Value(m) => E::Value(m),
+        }
+    }
+}
+
+impl From<migration_history::HistoryError> for E {
+    fn from(e: migration_history::HistoryError) -> E {
+        match e {
+            migration_history::HistoryError::Git(g) => E::Git(g.0),
+            migration_history::HistoryError::Value(m) => E::Value(m),
+            migration_history::HistoryError::Reused(m) => E::Reused(m),
+            migration_history::HistoryError::Os(m) => E::Os(m),
+        }
     }
 }
 
@@ -316,14 +348,11 @@ pub(crate) fn acquire_lock(root: &Path, tag: &str) -> Result<crate::core::schema
 
 /// `_raw_oids(root, ref)`.
 pub(crate) fn raw_oids(root: &Path, rev: &str) -> Result<Vec<String>, E> {
-    let out = gitcmd::out(root, &["ls-tree", "-r", rev], true)?;
-    let mut oids = Vec::new();
-    for line in crate::util::splitlines(&out) {
-        let (meta, path) = line.split_once('\t').unwrap_or((line, ""));
-        if crate::core::raw::is_raw_path(path) {
-            oids.push(meta.split_whitespace().nth(2).unwrap_or_default().to_string());
-        }
-    }
+    let mut oids: Vec<String> = migration_history::tree(root, rev)?
+        .iter()
+        .filter(|(path, _)| crate::core::raw::is_raw_path(path))
+        .map(|(_, oid)| oid.clone())
+        .collect();
     oids.sort();
     Ok(oids)
 }
@@ -356,12 +385,22 @@ pub(crate) fn receipt_binding_problems(data: &Value, mid: &str, store_key: &str)
     if store_key.is_empty() || d.get("store_key").and_then(Value::as_str) != Some(store_key) {
         problems.push("migration store_key does not match this store".into());
     }
+    if !migration_history::valid_moves(d.get("moves")) {
+        problems.push("migration receipt moves must name store-relative from/to paths".into());
+    }
     problems
 }
 
 /// `_consumer_problems(mesh_root, data)`.
 pub(crate) fn consumer_problems(mesh_root: &Path, data: &Obj) -> Vec<String> {
     let invalid = || vec!["JDEX-LINK-UNRESOLVED: invalid recorded inbound consumers".to_string()];
+    let store_key = match data.get("store_key") {
+        Some(v) => pyval::str_(v),
+        None => String::new(),
+    };
+    let Ok((mounted, inbound)) = xref::scan_inbound(mesh_root, &store_key, true) else {
+        return vec!["JDEX-LINK-UNRESOLVED: consumer unavailable: incomplete link scan".to_string()];
+    };
     let impact = match data.get("link_impact") {
         None | Some(Value::Null) => return Vec::new(),
         Some(v) => v,
@@ -373,6 +412,34 @@ pub(crate) fn consumer_problems(mesh_root: &Path, data: &Obj) -> Vec<String> {
     else {
         return invalid();
     };
+    if truthy(data.get("local_only"))
+        && consumers.len() == 1
+        && consumers[0].as_object().is_some_and(|o| !o.contains_key("consumer"))
+    {
+        let targets: Vec<String> = match data.get("moves") {
+            Some(Value::Array(ms)) => ms.iter().map(|m| pstr(m.get("from"))).collect(),
+            _ => Vec::new(),
+        };
+        let count = inbound
+            .iter()
+            .filter(|r| {
+                targets
+                    .iter()
+                    .any(|p| r.target_path == *p || r.target_path.starts_with(&format!("{p}/")))
+            })
+            .count();
+        let recorded = consumers[0].get("references");
+        let same = match recorded {
+            Some(Value::Number(n)) => n.as_f64() == Some(count as f64),
+            Some(Value::Bool(b)) => (*b as usize) == count,
+            _ => false,
+        };
+        return if same {
+            Vec::new()
+        } else {
+            vec!["JDEX-LINK-UNRESOLVED: local inbound count changed".to_string()]
+        };
+    }
     let mut wanted = std::collections::BTreeSet::new();
     for row in consumers {
         match row.as_object().and_then(|r| r.get("consumer")).and_then(Value::as_str) {
@@ -382,15 +449,20 @@ pub(crate) fn consumer_problems(mesh_root: &Path, data: &Obj) -> Vec<String> {
             _ => return invalid(),
         }
     }
-    let Ok(mounted) = xref::members(mesh_root) else {
-        return vec!["JDEX-LINK-UNRESOLVED: consumer unavailable: incomplete link scan".to_string()];
-    };
     let mounted: std::collections::HashSet<String> = mounted.into_iter().map(|(id, _)| id).collect();
     wanted
         .into_iter()
         .filter(|c| !mounted.contains(c))
         .map(|c| format!("JDEX-LINK-UNRESOLVED: recorded consumer {c} is unavailable"))
         .collect()
+}
+
+/// `_unresolved(findings)`.
+pub(crate) fn unresolved(findings: &[Value]) -> bool {
+    findings.iter().any(|f| {
+        let v = f.get("code").or_else(|| f.get("id"));
+        v.and_then(Value::as_str) == Some("JDEX-LINK-UNRESOLVED")
+    })
 }
 
 /// `"{id or code} {path}: {msg}"` for compile findings.
@@ -404,8 +476,32 @@ pub(crate) fn critical_line(c: &Value, id_or_code: bool) -> String {
     format!("{head} {}: {}", pstr(c.get("path")), pstr(c.get("msg")))
 }
 
-/// `_verify_migration(r, mid, data, mesh_root=...)`.
-pub(crate) fn verify_migration(r: &Path, mid: &str, data: &Value, mesh_root: Option<&Path>) -> Result<Obj, E> {
+/// Keyword options of `_verify_migration`.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct VerifyOpts<'a> {
+    pub mesh_root: Option<&'a Path>,
+    pub fleet_policy: Option<&'a str>,
+    pub now: Option<&'a str>,
+    /// `require_published_lineage` is `not skip_lineage` (default `True`).
+    pub skip_lineage: bool,
+}
+
+fn git_json(r: &Path, spec: &str) -> Result<Option<Result<Value, ()>>, E> {
+    let proc = gitcmd::git(r, &["show", spec], false, None)?;
+    if proc.code != 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        std::str::from_utf8(&proc.stdout)
+            .ok()
+            .and_then(|t| jsonutil::loads(t).ok())
+            .ok_or(()),
+    ))
+}
+
+/// `_verify_migration(r, mid, data, mesh_root=..., ...)`.
+pub(crate) fn verify_migration(r: &Path, mid: &str, data: &Value, o: VerifyOpts) -> Result<Obj, E> {
+    static REVISION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").unwrap());
     let schema = load_schema(r).ok();
     let store_key = schema.as_ref().map(atlas_id).unwrap_or_default();
     let mut problems = receipt_binding_problems(data, mid, &store_key);
@@ -428,9 +524,13 @@ pub(crate) fn verify_migration(r: &Path, mid: &str, data: &Value, mesh_root: Opt
     if rollback_linked {
         problems.push("rollback receipt crosses a symlink".into());
     }
-    let rolled_back = !migration_dir_linked && !rollback_linked && r.join(&rollback_rel).is_file();
+    let rolled_back = migration_history::validated_rollbacks(r, &store_key).contains(mid);
+    if !migration_dir_linked && !rollback_linked && r.join(&rollback_rel).is_file() && !rolled_back {
+        problems.push("rollback receipt does not prove a completed reversal".into());
+    }
+    let consumers = consumer_problems(o.mesh_root.unwrap_or(r), &data);
+    problems.extend(consumers.iter().cloned());
     if !rolled_back {
-        problems.extend(consumer_problems(mesh_root.unwrap_or(r), &data));
         if !truthy(eff.get("enabled")) {
             problems.push("capabilities.jdex is not enabled".into());
         }
@@ -448,50 +548,155 @@ pub(crate) fn verify_migration(r: &Path, mid: &str, data: &Value, mesh_root: Opt
         _ => Vec::new(),
     };
     for m in &moves {
-        let from = pstr(m.get("from"));
-        let to = pstr(m.get("to"));
-        let target = if rolled_back { from.clone() } else { to.clone() };
-        if !r.join(&target).exists() {
-            problems.push(format!("{target} is missing"));
-        }
-        if !rolled_back && !redirects::is_inbox_path(&to) {
-            let Some(red) = red.as_ref() else {
-                problems.push(format!(
-                    "former address {from} cannot resolve without {}",
-                    redirects::REDIRECTS_FILE
-                ));
-                continue;
-            };
-            let got = match redirects::resolve(red, r, &from, redirects::MAX_HOPS, false) {
-                Ok((g, _)) => g,
-                Err(e) => {
-                    problems.push(e.0);
-                    None
-                }
-            };
-            if got.as_deref() != Some(target.as_str()) {
-                problems.push(format!("former address {from} does not resolve to {target}"));
+        let source = pstr(m.get("from"));
+        let destination = pstr(m.get("to"));
+        if rolled_back {
+            if !r.join(&source).exists() {
+                problems.push(format!("{source} is missing"));
             }
+            continue;
+        }
+        let Some(red) = red.as_ref() else {
+            problems.push(format!(
+                "former address {source} cannot resolve without {}",
+                redirects::REDIRECTS_FILE
+            ));
+            continue;
+        };
+        let resolved = redirects::resolve(red, r, &destination, redirects::MAX_HOPS, true).and_then(|(target, _)| {
+            redirects::resolve(red, r, &source, redirects::MAX_HOPS, false).map(|(got, _)| (target, got))
+        });
+        let (target, got) = match resolved {
+            Ok(v) => v,
+            Err(e) => {
+                problems.push(e.0);
+                continue;
+            }
+        };
+        match target {
+            None => problems.push(format!("{destination} does not resolve to a live artifact")),
+            Some(t) if got.as_deref() != Some(t.as_str()) => {
+                problems.push(format!("former address {source} does not resolve to {t}"));
+            }
+            _ => {}
         }
     }
-    if let Some(tag) = data.get("baseline_tag").filter(|t| pyval::truthy(t)) {
-        let tag = pyval::str_(tag);
-        let spec = format!("refs/tags/{tag}");
-        if gitcmd::git(r, &["rev-parse", "-q", "--verify", &spec], false, None)?.code == 0 {
-            let mut counts: BTreeMap<String, i64> = BTreeMap::new();
-            for o in raw_oids(r, &tag)? {
-                *counts.entry(o).or_default() += 1;
+    let rev_ok = |v: Option<&Value>| -> Option<String> {
+        match v {
+            Some(Value::String(s)) if REVISION.is_match(s) => Some(s.clone()),
+            _ => None,
+        }
+    };
+    let base = rev_ok(data.get("base_revision"));
+    let tip = rev_ok(data.get("published_revision"));
+    let expected_tag = format!("atlas-migration/pre-jdex-{mid}");
+    if data.get("baseline_tag").and_then(Value::as_str) != Some(expected_tag.as_str()) {
+        problems.push("baseline_tag does not identify this migration".into());
+    }
+    if base.is_none() {
+        problems.push("base_revision is missing or invalid".into());
+    }
+    if tip.is_none() && !o.skip_lineage {
+        problems.push("published_revision is missing or invalid".into());
+    }
+    if let Some(base) = &base {
+        let tagged = gitcmd::git(
+            r,
+            &[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("refs/tags/{expected_tag}^{{commit}}"),
+            ],
+            false,
+            None,
+        )?;
+        if tagged.code != 0 || String::from_utf8_lossy(&tagged.stdout).trim() != base {
+            problems.push("baseline tag is missing or does not point to base_revision".into());
+        }
+    }
+    if let (Some(base), Some(tip)) = (&base, &tip) {
+        let present = gitcmd::git(
+            r,
+            &["rev-parse", "-q", "--verify", &format!("{tip}^{{commit}}")],
+            false,
+            None,
+        )?;
+        if present.code != 0 {
+            problems.push("published_revision is not present in Git".into());
+        } else {
+            if gitcmd::out(r, &["show", "-s", "--format=%P", tip], true)? != *base {
+                problems.push("published_revision is not a direct child of base_revision".into());
             }
-            for o in raw_oids(r, "HEAD")? {
-                *counts.entry(o).or_default() -= 1;
+            let receipt_path = format!("{MIGRATION_DIR}/{mid}.json");
+            match git_json(r, &format!("{tip}:{receipt_path}"))? {
+                None => problems.push("original migration receipt is missing from published_revision".into()),
+                Some(Err(())) => problems.push("original migration receipt is invalid JSON".into()),
+                Some(Ok(original)) => {
+                    let mut expected = data.clone();
+                    expected.insert("published_revision".into(), Value::Null);
+                    if !pyval::eq(&original, &Value::Object(expected)) {
+                        problems.push("migration receipt differs from its original committed receipt".into());
+                    }
+                }
+            }
+            if !o.skip_lineage {
+                if gitcmd::git(r, &["merge-base", "--is-ancestor", tip, "HEAD"], false, None)?.code != 0 {
+                    problems.push("published_revision is not an ancestor of HEAD".into());
+                }
+                match git_json(r, &format!("HEAD:{receipt_path}"))? {
+                    None => problems.push("migration receipt is not present in HEAD".into()),
+                    Some(Err(())) => problems.push("HEAD migration receipt is invalid JSON".into()),
+                    Some(Ok(committed)) => {
+                        if !pyval::eq(&committed, &Value::Object(data.clone())) {
+                            problems.push("working migration receipt differs from the committed receipt".into());
+                        }
+                    }
+                }
+                let listing = gitcmd::out(
+                    r,
+                    &[
+                        "log",
+                        "--format=%H",
+                        "--reverse",
+                        "--ancestry-path",
+                        &format!("{tip}..HEAD"),
+                        "--",
+                        &receipt_path,
+                    ],
+                    true,
+                )?;
+                let receipt_commits = crate::util::splitlines(&listing);
+                match receipt_commits.first() {
+                    None => problems.push("published receipt commit is missing from the base-to-HEAD lineage".into()),
+                    Some(publication_commit) => {
+                        if gitcmd::out(r, &["show", "-s", "--format=%P", publication_commit], true)? != *tip
+                            || gitcmd::out(r, &["show", &format!("{publication_commit}:{receipt_path}")], true)?
+                                != gitcmd::out(r, &["show", &format!("HEAD:{receipt_path}")], true)?
+                        {
+                            problems.push("published receipt commit does not extend published_revision".into());
+                        }
+                    }
+                }
+            }
+        }
+        if problems.is_empty() {
+            let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+            for oid in raw_oids(r, &expected_tag)? {
+                *counts.entry(oid).or_default() += 1;
+            }
+            for oid in raw_oids(r, "HEAD")? {
+                *counts.entry(oid).or_default() -= 1;
             }
             if counts.values().any(|n| *n > 0) {
                 problems.push("raw blobs present at the baseline are missing at HEAD".into());
             }
         }
     }
-    let (code, critical) = mesh_context(r, mesh_root.unwrap_or(r), || mvcmd::compile_exit(r, None, None));
-    if code != 0 && code != 1 {
+    let (code, critical) = mesh_context(r, o.mesh_root.unwrap_or(r), || {
+        mvcmd::compile_exit(r, o.fleet_policy, o.now)
+    });
+    if code != 0 {
         let lines: Vec<String> = critical.iter().take(5).map(|c| critical_line(c, true)).collect();
         if lines.is_empty() {
             problems.push(format!("compile --migration-check exited {code}"));
@@ -499,11 +704,13 @@ pub(crate) fn verify_migration(r: &Path, mid: &str, data: &Value, mesh_root: Opt
             problems.extend(lines);
         }
     }
+    let unresolved_flag = !consumers.is_empty() || unresolved(&critical);
     Ok(obj(vec![
         ("ok", json!(problems.is_empty())),
         ("migration_id", json!(mid)),
         ("rolled_back", json!(rolled_back)),
         ("compile_exit", json!(code)),
+        ("unresolved", json!(unresolved_flag)),
         ("problems", json!(problems)),
     ]))
 }
@@ -637,18 +844,27 @@ pub fn migrate(m: &Matches) -> i32 {
     let as_json = m.flag("as_json");
     let local_only = m.flag("local_only");
     if let Some(rb) = rollback {
-        return jdex_migrate::rollback(&rb, root.as_deref(), dry_run, now.as_deref(), as_json);
-    }
-    if let Some(plan) = apply_plan {
-        return jdex_migrate::apply(
-            &plan,
+        return jdex_migrate::rollback(
+            &rb,
             root.as_deref(),
-            m.str("approved_by").as_deref(),
-            m.str("staging").as_deref(),
+            dry_run,
             local_only,
             now.as_deref(),
             as_json,
+            m.str("fleet_policy").as_deref(),
         );
+    }
+    if let Some(plan) = apply_plan {
+        return jdex_migrate::apply(&jdex_migrate::ApplyArgs {
+            plan_file: &plan,
+            root: root.as_deref(),
+            approved_by: m.str("approved_by").as_deref(),
+            staging: m.str("staging").as_deref(),
+            local_only,
+            now: now.as_deref(),
+            as_json,
+            fleet_policy: m.str("fleet_policy").as_deref(),
+        });
     }
     if let Some(rc) = publish {
         return jdex_migrate::publish(
@@ -675,6 +891,7 @@ pub fn migrate(m: &Matches) -> i32 {
 // ---------------------------------------------------------------- compliance
 
 /// `store_report(...)` -> (report, findings) (Python's `_findings` key).
+#[allow(clippy::too_many_arguments)]
 fn store_report(
     root: &Path,
     schema: &Obj,
@@ -683,13 +900,18 @@ fn store_report(
     fleet_compliance: bool,
     store_key: Option<&str>,
     require_header: bool,
+    inventory_entry: Option<&Obj>,
 ) -> (Obj, Vec<Obj>) {
+    let _ = fleet_compliance;
     let key = match store_key {
         Some(k) if !k.is_empty() => k.to_string(),
         _ => atlas_id(schema),
     };
     let mut state = fleet_policy::load_state(&key, flag, &project(root), now, require_header, false);
-    let decision = fleet_policy::decide(root, Some(schema), &mut state, now, Some(&key), fleet_compliance);
+    if let Some(entry) = inventory_entry {
+        state.reconcile_inventory(entry);
+    }
+    let decision = fleet_policy::decide(root, Some(schema), &mut state, now, Some(&key), true);
     let mut findings: Vec<Obj> = decision.into_iter().collect();
     let eff = effective(Some(schema)).jdex;
     let mut inbox_stale = 0i64;
@@ -785,10 +1007,19 @@ fn attest(report: &Obj, root: Option<&Path>, now: &Instant) -> Obj {
                 if symlinked(root, &format!("{MIGRATION_DIR}/{name}")) || !p.is_file() {
                     continue;
                 }
+                static DIGEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap());
+                let stem = name.strip_suffix(".json").unwrap_or(&name);
                 if let Ok(text) = read_text(&p)
                     && let Ok(Value::Object(d)) = loads(&text)
+                    && pyval::eq(
+                        d.get("store_key").unwrap_or(&Value::Null),
+                        report.get("store_key").unwrap_or(&Value::Null),
+                    )
+                    && d.get("migration_id").and_then(Value::as_str) == Some(stem)
+                    && let Some(Value::String(digest)) = d.get("plan_digest")
+                    && DIGEST.is_match(digest)
                 {
-                    plan = d.get("plan_digest").cloned().unwrap_or(Value::Null);
+                    plan = json!(digest);
                 }
             }
         }
@@ -877,10 +1108,18 @@ fn inventory_row_problem(s: &Value) -> Option<String> {
     if !miss.is_empty() {
         return Some(format!("missing {}", miss.join(", ")));
     }
-    match d.get("management_classification") {
-        Some(Value::String(c)) if fleet_policy::CLASSIFICATIONS.contains(&c.as_str()) => None,
-        _ => Some("management_classification is invalid".into()),
+    let one_of =
+        |k: &str, allowed: &[&str]| matches!(d.get(k), Some(Value::String(c)) if allowed.contains(&c.as_str()));
+    if !one_of("management_classification", &fleet_policy::CLASSIFICATIONS) {
+        return Some("management_classification is invalid".into());
     }
+    if !one_of("confidentiality_boundary", &fleet_policy::CONFIDENTIALITY_BOUNDARIES) {
+        return Some("confidentiality_boundary is invalid".into());
+    }
+    if !one_of("compliance_state", &fleet_policy::COMPLIANCE_STATES) {
+        return Some("compliance_state is invalid".into());
+    }
+    None
 }
 
 fn codes_of(rep: &Obj) -> Vec<Value> {
@@ -921,14 +1160,14 @@ pub fn compliance(m: &Matches) -> i32 {
         };
         let text = match read_text(Path::new(&fleet)) {
             Ok(t) => t,
-            Err(E::Os(e)) => {
+            Err(E::Os(e) | E::Unicode(e)) => {
                 emit_error(&format!("inventory unreadable: {e}"), as_json, title);
                 return 3;
             }
             Err(e) => return crash(&e),
         };
-        let inv = match crate::pyyaml::safe_load(&text) {
-            Ok(v) => v.map(|v| crate::pyyaml::to_json(&v)).unwrap_or(Value::Null),
+        let inv = match fleet_policy::policy_yaml(&text) {
+            Ok(v) => v,
             Err(e) => {
                 emit_error(&format!("inventory unreadable: {e}"), as_json, title);
                 return 3;
@@ -938,6 +1177,28 @@ pub fn compliance(m: &Matches) -> i32 {
             emit_error("inventory must be a mapping with a 'stores' list", as_json, title);
             return 3;
         };
+        if let Some(inventory_error) = fleet_policy::validate_document(inv.as_object().unwrap(), false) {
+            let row_problems: Vec<(usize, String)> = stores
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| inventory_row_problem(s).map(|p| (i, p)))
+                .collect();
+            if let Some((i, why)) = row_problems.first() {
+                let rows: Vec<usize> = row_problems.iter().map(|(n, _)| *n).collect();
+                emit(
+                    &obj(vec![
+                        ("ok", json!(false)),
+                        ("error", json!(format!("inventory stores[{i}] {why}"))),
+                        ("invalid_rows", json!(rows)),
+                    ]),
+                    as_json,
+                    title,
+                );
+                return 3;
+            }
+            emit_error(&format!("inventory invalid: {inventory_error}"), as_json, title);
+            return 3;
+        }
         let problems: Vec<(usize, String)> = stores
             .iter()
             .enumerate()
@@ -1000,7 +1261,17 @@ pub fn compliance(m: &Matches) -> i32 {
                 Some(c) => {
                     let schema = load_schema(c).unwrap_or_default();
                     let require_header = fleet_policy_src.as_deref().is_some_and(|s| !s.is_empty());
-                    store_report(c, &schema, Some(&policy_src), &when, true, Some(&key), require_header).0
+                    store_report(
+                        c,
+                        &schema,
+                        Some(&policy_src),
+                        &when,
+                        true,
+                        Some(&key),
+                        require_header,
+                        entry.as_object(),
+                    )
+                    .0
                 }
             };
             reports.push(if attest_flag {
@@ -1041,6 +1312,7 @@ pub fn compliance(m: &Matches) -> i32 {
         m.flag("fleet_compliance"),
         None,
         true,
+        None,
     );
     let codes = codes_of(&rep);
     let code = exit_for(&codes);
@@ -1145,10 +1417,22 @@ pub fn verify(m: &Matches) -> i32 {
         emit_error(&format!("receipt {rp_rel} not found"), as_json, "verify");
         return 2;
     }
-    let res = read_text(&rp)
-        .and_then(|t| loads(&t))
-        .and_then(|d| verify_migration(&r, &mid, &d, None));
-    let payload = match res {
+    let data = match read_text(&rp).and_then(|t| loads(&t)) {
+        Ok(d) => d,
+        Err(e @ (E::Os(_) | E::Unicode(_) | E::Json(_))) => {
+            let problem = format!("migration receipt unreadable: {}", e.msg());
+            let payload = json!({"ok": false, "migration_id": mid, "rolled_back": false, "problems": [problem]});
+            if as_json {
+                out::json2(&payload);
+            } else {
+                out::println(&format!("atlas jdex verify — {mid}: FAIL"));
+                out::println(&format!("  {problem}"));
+            }
+            return 4;
+        }
+        Err(e) => return crash(&e),
+    };
+    let payload = match verify_migration(&r, &mid, &data, VerifyOpts::default()) {
         Ok(p) => p,
         Err(e) => return crash(&e),
     };
@@ -1232,6 +1516,65 @@ pub fn archive(m: &Matches) -> i32 {
     }
 }
 
+/// `_close_registry(...)`: write, gate and (optionally) commit a closed
+/// registry; restore registry and index on any failure.
+fn close_registry(
+    r: &Path,
+    reg_rel: &str,
+    new_text: &str,
+    ident: &str,
+    no_commit: bool,
+    now: Option<&str>,
+) -> Result<Option<String>, E> {
+    let path = r.join(reg_rel);
+    let original = std::fs::read(&path).map_err(|e| E::Os(jsonutil::oserror(&e, &path)))?;
+    let index_tree = gitcmd::out(r, &["write-tree"], true)?;
+    let head = gitcmd::head_commit(r);
+    let res = (|| -> Result<Option<String>, E> {
+        write_text(&path, new_text)?;
+        gitcmd::git(r, &["add", "--", reg_rel], true, None)?;
+        let (code, critical) = mvcmd::compile_exit(r, None, now);
+        if code != 0 {
+            if unresolved(&critical) {
+                return Err(E::cmd(3, "unresolved migration reference"));
+            }
+            let mut detail = critical
+                .iter()
+                .take(3)
+                .map(|c| critical_line(c, false))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if detail.is_empty() {
+                detail = format!("compile exit {code}");
+            }
+            return Err(E::cmd(
+                4,
+                format!("compile --migration-check failed on the staged result: {detail}"),
+            ));
+        }
+        if no_commit {
+            return Ok(None);
+        }
+        gitcmd::git(
+            r,
+            &["commit", "-q", "-m", &format!("atlas jdex archive: close {ident}")],
+            true,
+            None,
+        )?;
+        Ok(gitcmd::head_commit(r))
+    })();
+    if res.is_err() && gitcmd::head_commit(r) == head {
+        std::fs::write(&path, &original).map_err(|e| E::Os(jsonutil::oserror(&e, &path)))?;
+        gitcmd::git(
+            r,
+            &["restore", "--staged", &format!("--source={index_tree}"), "--", reg_rel],
+            true,
+            None,
+        )?;
+    }
+    res
+}
+
 fn archive_inner(
     r: &Path,
     a: &ArchiveArgs,
@@ -1306,17 +1649,8 @@ fn archive_inner(
             if !dirty(r)?.is_empty() {
                 return Err(E::cmd(5, "working tree is not clean"));
             }
-            write_text(&reg_path, &new_text)?;
-            gitcmd::git(r, &["add", "--", &reg_rel], true, None)?;
-            if !a.no_commit {
-                gitcmd::git(
-                    r,
-                    &["commit", "-q", "-m", &format!("atlas jdex archive: close {}", ident.id)],
-                    true,
-                    None,
-                )?;
-                payload.insert("commit".into(), opt_value(gitcmd::head_commit(r)));
-            }
+            let commit = close_registry(r, &reg_rel, &new_text, &ident.id, a.no_commit, a.now.as_deref())?;
+            payload.insert("commit".into(), opt_value(commit));
         }
         emit(&payload, a.as_json, "archive");
         return Ok(ArchiveNext::Done);

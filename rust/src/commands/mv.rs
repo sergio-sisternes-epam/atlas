@@ -346,7 +346,7 @@ fn partition<'a>(s: &'a str, sep: &'a str) -> (&'a str, &'a str, &'a str) {
 struct Rewriter<'a> {
     old_dir: String,
     new_dir: String,
-    mapf: &'a Mapper<'a>,
+    mapf: &'a dyn Fn(&str) -> String,
     files: &'a HashSet<String>,
 }
 
@@ -385,7 +385,7 @@ impl Rewriter<'_> {
             if old_target == ".." || old_target.starts_with("../") {
                 return None;
             }
-            let new_target = self.mapf.map(&old_target);
+            let new_target = (self.mapf)(&old_target);
             if new_target == old_target {
                 return None;
             }
@@ -399,7 +399,7 @@ impl Rewriter<'_> {
         if old_target.starts_with("..") {
             return None;
         }
-        let new_target = self.mapf.map(&old_target);
+        let new_target = (self.mapf)(&old_target);
         if new_target == old_target && self.old_dir == self.new_dir {
             return None;
         }
@@ -416,12 +416,12 @@ impl Rewriter<'_> {
             return None;
         }
         let mut replacement = None;
-        if self.files.contains(&n) || self.mapf.map(&n) != n {
-            replacement = Some(self.mapf.map(&n));
+        if self.files.contains(&n) || (self.mapf)(&n) != n {
+            replacement = Some((self.mapf)(&n));
         } else {
             let pr = Self::resolve_rel(&n, &self.old_dir);
-            if self.mapf.map(&pr) != pr || (self.old_dir != self.new_dir && self.files.contains(&pr)) {
-                replacement = Some(relpath(&self.mapf.map(&pr), self.new_dir_or_dot()));
+            if (self.mapf)(&pr) != pr || (self.old_dir != self.new_dir && self.files.contains(&pr)) {
+                replacement = Some(relpath(&(self.mapf)(&pr), self.new_dir_or_dot()));
             }
         }
         let replacement = format!("{}{hashmark}{frag}", replacement?);
@@ -558,11 +558,12 @@ fn splice_chars(text: &str, edits: &mut [(usize, usize, String)]) -> String {
     chars.into_iter().collect()
 }
 
-fn rewrite_text(
+/// `_rewrite_text(text, old_page, new_page, mapf, files, version)`.
+pub fn rewrite_text(
     text: &str,
     old_page: &str,
     new_page: &str,
-    mapf: &Mapper,
+    mapf: &dyn Fn(&str) -> String,
     files: &HashSet<String>,
     version: &str,
 ) -> (String, i64) {
@@ -935,7 +936,7 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
             continue;
         };
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let (new_text, n) = rewrite_text(&text, f, &new_page, &mapf, &file_set, &version);
+        let (new_text, n) = rewrite_text(&text, f, &new_page, &|p: &str| mapf.map(p), &file_set, &version);
         if n != 0 && new_text != text {
             plan.rewrites.insert(new_page.clone(), new_text);
             counts.insert(new_page, n);
@@ -1508,7 +1509,7 @@ mod tests {
         };
         let files: HashSet<String> = ["a/x.md", "a/y.md"].iter().map(|s| s.to_string()).collect();
         let text = "---\nrelates_to:\n  - path: a/x.md\n    rel: r\n  - {path: 'a/x.md#h'}\n---\nSee [x](x.md) and [z](<x.md>).\n\n[ref]: x.md\n";
-        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &mapf, &files, "2.0");
+        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &|p: &str| mapf.map(p), &files, "2.0");
         assert_eq!(
             out,
             "---\nrelates_to:\n  - path: b/x.md\n    rel: r\n  - {path: 'b/x.md#h'}\n---\nSee [x](../b/x.md) and [z](<../b/x.md>).\n\n[ref]: ../b/x.md\n"
@@ -1527,16 +1528,19 @@ mod tests {
         };
         let files: HashSet<String> = ["a/x.md", "a/y.md"].iter().map(|s| s.to_string()).collect();
         let text = "See [x](/a/x.md#h) and `[c](x.md)` and [[x.md|X]] and [[ x.md ]].\n\n```\n[f](x.md)\n```\n[s](x%20y.md) [q](x.md)\n";
-        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &mapf, &files, "2.0");
+        let (out, n) = rewrite_text(text, "a/y.md", "a/y.md", &|p: &str| mapf.map(p), &files, "2.0");
         assert_eq!(
             out,
             "See [x](/b/x.md#h) and `[c](x.md)` and [[../b/x.md|X]] and [[ ../b/x.md ]].\n\n```\n[f](x.md)\n```\n[s](x%20y.md) [q](../b/x.md)\n"
         );
         assert_eq!(n, 4);
         let legacy = "---\ntitle: a: b\nrelates_to:\n  - path: a/x.md\n---\nbody\n";
-        let (out, n) = rewrite_text(legacy, "a/y.md", "a/y.md", &mapf, &files, "1.0");
+        let (out, n) = rewrite_text(legacy, "a/y.md", "a/y.md", &|p: &str| mapf.map(p), &files, "1.0");
         assert_eq!(out, "---\ntitle: a: b\nrelates_to:\n  - path: b/x.md\n---\nbody\n");
         assert_eq!(n, 1);
-        assert_eq!(rewrite_text(legacy, "a/y.md", "a/y.md", &mapf, &files, "2.0").1, 0);
+        assert_eq!(
+            rewrite_text(legacy, "a/y.md", "a/y.md", &|p: &str| mapf.map(p), &files, "2.0").1,
+            0
+        );
     }
 }
