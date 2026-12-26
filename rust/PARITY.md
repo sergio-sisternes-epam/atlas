@@ -7,6 +7,12 @@ produce the same exit code, the same stdout (the same parsed JSON for
 `scripts/test_rust_parity.py` checks this. Run
 `python3 scripts/test_rust_parity.py --list` to see the cases for a command.
 
+The reference is the v0.15.0 Python CLI, including the SGM(R) raw and JDex
+work: deployment-pinned trust inputs, admission receipts and provenance,
+evidence retrieval, the private ingest workspace with atomic exchange,
+recall eligibility and redaction, `atlas mv` link rewriting and rollback,
+and the coordinated `jdex migrate` lifecycle.
+
 Status values:
 
 - **native**: implemented in `atlas-rs` and covered by the parity suite.
@@ -17,8 +23,8 @@ Status values:
 | `atlas id` | native | `id-` |
 | `atlas resolve` | native | `resolve-` |
 | `atlas init` | native | `init-` |
-| `atlas validate` | native | `validate-` |
-| `atlas compile` | native | `compile-` |
+| `atlas validate` | native | `validate-` (raw identity: `validate-raw-alias`) |
+| `atlas compile` | native | `compile-` (raw receipts: `compile-raw-deployed`) |
 | `atlas migrate` | native | `migrate-` |
 | `atlas promote` | native | `promote-` |
 | `atlas memory-migrate` | native | `memory-migrate-` |
@@ -27,7 +33,7 @@ Status values:
 | `atlas schema uninstall` | native | `schema-uninstall` |
 | `atlas schema upgrade` | native | `schema-upgrade` |
 | `atlas schema memory-rung` | native | `schema-memory-rung` |
-| `atlas recall run` | native | `recall-grep`, `recall-bm25`, `recall-mesh`, `mesh-default-recall` |
+| `atlas recall run` | native | `recall-grep`, `recall-bm25`, `recall-mesh`, `recall-tgrep`, `recall-raw-alias`, `mesh-default-recall` |
 | `atlas recall status` | native | `recall-status` |
 | `atlas recall profiles` | native | `recall-profiles` |
 | `atlas recall show` | native | `recall-show` |
@@ -45,15 +51,15 @@ Status values:
 | `atlas graph neighbours` | native | `graph-neighbours` |
 | `atlas graph export` | native | `graph-export` |
 | `atlas graph drivers` | native | `graph-drivers` |
-| `atlas ingest` | native | `ingest-` |
+| `atlas ingest` | native | `ingest-` (deployment grants, pinned admission command and signers, usage refusals) |
 | `atlas evidence show` (default) | native | `evidence-show` |
 | `atlas evidence selector` | native | `evidence-selector` |
 | `atlas evidence inspect` | native | `evidence-inspect` |
 | `atlas evidence verify` | native | `evidence-verify` |
-| `atlas mv` | native | `mv-` |
+| `atlas mv` | native | `mv-` (link rewriting, staging and payload guards, shared raw consumers, rollback) |
 | `atlas jdex check` | native | `jdex-check` |
 | `atlas jdex compliance` | native | `jdex-compliance` |
-| `atlas jdex migrate` | native | `jdex-migrate` |
+| `atlas jdex migrate` | native | `jdex-migrate` (dry run, apply, resume, publish, rollback of staged and published migrations) |
 | `atlas jdex verify` | native | `jdex-verify` |
 | `atlas jdex archive` | native | `jdex-archive` |
 | `atlas mount` | native | `mount-` |
@@ -77,8 +83,11 @@ the command, the difference and the reason. A divergence that is not listed
 here is a bug.
 
 <!-- divergences -->
-Behaviour is matched by the parity suite (`scripts/test_rust_parity.py`) and by
-module-level differential checks performed during the port. Remaining known
+Behaviour is matched by the parity suite (`scripts/test_rust_parity.py`), by
+module-level differential checks performed during the port, and by replaying
+the CLI calls of the v0.15.0 Python regression suites (`test_pr84_*`,
+`test_ws1_*`, `test_sgmr_raw.py`, `test_jdex_capability.py` and others)
+through both engines. Remaining known
 differences, all confined to error paths or optional external tools:
 
 - **Uncaught Python exceptions.** Where the Python CLI crashes with a
@@ -94,8 +103,9 @@ differences, all confined to error paths or optional external tools:
 - **Program name.** Usage text names the binary (`atlas-rs`) instead of
   `atlas.py`; the parity suite normalises this.
 - **Volatile values.** Recall index generation ids, `built_at` stamps, lock
-  ids, temporary-file names and JDex migration ids are random or time-based
-  in both engines, so they differ run to run.
+  ids and owner tokens, temporary-file and private ingest workspace names,
+  and JDex migration ids are random or time-based in both engines, so they
+  differ run to run.
 - **SQLite build.** `atlas-rs` uses the SQLite bundled with `rusqlite`
   (FTS5 enabled) rather than the interpreter's SQLite. Index schemas, rows
   and bm25 ranking are identical for the same SQL.
