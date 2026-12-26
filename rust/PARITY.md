@@ -105,7 +105,10 @@ differences, all confined to error paths or optional external tools:
 - **Volatile values.** Recall index generation ids, `built_at` stamps, lock
   ids and owner tokens, temporary-file and private ingest workspace names,
   and JDex migration ids are random or time-based in both engines, so they
-  differ run to run.
+  differ run to run. For `refs/atlas-lock/migration`, the suite compares
+  the target type and content, normalising the lease expiry, random reason
+  token and only the shared plan's exact ULID. The holder and digest must
+  match exactly, as must every other remote ref name and object id.
 - **SQLite build.** `atlas-rs` uses the SQLite bundled with `rusqlite`
   (FTS5 enabled) rather than the interpreter's SQLite. Index schemas, rows
   and bm25 ranking are identical for the same SQL.

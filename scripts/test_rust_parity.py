@@ -43,7 +43,10 @@ Filesystem snapshot exclusions (see ``experimental_rust.snapshot_tree``):
   are pinned via ``GIT_AUTHOR_DATE``/``GIT_COMMITTER_DATE`` so ids are
   deterministic), porcelain status and ``info/exclude`` bytes;
 * bare repositories under ``<WS>/remote/`` (fake "GitHub" remotes) are
-  compared as their ``for-each-ref`` listing only;
+  compared by exact ref name and object id, except ``refs/atlas-lock/migration``:
+  compare its target type and content, masking the lease expiry and random
+  reason token. Only the shared fixture's exact migration id gets the ULID
+  substitution above; the holder and plan digest stay literal;
 * derived index directories (``.atlas/indexes/<type>/``, ``.atlas-index/``)
   contain SQLite generations named by random ids; only the per-type
   directory's existence is compared;
@@ -116,6 +119,8 @@ TIMING_TEXT = re.compile(r"\b[0-9]+(?:\.[0-9]+)?\s?(?:ms|s)\b(?=[)\]., ]|$)", re
 ULID = re.compile(r"\b([0-7][0-9A-HJKMNP-TV-Z]{9})[0-9A-HJKMNP-TV-Z]{16}\b")
 # A migration plan's ``digest`` hashes the plan including its random ``migration_id``.
 PLAN_DIGEST = re.compile(r'("digest"\s*:\s*")sha256:[0-9a-f]{64}(")')
+LOCK_EXPIRY = re.compile(r'("expires_at"\s*:\s*")[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00(?=")')
+LOCK_REASON = re.compile(r'("reason"\s*:\s*"jdex )([0-9A-Z]+)( sha256:[0-9a-f]{64} )[0-9a-f]{32}(?=")')
 
 CONSUMER_URL = "https://github.com/example/consumer.git"
 STORE_URL = "https://github.com/example/store.git"
@@ -977,6 +982,33 @@ class Result:
     snapshot: dict[str, str]
 
 
+def _remote_refs(bare: Path, mid: str | None) -> str:
+    def normalise_reason(match: re.Match[str]) -> str:
+        # Both engines apply the same plan. Never mask a different id with the same time prefix.
+        reason_id = match[2]
+        if reason_id == mid:
+            reason_id = ULID.sub(r"\1<ULID>", reason_id)
+        return f"{match[1]}{reason_id}{match[3]}<TOKEN>"
+
+    listing = _git(bare, "--git-dir=.", "for-each-ref", "--format=%(refname) %(objectname) %(objecttype)")
+    refs = []
+    for line in listing.splitlines():
+        name, oid, kind = line.split(" ")
+        if name != "refs/atlas-lock/migration":
+            refs.append(f"{name} {oid}")
+            continue
+        target = oid
+        if kind == "blob":
+            # Unlike _git, preserve all bytes including trailing whitespace.
+            data = subprocess.check_output(["git", "--git-dir=.", "cat-file", "blob", oid], cwd=bare, env=run_env(bare), timeout=120)
+            text, expiries = LOCK_EXPIRY.subn(r"\1<EXPIRES_AT>", data.decode("utf-8", "surrogateescape"))
+            text, reasons = LOCK_REASON.subn(normalise_reason, text)
+            if expiries == reasons == 1:
+                target = repr(text)
+        refs.append(f"{name} {kind} {target}")
+    return "\n".join(refs)
+
+
 class Workspace:
     """One temp base per test run: ``ws/`` (the live tree) and ``cache/<setup>`` (pristine copies)."""
 
@@ -1019,14 +1051,13 @@ class Workspace:
         text = TIMING_KEYS.sub(r"\1<TIME>", text)
         return TIMING_TEXT.sub("<TIME>", text)
 
-    def snapshot(self) -> dict[str, str]:
+    def snapshot(self, mid: str | None = None) -> dict[str, str]:
         snap = er.snapshot_tree(self.ws, normalise=self.normalise, git_detail="full")
         snap = {ULID.sub(r"\1<ULID>", k): v for k, v in snap.items() if not k.startswith("remote/")}
         remote = self.ws / "remote"
         if remote.is_dir():
             for bare in sorted(remote.iterdir()):
-                refs = er._git(bare, "for-each-ref", "--format=%(refname) %(objectname)")
-                snap[f"remote/{bare.name}#refs"] = refs
+                snap[f"remote/{bare.name}#refs"] = _remote_refs(bare, mid)
         return snap
 
     def run(self, case: Case, cmd: list[str]) -> Result:
@@ -1051,7 +1082,7 @@ class Workspace:
         )
         out = proc.stdout.decode("utf-8", "replace")
         err = proc.stderr.decode("utf-8", "replace")
-        return Result(proc.returncode, self.normalise(out), self.normalise(err), self.snapshot() if case.fs else {})
+        return Result(proc.returncode, self.normalise(out), self.normalise(err), self.snapshot(subst.get("mid")) if case.fs else {})
 
     def python(self, case: Case) -> Result:
         return self.run(case, [sys.executable, str(ATLAS)])
@@ -1109,6 +1140,35 @@ def compare(case: Case, py: Result, rs: Result) -> list[str]:
                 + json.dumps({k: d[k] for k in ("only_python", "only_rust", "content_differs", "truncated")}, indent=2)
             )
     return problems
+
+
+class RemoteSnapshot(unittest.TestCase):
+    def test_only_migration_lease_and_token_may_differ(self) -> None:
+        workspace = Workspace()
+        self.addCleanup(workspace.close)
+        bare = _bare(workspace.ws, "store.git")
+        mid = "01MA9E9N80" + "A" * 16
+        digest = "sha256:" + "b" * 64
+        lock = "refs/atlas-lock/migration"
+
+        def snapshot(content: str, ref: str = lock, kind: str = "blob") -> str:
+            path = workspace.ws / "blob"
+            _write(path, content)
+            oid = _git(bare, "hash-object", "-w", "-t", kind, str(path))
+            _git(bare, "update-ref", ref, oid)
+            return workspace.snapshot(mid)["remote/store.git#refs"]
+
+        blob = json.dumps({"holder": "steward", "expires_at": FIXED_GIT_DATE, "reason": f"jdex {mid} {digest} {'c' * 32}"})
+        changed = blob.replace("10:00:00", "10:00:01").replace("c" * 32, "d" * 32)
+        expected = snapshot(blob)
+        self.assertEqual(expected, snapshot(changed))
+        for before, after in (("steward", "other"), (mid, mid[:-1] + "B"), (digest, digest[:-1] + "a"), ("c" * 32, "<TOKEN>")):
+            with self.subTest(field=before):
+                self.assertNotEqual(expected, snapshot(blob.replace(before, after)))
+        self.assertNotEqual(expected, snapshot(blob + "\n"))
+        self.assertNotEqual(snapshot(""), snapshot("", kind="tree"))
+        other = "refs/atlas-lock/other"
+        self.assertNotEqual(snapshot(blob, other), snapshot(changed, other))
 
 
 class ClickCompatibility(unittest.TestCase):
