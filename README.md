@@ -45,11 +45,11 @@ atlas --version
 
 # 3. Create a shared store on this repository's atlas branch
 atlas store init --json
-store="$(atlas resolve github.com/example-org/example-project)" && test -n "$store"   # replace with the "id" printed above
+store="$(atlas resolve github.com/example-org/example-project)"   # replace with the "id" printed above
 
-# 4. Gate it, then search it (stop if $store is empty: --root "" means the current directory)
-atlas compile --root "$store"                      # 0 green · 1 actionable warnings · 2 critical
-atlas recall run "release gates" --root "$store"   # grep by default; add --engine bm25 for FTS5 ranking
+# 4. Gate it, then search it ("${store:?}" refuses to run a command if the store was not resolved)
+atlas compile --root "${store:?}"                      # 0 green · 1 actionable warnings · 2 critical
+atlas recall run "release gates" --root "${store:?}"   # grep by default; add --engine bm25 for FTS5 ranking
 ```
 
 - `.agents/skills/atlas` is where the `agent-skills` target puts the skill; point `ATLAS_SKILL` at your target's skill folder if it differs. Both definitions last for the current shell.
