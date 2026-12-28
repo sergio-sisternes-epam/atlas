@@ -1548,6 +1548,18 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(self.engine_calls(), [])
         self.assertTrue((config / "atlas" / "auth.json").is_file())
 
+    def test_parallel_relative_bin_override_starts_from_the_isolated_copy(self) -> None:
+        user = self.store()
+        relative = os.path.relpath(self.fake, user)
+        self.assertTrue(relative.startswith(".."), relative)
+        proc = self.atlas("validate", "--json", cwd=user, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=relative)
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        self.assertEqual(rep["rust"]["binary"], str(self.fake))
+        call = self.engine_calls()[0]
+        self.assertNotEqual(Path(call["cwd"]), user)
+        self.assertFalse((user / "RUST_WAS_HERE").exists())
+
     def test_isolation_repoints_internal_links_and_refuses_escaping_ones(self) -> None:
         user = self.store()
         (user / "real").mkdir()

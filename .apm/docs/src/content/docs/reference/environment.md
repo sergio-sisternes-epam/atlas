@@ -44,7 +44,7 @@ Reading a capture whose receipt says `restricted` needs a grant for your effecti
 |---|---|---|
 | `ATLAS_CLI_ENGINE` | unset (`python`) | `python`, `rust` or `parallel`, case-insensitive. Wins over `ATLAS_EXPERIMENTAL_RUST`. Any other value exits `2`. |
 | `ATLAS_EXPERIMENTAL_RUST` | unset | Shorthand selector, read only when `ATLAS_CLI_ENGINE` is unset: `1`, `true`, `yes`, `on` or `rust` select `rust`; `parallel` selects `parallel`; `0`, `false`, `no`, `off` or `python` select Python. Any other value exits `2`. |
-| `ATLAS_RUST_BIN` | unset | Explicit path to the `atlas-rs` binary. An invalid override never falls back to another binary. |
+| `ATLAS_RUST_BIN` | unset | Explicit path to the `atlas-rs` binary (a relative path is resolved against the current directory). An invalid override never falls back to another binary. |
 | `ATLAS_PARALLEL_DIFF_LOG` | unset | In `parallel` mode, append each parity report as one JSON line to this file instead of writing it to stderr. |
 
 Without an override, the launcher tries `rust/target/release/atlas-rs`,

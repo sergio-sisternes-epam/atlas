@@ -37,7 +37,7 @@ environment. With neither selector set, they run the Python CLI as before.
 | --- | --- | --- |
 | `ATLAS_CLI_ENGINE` | `python` (default), `rust`, `parallel` | Engine to run. Wins over `ATLAS_EXPERIMENTAL_RUST`. |
 | `ATLAS_EXPERIMENTAL_RUST` | `1`/`true`/`rust`, `parallel`, `0`/`python` | Shorthand selector. |
-| `ATLAS_RUST_BIN` | path | Explicit binary to use. An invalid override never falls back to another binary. |
+| `ATLAS_RUST_BIN` | path | Explicit binary to use (relative paths resolve against the current directory). An invalid override never falls back to another binary. |
 | `ATLAS_PARALLEL_DIFF_LOG` | path | In `parallel` mode, append parity reports here as JSON Lines instead of writing them to stderr. |
 
 Without an override, the launcher checks the local release build, local debug

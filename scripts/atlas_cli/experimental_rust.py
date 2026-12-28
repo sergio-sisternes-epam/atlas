@@ -161,7 +161,8 @@ def resolve_binary(environ: Mapping[str, str] | None = None, repo: Path = REPO_R
     env = os.environ if environ is None else environ
     override = env.get(BIN_ENV, "").strip()
     if override:
-        binary = Path(override).expanduser()
+        # Absolute: an isolated parallel run starts the binary from another working directory.
+        binary = Path(os.path.abspath(Path(override).expanduser()))
         return binary if _is_executable(binary) else None
     exe = native_binary_name()
     target = repo / "rust" / "target"
