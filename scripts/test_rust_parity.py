@@ -236,6 +236,22 @@ def setup_mini(ws: Path) -> dict[str, str]:
     return {}
 
 
+def setup_newlines(ws: Path) -> dict[str, str]:
+    """mini-atlas with CRLF and CR-only pages (and a CR-only index), as Windows and classic Mac editors save them."""
+    store = ws / "store"
+    _copy_fixture("mini-atlas", store)
+    for rel, newline in (("decisions/naming.md", "\r\n"), ("decisions/mesh-access.md", "\r"), ("decisions/index.md", "\r")):
+        path = store / rel
+        path.write_bytes(path.read_bytes().replace(b"\n", newline.encode()))
+    return {}
+
+
+def setup_newlines_staged(ws: Path) -> dict[str, str]:
+    setup_newlines(ws)
+    _write(ws / "store" / "staging" / "crlf.md", "---\r\ntype: decision\r\ntitle: CRLF\r\n---\r\n\r\nPromoted body.\r\n")
+    return {}
+
+
 def setup_search_nav(ws: Path) -> dict[str, str]:
     _copy_fixture("search-nav-atlas", ws / "store")
     return {}
@@ -545,6 +561,8 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "empty": setup_empty,
     "mini": setup_mini,
     "search-nav": setup_search_nav,
+    "newlines": setup_newlines,
+    "newlines-staged": setup_newlines_staged,
     "mesh": setup_mesh,
     "mesh-default": setup_mesh_default,
     "mesh-default-git": setup_mesh_default_git,
@@ -652,7 +670,7 @@ INIT = [
 ]
 
 VALIDATE: list[Case] = []
-for _setup in ("mini", "search-nav", "init1", "init2", "raw", "jdex"):
+for _setup in ("mini", "search-nav", "init1", "init2", "raw", "jdex", "newlines"):
     VALIDATE += [
         C(f"validate-{_setup}-dry-json", "validate", "--root", S, "--dry-run", "--json", setup=_setup),
         C(f"validate-{_setup}-text", "validate", "--root", S, setup=_setup),
@@ -745,6 +763,8 @@ RECALL = [
     C("recall-grep-mini-json", "recall", "run", "naming", "--root", S, "--engine", "grep", "--json", setup="mini"),
     C("recall-grep-mini-text", "recall", "run", "naming", "--root", S, "--engine", "grep", setup="mini"),
     C("recall-bm25-mini-json", "recall", "run", "naming", "--root", S, "--engine", "bm25", "--json", setup="mini"),
+    C("recall-grep-newlines-json", "recall", "run", "successor", "--root", S, "--engine", "grep", "--json", setup="newlines"),
+    C("recall-bm25-newlines-json", "recall", "run", "mesh", "--root", S, "--engine", "bm25", "--json", setup="newlines"),
     C("recall-bm25-search-nav-text", "recall", "run", "autogenesis", "--root", S, "--engine", "bm25", setup="search-nav"),
     C("recall-grep-search-nav-exits", "recall", "run", "work", "--root", S, "--include-exits", "--include-archived", "--json", setup="search-nav"),
     C("recall-mesh-scope-json", "recall", "run", "incident", "--root", "{ws}/mesh/stores/ops", "--scope", "mesh", "--json", setup="mesh"),
@@ -896,6 +916,7 @@ MIGRATE = [
     C("promote-decision", "promote", "secret.md", "--to", "decisions/secret.md", "--type", "decision", "--root", S, "--json", setup="search-nav"),
     C("promote-text", "promote", "staging/secret.md", "--to", "experiences/secret.md", "--root", S, setup="search-nav"),
     C("promote-missing", "promote", "nope.md", "--to", "decisions/x.md", "--root", S, "--json", setup="search-nav"),
+    C("newlines-promote-cr-index", "promote", "crlf.md", "--to", "decisions/crlf.md", "--root", S, "--json", setup="newlines-staged"),
     C("memory-migrate-assess-mini", "memory-migrate", "--root", S, "--operation", "assess", "--json", setup="mini"),
     C("memory-migrate-assess-text", "memory-migrate", "--root", S, "--operation", "assess", setup="search-nav"),
     C("memory-migrate-inventory", "memory-migrate", "--root", S, "--operation", "inventory", "--json", setup="mini"),

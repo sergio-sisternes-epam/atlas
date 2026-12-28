@@ -74,10 +74,19 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// `path.read_text(encoding="utf-8", errors="replace")`.
+/// `path.read_text(encoding="utf-8", errors="replace")`, universal newlines included.
 pub fn read_text_lossy(p: &Path) -> std::io::Result<String> {
     let b = std::fs::read(p)?;
-    Ok(String::from_utf8_lossy(&b).into_owned())
+    Ok(universal_newlines(String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// Python's text-mode reading: `\r\n` and a lone `\r` both become `\n`.
+pub fn universal_newlines(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
 }
 
 /// Write to a sibling temp file then rename over `path` (`os.replace`).
@@ -198,6 +207,12 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&first).unwrap();
+    }
+
+    #[test]
+    fn universal_newlines_matches_python_text_mode() {
+        assert_eq!(universal_newlines("a\r\nb\rc\r\r\nd\n\re".into()), "a\nb\nc\n\nd\n\ne");
+        assert_eq!(universal_newlines("plain\n".into()), "plain\n");
     }
 
     #[test]
