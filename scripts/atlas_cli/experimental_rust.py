@@ -562,14 +562,23 @@ def _check_gitdirs(source: Path, copy: Path, env: Mapping[str, str] | None = Non
             continue
         if "HEAD" in filenames and "commondir" in filenames:
             gitdirs.append(Path(dirpath))
+        # Match snapshot_tree at the parent: os.walk lists a directory symlink
+        # here but never descends into it to see HEAD.
+        if ".git" in dirnames:
+            gitdirs.append(Path(dirpath, ".git"))
         if ".git" not in filenames:
             continue
-        line = (Path(dirpath) / ".git").read_text(encoding="utf-8", errors="replace").strip()
-        gitdir = Path(dirpath, line[len("gitdir:"):].strip()) if line.startswith("gitdir:") else None
-        if gitdir is None or not _within(Path(os.path.abspath(gitdir)), copy):
+        # Git strips CR/LF only; spaces and non-UTF-8 bytes can be part of the path.
+        line = Path(dirpath, ".git").read_bytes().rstrip(b"\r\n")
+        if not line.startswith(b"gitdir: "):
+            raise NotIsolatable("cannot read the copied .git file")
+        target = os.fsdecode(line.removeprefix(b"gitdir: "))
+        gitdir = Path(os.path.realpath(os.path.join(dirpath, target)))
+        if not _within(gitdir, copy):
             raise NotIsolatable("git directory outside the isolation root (linked worktree or external submodule)")
-        if os.path.isdir(gitdir):
-            gitdirs.append(Path(os.path.abspath(gitdir)))
+        if not gitdir.is_dir():
+            raise NotIsolatable("git directory missing from the copy")
+        gitdirs.append(gitdir)
     gitdirs = list(dict.fromkeys(gitdirs))
     for gitdir in gitdirs:
         _contain_commondir(gitdir, source, copy)
