@@ -2922,7 +2922,9 @@ class ExperimentalLauncher(unittest.TestCase):
         return proc, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
     def test_parallel_never_reads_excluded_or_invalid_mesh_roots(self) -> None:
-        parallel = {"ATLAS_CLI_ENGINE": "parallel", "ATLAS_RUST_BIN": str(self.fake)}
+        temp = self.tmp / "launcher-tmp"
+        temp.mkdir()
+        parallel = {"ATLAS_CLI_ENGINE": "parallel", "ATLAS_RUST_BIN": str(self.fake), "TMPDIR": str(temp)}
         user, env = self.tmp / "user", self.git_env()
         finance_id = "example.invalid/larkspur/finance-atlas"
 
@@ -2942,17 +2944,17 @@ class ExperimentalLauncher(unittest.TestCase):
 
         def excluded() -> tuple[tuple[str, ...], list[Path], str]:
             proj = self.mesh_project(user / "excluded")
-            return mesh_recall(proj), [proj / "stores" / "finance"], f"excluded mesh member {finance_id}"
+            return mesh_recall(proj), [proj / "stores" / "finance"], f"excluded mesh member {finance_id} is in the copied tree"
 
         def store_scope() -> tuple[tuple[str, ...], list[Path], str]:
             # Store-scope recall of a member also copies (and so would read) the whole project.
             proj = self.mesh_project(user / "store-scope")
             args = ("recall", "run", "vendor", "--root", str(proj / "stores" / "platform"), "--json")
-            return args, [proj / "stores" / "finance"], f"excluded mesh member {finance_id}"
+            return args, [proj / "stores" / "finance"], f"excluded mesh member {finance_id} is in the copied tree"
 
         def invalid_id() -> tuple[tuple[str, ...], list[Path], str]:
             proj = self.mesh_project(user / "invalid-id", lambda stores: finance(stores).update(id="[::1]/acme/finance", mesh_member=True))
-            return mesh_recall(proj), [proj / "stores" / "finance"], "invalid mesh member [::1]/acme/finance"
+            return mesh_recall(proj), [proj / "stores" / "finance"], "invalid mesh member [::1]/acme/finance is in the copied tree"
 
         def outside_project() -> tuple[tuple[str, ...], list[Path], str]:
             # The enclosing git work tree is copied, and with it a row root outside the project.
@@ -2960,13 +2962,13 @@ class ExperimentalLauncher(unittest.TestCase):
             proj = self.mesh_project(repo / "proj", lambda stores: (included(stores), finance(stores).update(path="../finance")))
             (proj / "stores" / "finance").rename(repo / "finance")
             subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
-            return mesh_recall(proj), [repo / "finance"], f"invalid mesh member {finance_id}"
+            return mesh_recall(proj), [repo / "finance"], f"invalid mesh member {finance_id} is in the copied tree"
 
         def symlinked_root() -> tuple[tuple[str, ...], list[Path], str]:
             proj = self.mesh_project(user / "symlinked", included)
             (proj / "stores" / "finance").rename(proj / "finance-data")
             (proj / "stores" / "finance").symlink_to("../finance-data", target_is_directory=True)
-            return mesh_recall(proj), [proj / "stores" / "finance", proj / "finance-data"], f"invalid mesh member {finance_id}"
+            return mesh_recall(proj), [proj / "stores" / "finance", proj / "finance-data"], f"invalid mesh member {finance_id} is in the copied tree"
 
         def nested_project() -> tuple[tuple[str, ...], list[Path], str]:
             # Another mesh project in the same git work tree: its listing is checked before the walk enters it.
@@ -2974,14 +2976,36 @@ class ExperimentalLauncher(unittest.TestCase):
             proj = self.mesh_project(repo / "a", lambda stores: stores.remove(finance(stores)))
             other = self.mesh_project(repo / "b")
             subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
-            return mesh_recall(proj), [other / "stores" / "finance"], f"excluded mesh member {finance_id}"
+            return mesh_recall(proj), [other / "stores" / "finance"], f"excluded mesh member {finance_id} is in the copied tree"
+
+        def linked(where: Path, target: str) -> tuple[tuple[str, ...], list[Path], str]:
+            # A root outside the copied tree, reached by a link in it through a second link: never resolved into.
+            proj = self.mesh_project(where / "proj", lambda stores: finance(stores).update(path=str(where / "finance")))
+            (proj / "stores" / "finance").rename(where / "finance")
+            (where / "hop").symlink_to(where / "finance", target_is_directory=True)
+            (proj / "budgets").symlink_to(target.format(where=where), target_is_directory=True)
+            return mesh_recall(proj), [where / "finance"], f"symbolic link budgets leads into excluded mesh member {finance_id}"
+
+        def absolute_link_into_root() -> tuple[tuple[str, ...], list[Path], str]:
+            return linked(user / "absolute", "{where}/hop/budgets")
+
+        def relative_link_into_root() -> tuple[tuple[str, ...], list[Path], str]:
+            return linked(user / "relative", "../hop/budgets")
+
+        def copy_relative_link_into_root() -> tuple[tuple[str, ...], list[Path], str]:
+            # A relative link resolves from the copy (<TMPDIR>/atlas-parity-*/tree/proj) too: this one misses the root live, not there.
+            proj = self.mesh_project(user / "copied" / "proj", lambda stores: finance(stores).update(path=str(temp / "finance")))
+            (proj / "stores" / "finance").rename(temp / "finance")
+            (proj / "budgets").symlink_to("../../../finance/budgets", target_is_directory=True)
+            return mesh_recall(proj), [temp / "finance"], f"symbolic link budgets leads into excluded mesh member {finance_id}"
 
         def output_directory() -> tuple[tuple[str, ...], list[Path], str]:
             proj = self.mesh_project(user / "output")
             args = ("graph", "export", "--root", str(self.store()), "--format", "json", "--out", str(proj), "--json")
-            return args, [proj / "stores" / "finance"], f"--out: excluded mesh member {finance_id}"
+            return args, [proj / "stores" / "finance"], f"--out: excluded mesh member {finance_id} is in the copied tree"
 
-        for scenario in (excluded, store_scope, invalid_id, outside_project, symlinked_root, nested_project, output_directory):
+        for scenario in (excluded, store_scope, invalid_id, outside_project, symlinked_root, nested_project,
+                         absolute_link_into_root, relative_link_into_root, copy_relative_link_into_root, output_directory):
             with self.subTest(scenario=scenario.__name__):
                 args, roots, reason = scenario()
                 self.log.unlink(missing_ok=True)
@@ -2990,7 +3014,7 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual(seen, [])
                 rep = self.report(proc.stderr)
                 self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
-                self.assertIn(f"{reason} is in the copied tree, and nothing in its root may be read", rep["reason"])
+                self.assertIn(f"{reason}, and nothing in its root may be read", rep["reason"])
                 self.assertEqual(self.engine_calls(), [])
                 if scenario is excluded:
                     # Python's own result reports the closed member without reading it.

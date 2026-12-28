@@ -76,7 +76,7 @@ Local builds and explicit overrides are not version-checked.
   `--out` or `--staging` directory get the same checks), and so do commands
   whose copied tree (store, project or output directory) would hold the root
   of an excluded (`mesh_member: false`) or invalid mesh row, which mesh scope
-  never reads;
+  never reads, or a symbolic link into one;
   the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 

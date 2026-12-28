@@ -76,7 +76,8 @@ classified:
   output; or a tree to copy (the isolation root, an output directory) that
   holds or lies in the root of an excluded (``mesh_member: false``) or
   invalid row of an ``atlas-mesh.json`` at or above the target, or of one
-  met in the tree before the walk enters it: mesh scope never stats, opens
+  met in the tree before the walk enters it, or that has a symbolic link
+  whose resolution would enter such a root: mesh scope never stats, opens
   or lists anything in such a root, and the size check, copy and snapshots
   would) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``. Git
@@ -103,7 +104,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import __version__
 from .rust_binary import BINARY_NAME, cache_dir, native_binary_name
@@ -453,25 +454,57 @@ def isolation_root(target: Path) -> Path | None:
     return root
 
 
-def _tree_size(root: Path) -> tuple[int, int] | None:
+# ``(atlas id, status, root)`` of an excluded or invalid mesh row (:func:`_closed_mesh_roots`).
+ClosedRoot = tuple[str, str, Path]
+
+
+def _scan(root: Path) -> Iterator[tuple[Path, list[os.DirEntry[str]]]]:
+    """Each directory under ``root`` with its entries, entered after the caller has seen them.
+
+    Unlike :func:`os.walk`, it never stats through a symbolic link (not even
+    to classify one); an unreadable directory is skipped, as there.
+    """
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        yield directory, entries
+        pending += [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+
+def _tree_size(root: Path, closed: list[ClosedRoot]) -> tuple[int, int] | None:
     """Entries and bytes under ``root`` (``None`` past the copy budget); the first walk of a tree to be copied.
 
-    A directory holding ``atlas-mesh.json`` is checked
-    (:func:`_check_closed_mesh_roots`) before the walk enters it.
+    The walk never follows a symbolic link. A directory holding
+    ``atlas-mesh.json`` is checked (:func:`_check_closed_mesh_roots`) before
+    the walk enters it, adding its closed roots to ``closed``. Once the walk
+    is done, if there are any, a link whose resolution would enter one is
+    refused (:func:`_check_link`) before the copy and the snapshots follow it.
     """
     files = 0
     size = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        if MESH_LISTING in filenames or MESH_LISTING in dirnames:
-            _check_closed_mesh_roots(Path(dirpath), (root,))
-        files += len(filenames) + len(dirnames)
-        for name in filenames:
+    links: list[Path] = []
+    for directory, entries in _scan(root):
+        if any(entry.name == MESH_LISTING for entry in entries):
+            _check_closed_mesh_roots(directory, (root,), closed)
+        files += len(entries)
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.is_symlink():
+                links.append(Path(entry.path))
             try:
-                size += os.lstat(os.path.join(dirpath, name)).st_size
+                size += entry.stat(follow_symlinks=False).st_size
             except OSError:
                 pass
         if files > MAX_COPY_FILES or size > MAX_COPY_BYTES:
             return None
+    for link in links if closed else ():
+        _check_link(link, root, closed)
     return files, size
 
 
@@ -516,14 +549,61 @@ def _closed_mesh_roots(directory: Path) -> list[tuple[str, str, Path]]:
     ]
 
 
-def _check_closed_mesh_roots(directory: Path, trees: Sequence[Path]) -> None:
-    """Refuse when a closed root (:func:`_closed_mesh_roots`) of ``directory``'s listing holds, or lies in, one of ``trees``."""
+def _check_closed_mesh_roots(directory: Path, trees: Sequence[Path], closed: list[ClosedRoot]) -> None:
+    """Refuse when a closed root (:func:`_closed_mesh_roots`) of ``directory``'s listing holds, or lies in, one of ``trees``; collect the others in ``closed``."""
     for atlas_id, status, root in _closed_mesh_roots(directory):
         if any(_within(root, tree) or _within(tree, root) for tree in trees):
             raise NotIsolatable(f"{status} mesh member {atlas_id} is in the copied tree, and nothing in its root may be read")
+        closed.append((atlas_id, status, root))
 
 
-def _check_mesh_privacy(tree: Path, start: Path) -> None:
+def _check_link(link: Path, tree: Path, closed: Sequence[ClosedRoot]) -> None:
+    """Refuse a symbolic link whose resolution would enter a closed root, deciding without touching anything in one.
+
+    Resolves as :func:`os.path.realpath` does, one component at a time
+    (``lstat`` and ``readlink`` per component, ``..`` after the links before
+    it), and stops before any component in a closed root. Past 40 links (a
+    loop, or a chain the kernel would not follow either) it refuses too.
+    """
+
+    def entered(path: Path) -> ClosedRoot | None:
+        return next((c for c in closed if _within(path, c[2])), None)
+
+    name = link.relative_to(tree).as_posix()
+    current = Path(os.path.realpath(link.parent))
+    pending = [os.readlink(link)]
+    hops = 0
+    while pending:
+        target = Path(pending.pop())
+        parts = list(target.parts)
+        if target.is_absolute():
+            current = Path(parts.pop(0))
+        for i, part in enumerate(parts):
+            if part == "..":
+                current = current.parent
+                continue
+            if part in ("", "."):
+                continue
+            step = current / part
+            hit = entered(step)
+            if hit is not None:
+                raise NotIsolatable(f"symbolic link {name} leads into {hit[1]} mesh member {hit[0]}, and nothing in its root may be read")
+            if os.path.islink(step):
+                hops += 1
+                if hops > 40:
+                    raise NotIsolatable(f"symbolic link {name} does not resolve within 40 links, so it may lead into a closed mesh member")
+                try:
+                    hop = os.readlink(step)
+                except OSError:
+                    return  # gone since the walk; the copy keeps what is there
+                if i + 1 < len(parts):
+                    pending.append(os.path.join(*parts[i + 1:]))
+                pending.append(hop)
+                break
+            current = step
+
+
+def _check_mesh_privacy(tree: Path, start: Path) -> list[ClosedRoot]:
     """Refuse to copy ``tree`` when it holds, or lies in, the root of an excluded or invalid mesh row.
 
     Mesh scope never stats, opens or lists anything in such a root
@@ -532,13 +612,16 @@ def _check_mesh_privacy(tree: Path, start: Path) -> None:
     discovery could read for ``start`` (in ``start`` and each ancestor,
     spelled as given and resolved) names its closed roots, outermost first,
     so a closed root around ``start`` refuses before any listing inside it is
-    read. Listings inside ``tree`` are checked by :func:`_tree_size`, the
-    first walk, before it enters their directories.
+    read. Returns the closed roots outside ``tree``, for :func:`_tree_size`,
+    the first walk, which also checks listings inside ``tree`` before it
+    enters their directories, and links that lead out of it.
     """
+    closed: list[ClosedRoot] = []
     trees = list(dict.fromkeys((tree, Path(os.path.realpath(tree)))))
     spellings = (Path(os.path.abspath(start)), Path(os.path.realpath(start)))
     for directory in dict.fromkeys(d for s in spellings for d in reversed((s, *s.parents))):
-        _check_closed_mesh_roots(directory, trees)
+        _check_closed_mesh_roots(directory, trees, closed)
+    return closed
 
 
 @dataclass
@@ -962,16 +1045,18 @@ def _copy_tree(src: Path, dst: Path) -> None:
             raise NotIsolatable(f"hard link {rel} has links outside the copied tree")
 
 
-def _contain_links(sources: Sequence[Path], copy: Path) -> None:
+def _contain_links(sources: Sequence[Path], copy: Path, closed: Sequence[ClosedRoot]) -> None:
     """Re-point absolute links into the copied tree at the copy; refuse links that still leave it.
 
     ``shutil.copytree(symlinks=True)`` keeps link targets verbatim, so an
     absolute link (or a relative one that climbs out) would let the Rust run
     write the live tree. ``sources`` are the spellings of the copied root.
+    A relative link resolves from the copy's place, not the live tree's, so
+    each is checked again against the ``closed`` mesh roots
+    (:func:`_check_link`) before it is resolved; nothing walks the copy
+    through a link before that.
     """
-    links = []
-    for dirpath, dirnames, filenames in os.walk(copy):
-        links += [Path(dirpath, name) for name in (*dirnames, *filenames) if os.path.islink(os.path.join(dirpath, name))]
+    links = [Path(entry.path) for _, entries in _scan(copy) for entry in entries if entry.is_symlink()]
     for link in links:
         target = os.readlink(link)
         if not os.path.isabs(target):
@@ -984,6 +1069,8 @@ def _contain_links(sources: Sequence[Path], copy: Path) -> None:
                 os.symlink(copy / lexical.relative_to(source), link, target_is_directory=is_dir)
                 break
     for link in links:
+        if closed:
+            _check_link(link, copy, closed)
         if not _within(Path(os.path.realpath(link)), copy):
             raise NotIsolatable(f"symbolic link {link.relative_to(copy).as_posix()} leads outside the isolation root")
 
@@ -1232,13 +1319,13 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             root = isolation_root(Path(os.path.abspath(target)))
             if root is None:
                 raise NotIsolatable("no isolation root")
-            _check_mesh_privacy(root, Path(os.path.abspath(target)))
-            if _tree_size(root) is None:
+            closed = _check_mesh_privacy(root, Path(os.path.abspath(target)))
+            if _tree_size(root, closed) is None:
                 raise NotIsolatable("tree too large to copy")
             source = root
             copy = workdir / "tree" / root.name
             _copy_tree(root, copy)
-            _contain_links([source], copy)
+            _contain_links([source], copy, closed)
             gitdirs = _check_gitdirs(source, copy, env)
             if env is not None:
                 rust_env = contain_user_env(contain_git_env(env, source, copy), source, copy, workdir)
@@ -1304,8 +1391,8 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             rust_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 # Even a new output is snapshotted once the Python run has written it.
-                _check_mesh_privacy(py_path, py_path)
-                size = _tree_size(py_path) if py_path.is_dir() else (0, 0)
+                closed = _check_mesh_privacy(py_path, py_path)
+                size = _tree_size(py_path, closed) if py_path.is_dir() else (0, 0)
             except NotIsolatable as e:
                 raise NotIsolatable(f"--{dest}: {e}") from e
             if py_path.exists():
@@ -1313,7 +1400,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                     if size is None:
                         raise NotIsolatable(f"--{dest} too large to copy")
                     _copy_tree(py_path, rust_path)
-                    _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path)
+                    _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path, closed)
                     _check_output_repositories(dest, Path(os.path.realpath(py_path)), rust_path, env)
                 else:
                     shutil.copy2(py_path, rust_path)
