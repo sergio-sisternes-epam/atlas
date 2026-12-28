@@ -1548,6 +1548,18 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(self.engine_calls(), [])
         self.assertTrue((config / "atlas" / "auth.json").is_file())
 
+    def test_graph_neighbours_nanograph_driver_runs_rust_on_a_copy(self) -> None:
+        base = ("graph", "neighbours", "decisions/naming")
+        kinds = {extra: er.parse_invocation([*base, *extra]).kind for extra in ((), ("--driver", "native"), ("--driver", "nanograph"), ("--driver=nanograph",))}
+        self.assertEqual(kinds, {(): er.READ_ONLY, ("--driver", "native"): er.READ_ONLY, ("--driver", "nanograph"): er.MUTATING, ("--driver=nanograph",): er.MUTATING})
+        user = self.store()
+        proc = self.atlas(*base, "--root", str(user), "--driver", "nanograph", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual((rep["classification"], rep["mode"]), (er.MUTATING, "isolated"), rep)
+        args = self.engine_calls()[0]["args"]
+        self.assertNotEqual(Path(args[args.index("--root") + 1]), user)
+        self.assertFalse((user / "RUST_WAS_HERE").exists())
+
     def test_parallel_relative_bin_override_starts_from_the_isolated_copy(self) -> None:
         user = self.store()
         relative = os.path.relpath(self.fake, user)

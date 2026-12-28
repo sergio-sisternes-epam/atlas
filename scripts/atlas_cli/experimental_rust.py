@@ -299,6 +299,8 @@ def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
         return MUTATING, "may build and publish the project-owned recall index"
     if command == "graph export":
         return MUTATING, "writes --out"
+    if command == "graph neighbours" and p.get("driver") == "nanograph":
+        return MUTATING, "--driver nanograph may build and publish the nanograph index"
     if command == "mv":
         return (READ_ONLY, "--dry-run") if p.get("dry_run") else (MUTATING, "moves pages and commits")
     if command == "jdex archive":
