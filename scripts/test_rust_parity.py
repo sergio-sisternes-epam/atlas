@@ -2527,6 +2527,11 @@ class ExperimentalLauncher(unittest.TestCase):
         user, _, env = self.ssh_store("store-mv")
         with self.assertRaisesRegex(er.NotIsolatable, r"custom SSH command \(GIT_SSH_COMMAND\) could run from the copy"):
             isolate(user, {**env, "GIT_SSH_COMMAND": wrapper}, command="mv")
+        # A dry run redirects the plan, but reads Git objects from the original store.
+        git_config(env, "-C", str(user), "config", key, wrapper)
+        argv = ["jdex", "migrate", "--dry-run", "--root", str(user), "--out", str(self.tmp / "plans")]
+        with self.assertRaisesRegex(er.NotIsolatable, r"custom SSH command \(core.sshCommand\)"):
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env).workdir)
 
     def test_parallel_mount_runs_a_custom_ssh_command_from_the_live_tree_only(self) -> None:
         found = binary()
@@ -2545,7 +2550,7 @@ class ExperimentalLauncher(unittest.TestCase):
         # An SSH command that records where it runs and serves ``example/store.git`` locally (no network).
         log, wrapper = self.tmp / "ssh.log", self.tmp / "wrapper" / "ssh"
         wrapper.parent.mkdir()
-        wrapper.write_text(f"#!/bin/sh\npwd >> '{log}'\nfor last; do :; done\ncd '{served}' || exit 1\neval \"exec git ${{last#git-}}\"\n", encoding="utf-8")
+        wrapper.write_text(f"#!/bin/sh\npwd >> '{log}'\nexec git upload-pack '{bare}'\n", encoding="utf-8")
         wrapper.chmod(0o755)
         user_config = self.tmp / "ssh.gitconfig"
         subprocess.run(["git", "config", "-f", str(user_config), "core.sshCommand", str(wrapper)], check=True, env=env)

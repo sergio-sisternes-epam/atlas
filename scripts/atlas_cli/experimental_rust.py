@@ -1078,8 +1078,13 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
         source = copy = cwd
         rust_env = None if env is None else dict(env)
         rewritten: list[tuple[Path, bytes, bytes]] = []
-        if not out_only:
-            raw_target = p.get(target_dest)
+        raw_target = p.get(target_dest)
+        if out_only:
+            # Only the outputs move. Git reads in the shared store (notably
+            # HEAD:<path> in a JDex plan) can still lazy-fetch over SSH.
+            store = cwd / os.path.expanduser(raw_target) if raw_target else cwd
+            _check_ssh_command(copy, store if store.is_dir() else cwd, cwd, (), os.environ if env is None else env)
+        else:
             target = (cwd / raw_target) if raw_target else cwd
             root = isolation_root(Path(os.path.abspath(target)))
             if root is None:
