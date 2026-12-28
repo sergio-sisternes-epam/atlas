@@ -73,7 +73,9 @@ Local builds and explicit overrides are not version-checked.
   directory's absolute `commondir`, and `ATLAS_INDEX_ROOT` are rebased into
   the copy, and git repository discovery stops at the copy.
   Commands that push, write credentials (`auth login`/`status`/`logout`) or
-  call external services run Python only, and so do commands whose copy would
+  call external services run Python only, and so does
+  `jdex compliance --fleet` (its store checkouts under `--checkouts` are never
+  copied, so git would run in them for both engines), and so do commands whose copy would
   keep a symbolic link, hard link, git variable, `core.worktree`,
   `commondir`, `--into`, `structure.staging_dir` or `ATLAS_INDEX_ROOT`
   leading out of it, or a git content filter (`clean`/`smudge`/`process`,

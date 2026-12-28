@@ -301,15 +301,15 @@ impl Size {
         }
     }
 
-    fn of(v: &YVal) -> Size {
+    fn of(n: &Node) -> Size {
         let mut children = Size::default();
-        match v {
-            YVal::Seq(items) => items.iter().for_each(|i| children.add(Size::of(i))),
-            YVal::Map(pairs) => pairs.iter().for_each(|(k, v)| {
-                children.add(Size::of(k));
-                children.add(Size::of(v));
+        match n {
+            Node::Leaf(v) => return Size::node(v),
+            Node::Seq(items) => items.iter().for_each(|i| children.add(Size::of(i))),
+            Node::Map { pairs, .. } => pairs.iter().for_each(|p| {
+                children.add(Size::of(&p.key));
+                children.add(Size::of(&p.value));
             }),
-            _ => return Size::node(v),
         }
         children.wrapped()
     }
@@ -381,26 +381,90 @@ impl Special {
     }
 }
 
+/// A composed node as PyYAML's constructor sees it. A mapping keeps every
+/// pair `flatten_mapping` left in it (merged pairs first), each with the
+/// identity of its key node; aliases of one node share that identity.
+#[derive(Clone, Debug)]
+enum Node {
+    Leaf(YVal),
+    Seq(Vec<Node>),
+    Map {
+        pairs: Vec<Pair>,
+        /// Whether merge keys contributed: a dict built from it collapses repeated keys.
+        merged: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Pair {
+    id: usize,
+    key: Node,
+    value: Node,
+}
+
+impl Node {
+    fn leaf(&self) -> Option<&YVal> {
+        match self {
+            Node::Leaf(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// `construct_object`: a mapping built with merges collapses as a Python
+    /// dict does (first position, last value).
+    fn construct(self) -> YVal {
+        match self {
+            Node::Leaf(v) => v,
+            Node::Seq(items) => YVal::Seq(items.into_iter().map(Node::construct).collect()),
+            Node::Map { pairs, merged: false } => YVal::Map(
+                pairs
+                    .into_iter()
+                    .map(|p| (p.key.construct(), p.value.construct()))
+                    .collect(),
+            ),
+            Node::Map { pairs, merged: true } => {
+                let mut out: Vec<(YVal, YVal)> = Vec::with_capacity(pairs.len());
+                let mut index: HashMap<KeyId, usize> = HashMap::new();
+                for (position, p) in pairs.into_iter().enumerate() {
+                    let (k, v) = (p.key.construct(), p.value.construct());
+                    match index.entry(KeyId::of(&k, position)) {
+                        std::collections::hash_map::Entry::Occupied(e) => out[*e.get()].1 = v,
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(out.len());
+                            out.push((k, v));
+                        }
+                    }
+                }
+                YVal::Map(out)
+            }
+        }
+    }
+}
+
 struct Builder<'o> {
     opts: &'o LoadOpts,
-    /// Anchored values some alias refers to, with their size.
-    anchors: HashMap<usize, (YVal, Size, Option<Special>)>,
+    /// Anchored nodes some alias refers to, with their size, kind and identity.
+    anchors: HashMap<usize, (Node, Size, Option<Special>, usize)>,
     referenced: HashSet<usize>,
     budget: ExpansionBudget,
+    /// Identity of the next composed node.
+    next_id: usize,
 }
 
 struct MapFrame {
     anchor: usize,
-    items: Vec<(YVal, YVal)>,
-    pending: Option<YVal>,
-    pending_merge: bool,
-    /// Unexpanded merge operands, in source order.
-    merge: Vec<YVal>,
+    items: Vec<Pair>,
+    /// The key waiting for its value, with its identity.
+    pending: Option<(usize, Node)>,
+    /// The pending key is a merge key with this scalar value.
+    pending_merge: Option<String>,
+    /// Merge operands under their key's scalar value, in source order.
+    merge: Vec<(String, Node)>,
     size: Size,
 }
 
 enum Frame {
-    Seq(usize, Vec<YVal>, Size),
+    Seq(usize, Vec<Node>, Size),
     Map(MapFrame),
 }
 
@@ -408,28 +472,48 @@ fn merge_error(problem: &str) -> YamlError {
     YamlError(format!("while constructing a mapping\n{problem}"))
 }
 
-/// `flatten_mapping`: the pairs a merge key's value contributes. A list of
-/// mappings merges in reverse, so the first one listed wins.
-fn merge_pairs(v: YVal) -> Result<Vec<(YVal, YVal)>, YamlError> {
-    match v {
-        YVal::Map(pairs) => Ok(pairs),
-        YVal::Seq(items) => {
-            let mut groups = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    YVal::Map(pairs) => groups.push(pairs),
-                    YVal::Seq(_) => {
-                        return Err(merge_error("expected a mapping for merging, but found sequence"));
+/// `merge_items`: append an operand mapping's pairs, except those whose key
+/// node an earlier operand already contributed.
+fn merge_items(merged: &mut Vec<Pair>, seen: &mut HashSet<usize>, pairs: Vec<Pair>) {
+    merged.extend(pairs.into_iter().filter(|p| seen.insert(p.id)));
+}
+
+/// `flatten_mapping` (PyYAML 6.0.5): a merge key that repeats keeps only its
+/// last value, in the place it first appeared (dict semantics, keyed by the
+/// key's scalar value). A list of mappings merges in reverse, so the first
+/// one listed wins, and a key node already merged through another alias of
+/// the same mapping is not merged again.
+fn merge_operands(operands: Vec<(String, Node)>) -> Result<Vec<Pair>, YamlError> {
+    let mut by_key: Vec<(String, Node)> = Vec::with_capacity(operands.len());
+    for (name, operand) in operands {
+        match by_key.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = operand,
+            None => by_key.push((name, operand)),
+        }
+    }
+    let (mut merged, mut seen) = (Vec::new(), HashSet::new());
+    for (_, operand) in by_key {
+        match operand {
+            Node::Map { pairs, .. } => merge_items(&mut merged, &mut seen, pairs),
+            Node::Seq(items) => {
+                for item in items.into_iter().rev() {
+                    match item {
+                        Node::Map { pairs, .. } => merge_items(&mut merged, &mut seen, pairs),
+                        Node::Seq(_) => {
+                            return Err(merge_error("expected a mapping for merging, but found sequence"));
+                        }
+                        Node::Leaf(_) => return Err(merge_error("expected a mapping for merging, but found scalar")),
                     }
-                    _ => return Err(merge_error("expected a mapping for merging, but found scalar")),
                 }
             }
-            Ok(groups.into_iter().rev().flatten().collect())
+            Node::Leaf(_) => {
+                return Err(merge_error(
+                    "expected a mapping or list of mappings for merging, but found scalar",
+                ));
+            }
         }
-        _ => Err(merge_error(
-            "expected a mapping or list of mappings for merging, but found scalar",
-        )),
     }
+    Ok(merged)
 }
 
 /// Count the original nodes even without aliases: inline merges and JSON
@@ -494,7 +578,7 @@ impl Builder<'_> {
     fn load(&mut self, text: &str) -> Result<Option<YVal>, YamlError> {
         let mut parser = Parser::new_from_str(text);
         let mut stack: Vec<Frame> = Vec::new();
-        let mut docs: Vec<YVal> = Vec::new();
+        let mut docs: Vec<Node> = Vec::new();
         let mut count = 0usize;
         let mut doc_count = 0usize;
         loop {
@@ -507,7 +591,7 @@ impl Builder<'_> {
             {
                 return Err(YamlError("frontmatter exceeds event limit".into()));
             }
-            let value: Option<(YVal, usize, Size, Option<Special>)> = match ev {
+            let value: Option<(Node, usize, Size, Option<Special>, usize)> = match ev {
                 Event::StreamEnd => break,
                 Event::StreamStart | Event::Nothing | Event::DocumentEnd => None,
                 Event::DocumentStart => {
@@ -524,8 +608,8 @@ impl Builder<'_> {
                     if self.opts.strict {
                         return Err(YamlError("YAML aliases are not supported".into()));
                     }
-                    let (size, special) = match self.anchors.get(&id) {
-                        Some((_, size, special)) => (*size, *special),
+                    let (size, special, identity) = match self.anchors.get(&id) {
+                        Some((_, size, special, identity)) => (*size, *special, *identity),
                         None => return Err(YamlError("found undefined alias".into())),
                     };
                     // A copy nests its own collections here: the tree stays within the parser's limit.
@@ -533,7 +617,7 @@ impl Builder<'_> {
                         return Err(YamlError("YAML nesting too deep".into()));
                     }
                     self.budget.charge(size)?;
-                    Some((self.anchors[&id].0.clone(), 0, size, special))
+                    Some((self.anchors[&id].0.clone(), 0, size, special, identity))
                 }
                 Event::Scalar(s, style, anchor, tag) => {
                     let mut special = None;
@@ -567,7 +651,7 @@ impl Builder<'_> {
                         None => YVal::Str(s),
                     };
                     let size = Size::node(&v);
-                    Some((v, anchor, size, special))
+                    Some((Node::Leaf(v), anchor, size, special, self.fresh_id()))
                 }
                 Event::SequenceStart(anchor, tag) => {
                     self.check_depth(stack.len())?;
@@ -582,29 +666,31 @@ impl Builder<'_> {
                         anchor,
                         items: Vec::new(),
                         pending: None,
-                        pending_merge: false,
+                        pending_merge: None,
                         merge: Vec::new(),
                         size: Size::default(),
                     }));
                     None
                 }
                 Event::SequenceEnd => match stack.pop() {
-                    Some(Frame::Seq(a, items, size)) => Some((YVal::Seq(items), a, size.wrapped(), None)),
+                    Some(Frame::Seq(a, items, size)) => {
+                        Some((Node::Seq(items), a, size.wrapped(), None, self.fresh_id()))
+                    }
                     _ => return Err(YamlError("unbalanced sequence".into())),
                 },
                 Event::MappingEnd => match stack.pop() {
                     Some(Frame::Map(m)) => {
                         let anchor = m.anchor;
-                        let (pairs, size) = self.flatten(m)?;
-                        Some((YVal::Map(pairs), anchor, size, None))
+                        let (node, size) = self.flatten(m)?;
+                        Some((node, anchor, size, None, self.fresh_id()))
                     }
                     _ => return Err(YamlError("unbalanced mapping".into())),
                 },
             };
-            if let Some((v, anchor, size, special)) = value {
+            if let Some((v, anchor, size, special, identity)) = value {
                 if anchor > 0 && self.referenced.contains(&anchor) {
                     self.budget.charge(size)?;
-                    self.anchors.insert(anchor, (v.clone(), size, special));
+                    self.anchors.insert(anchor, (v.clone(), size, special, identity));
                 }
                 if stack.len() > 64 {
                     return Err(YamlError("YAML nesting too deep".into()));
@@ -627,29 +713,40 @@ impl Builder<'_> {
                         m.size.add(size);
                         match m.pending.take() {
                             None if special == Some(Special::Merge) => {
-                                m.pending = Some(v);
-                                m.pending_merge = true;
+                                // Merge keys are string scalars (plain `<<`, `!!merge x` or an alias of one).
+                                let name = match v.leaf() {
+                                    Some(YVal::Str(name)) => name.clone(),
+                                    _ => String::new(),
+                                };
+                                m.pending_merge = Some(name);
+                                m.pending = Some((identity, v));
                             }
                             None => {
-                                if self.opts.strict && v == YVal::Str("<<".into()) {
+                                let key = v.leaf();
+                                if self.opts.strict && key == Some(&YVal::Str("<<".into())) {
                                     return Err(YamlError("unsupported YAML tag tag:yaml.org,2002:merge".into()));
                                 }
-                                if self.opts.unique_keys && matches!(v, YVal::Seq(_) | YVal::Map(_)) {
+                                if self.opts.unique_keys && key.is_none() {
                                     return Err(YamlError("found an unhashable key".into()));
                                 }
-                                if self.opts.unique_keys && m.items.iter().any(|(k, _)| Self::hashable_eq(k, &v)) {
-                                    return Err(YamlError(format!("duplicate key {}", py_repr(&v))));
+                                if self.opts.unique_keys
+                                    && let Some(k) = key
+                                    && m.items
+                                        .iter()
+                                        .any(|p| p.key.leaf().is_some_and(|seen| Self::hashable_eq(seen, k)))
+                                {
+                                    return Err(YamlError(format!("duplicate key {}", py_repr(k))));
                                 }
-                                m.pending = Some(v);
+                                m.pending = Some((identity, v));
                             }
-                            Some(k) => {
-                                if std::mem::take(&mut m.pending_merge) {
-                                    m.merge.push(v);
+                            Some((id, key)) => {
+                                if let Some(name) = m.pending_merge.take() {
+                                    m.merge.push((name, v));
                                 } else {
                                     if let Some(sp) = special {
                                         return Err(sp.constructor_error());
                                     }
-                                    m.items.push((k, v))
+                                    m.items.push(Pair { id, key, value: v })
                                 }
                             }
                         }
@@ -657,46 +754,43 @@ impl Builder<'_> {
                 }
             }
         }
-        Ok(docs.into_iter().next())
+        Ok(docs.into_iter().next().map(Node::construct))
     }
 
-    /// A finished mapping's pairs and size. With merge keys, merged pairs come
-    /// first (`flatten_mapping`), then its own, collapsed as a Python dict
-    /// would (first position, last value); with unique keys, no key may
+    fn fresh_id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// A finished mapping and its size. With merge keys, merged pairs come
+    /// first (`flatten_mapping`), then its own; with unique keys, no key may
     /// repeat across them.
-    fn flatten(&mut self, m: MapFrame) -> Result<(Vec<(YVal, YVal)>, Size), YamlError> {
+    fn flatten(&mut self, m: MapFrame) -> Result<(Node, Size), YamlError> {
         if m.merge.is_empty() {
-            return Ok((m.items, m.size.wrapped()));
+            let node = Node::Map {
+                pairs: m.items,
+                merged: false,
+            };
+            return Ok((node, m.size.wrapped()));
         }
         // Charge all inputs before expanding or indexing any pairs, including
         // repeated keys whose values will disappear during dict collapse.
         self.budget.charge(m.size)?;
-        let mut merged = Vec::new();
-        for operand in m.merge {
-            merged.extend(merge_pairs(operand)?);
-        }
-        let mut pairs: Vec<(YVal, YVal)> = Vec::with_capacity(merged.len() + m.items.len());
-        let mut index: HashMap<KeyId, usize> = HashMap::new();
-        for (position, (k, v)) in merged.into_iter().chain(m.items).enumerate() {
-            match index.entry(KeyId::of(&k, position)) {
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    if self.opts.unique_keys {
-                        return Err(YamlError(format!("duplicate key {}", py_repr(&k))));
-                    }
-                    pairs[*e.get()].1 = v;
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(pairs.len());
-                    pairs.push((k, v));
+        let mut pairs = merge_operands(m.merge)?;
+        pairs.extend(m.items);
+        if self.opts.unique_keys {
+            let mut index: HashSet<KeyId> = HashSet::new();
+            for (position, p) in pairs.iter().enumerate() {
+                if let Some(k) = p.key.leaf()
+                    && !index.insert(KeyId::of(k, position))
+                {
+                    return Err(YamlError(format!("duplicate key {}", py_repr(k))));
                 }
             }
         }
-        let mut children = Size::default();
-        for (k, v) in &pairs {
-            children.add(Size::of(k));
-            children.add(Size::of(v));
-        }
-        Ok((pairs, children.wrapped()))
+        let node = Node::Map { pairs, merged: true };
+        let size = Size::of(&node);
+        Ok((node, size))
     }
 
     fn check_depth(&self, open: usize) -> Result<(), YamlError> {
@@ -751,6 +845,7 @@ pub fn load_with_budget(text: &str, opts: &LoadOpts) -> Result<(Option<YVal>, Ex
         anchors: HashMap::new(),
         referenced,
         budget,
+        next_id: 0,
     };
     let value = builder.load(text)?;
     Ok((value, builder.budget))
@@ -1013,7 +1108,23 @@ mod tests {
                 ok("x: &a {k: 1}\nm: {<<: *a, j: 2}", o),
                 json!({"x": {"k": 1}, "m": {"k": 1, "j": 2}})
             );
-            assert_eq!(ok("{&k <<: {a: 1}, *k : {b: 2}}", o), json!({"a": 1, "b": 2}));
+            // PyYAML 6.0.5: a repeated merge key (here an alias of the first) keeps its last value only.
+            assert_eq!(ok("{&k <<: {a: 1}, *k : {b: 2}}", o), json!({"b": 2}));
+            assert_eq!(ok("m: {<<: {a: 1, c: 5}, <<: {a: 2}}", o), json!({"m": {"a": 2}}));
+            // ... in the place it first appeared; another merge key value is another key.
+            assert_eq!(
+                ok("m: {!!merge x: {a: 1}, <<: {b: 2}, !!merge x: {c: 3}}", o),
+                json!({"m": {"c": 3, "b": 2}})
+            );
+            // A key node merged through one alias is not merged again through another.
+            assert_eq!(
+                ok("a: &a {x: 1}\nm: {<<: [*a, *a], y: 2}", o),
+                json!({"a": {"x": 1}, "m": {"x": 1, "y": 2}})
+            );
+            assert_eq!(
+                ok("b1: &b1 {&k key: 1}\nb2: &b2 {*k : 2}\nm: {<<: [*b1, *b2]}", o),
+                json!({"b1": {"key": 1}, "b2": {"key": 2}, "m": {"key": 2}})
+            );
             for (text, problem) in [
                 (
                     "m:\n  <<: 1\n",
@@ -1028,6 +1139,9 @@ mod tests {
                     "expected a mapping for merging, but found scalar",
                 ),
                 ("m: {<<: [[]]}", "expected a mapping for merging, but found sequence"),
+                // A list is checked from its end.
+                ("m: {<<: [[], 2]}", "expected a mapping for merging, but found scalar"),
+                ("m: {<<: [2, []]}", "expected a mapping for merging, but found sequence"),
             ] {
                 assert_eq!(
                     err(text, o),
@@ -1057,21 +1171,21 @@ mod tests {
             ok("m: {<<: [{a: 1}, {a: 2, c: 3}]}", &policy),
             json!({"m": {"a": 1, "c": 3}})
         );
-        assert_eq!(ok("m: {<<: {a: 1}, <<: {a: 2}}", &policy), json!({"m": {"a": 2}}));
+        // The mapping `b` extends `a` and replaces its `x`: merging both keeps `x` from `a`
+        // only once, so `b`'s own `x` wins although `a` is listed first.
+        let layered = "a: &a {x: 1}\nb: &b {<<: *a, x: 2}\nm: {<<: [*a, *b]}";
+        assert_eq!(ok(layered, &policy)["m"], json!({"x": 2}));
+        assert_eq!(
+            ok("a: &a {x: 1, y: 1}\nm: {<<: *a, !!merge q: *a, x: 3}", &policy)["m"],
+            json!({"x": 3, "y": 1})
+        );
         // `load_yaml` refuses any key the merge repeats.
-        for text in [
-            "m: {b: 2, <<: {a: 1, b: 3}}",
-            "m: {<<: [{a: 1}, {a: 2}]}",
-            "m: {<<: {a: 1}, <<: {a: 2}}",
+        for (text, key) in [
+            ("m: {b: 2, <<: {a: 1, b: 3}}", "b"),
+            ("m: {<<: [{a: 1}, {a: 2}]}", "a"),
+            (layered, "x"),
         ] {
-            assert_eq!(
-                err(text, &raw),
-                if text.contains('b') {
-                    "duplicate key 'b'"
-                } else {
-                    "duplicate key 'a'"
-                }
-            );
+            assert_eq!(err(text, &raw), format!("duplicate key '{key}'"), "{text}");
         }
     }
 }

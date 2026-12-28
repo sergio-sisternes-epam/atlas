@@ -65,7 +65,10 @@ classified:
   Python's signature reads as Python's);
 * commands with effects outside any copyable tree (remote pushes, the user's
   credential configuration, including ``auth status``, external admission
-  services) or whose isolation cannot be established (for example a symbolic
+  services), ``jdex compliance --fleet`` (it runs git in every store checkout
+  under ``--checkouts``, which isolation never copies, so a repository's
+  signature verifier or filters would run for both engines) or whose
+  isolation cannot be established (for example a symbolic
   link, a repository-local git variable such as ``GIT_DIR``, a copied
   repository's ``core.worktree`` or ``commondir``, a hard-linked file outside
   git directories with a link outside the copied tree, an
@@ -396,6 +399,10 @@ def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
         if p.get("action") == "list":
             return READ_ONLY, ""
         return NOT_ISOLATABLE, "writes the user's credential configuration"
+    if command == "jdex compliance" and p.get("fleet"):
+        # Isolation copies the --root/cwd tree only: Rust would run git (history, Inbox age) in the live
+        # checkouts, so a repository's programs (signature verifier, filters) would run for both engines.
+        return NOT_ISOLATABLE, "--fleet reads the store checkouts under --checkouts, which are never copied"
     return READ_ONLY, ""
 
 
@@ -1712,6 +1719,9 @@ def _digest(path: Path, normalise: Callable[[str], str] | None) -> str:
 def snapshot_tree(root: Path, *, normalise: Callable[[str], str] | None = None, git_detail: str = "tree") -> dict[str, str]:
     """Map relative paths to content digests for comparing two engines' resulting trees.
 
+    Symbolic links, to files, directories or nothing, are recorded by their
+    target (``symlink:<target>``) and never followed.
+
     Exclusions (volatile or engine-internal), each compared in a reduced form:
 
     * ``.git/`` internals are not walked: commit objects embed timestamps. Each
@@ -1757,9 +1767,12 @@ def snapshot_tree(root: Path, *, normalise: Callable[[str], str] | None = None, 
         if ".atlas-index" in dirnames:
             out[f"{prefix}.atlas-index/"] = "index-dir"
             dirnames.remove(".atlas-index")
-        if prefix and not dirnames and not filenames:
+        # ``os.walk`` lists a link to a directory among ``dirnames`` and never enters it: record it as a link.
+        links = [n for n in dirnames if (d / n).is_symlink()]
+        dirnames[:] = [n for n in dirnames if n not in links]
+        if prefix and not dirnames and not filenames and not links:
             out[prefix] = "dir"
-        for name in sorted(filenames):
+        for name in sorted([*filenames, *links]):
             p = d / name
             rel = prefix + name
             if p.is_symlink():

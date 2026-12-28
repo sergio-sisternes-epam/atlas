@@ -749,6 +749,28 @@ fn rows_of(payload: &Obj, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The checker's input: `rows` as JSON lines in `listing.jsonl`, in a fresh
+/// private directory under `temp` (`tempfile.TemporaryDirectory`).
+fn stage_listing(temp: &Path, rows: &[Obj]) -> Result<(PathBuf, PathBuf), String> {
+    let failed = |e: std::io::Error| {
+        format!(
+            "cannot stage the checker listing: {}",
+            crate::core::owned_lock::strerror(&e)
+        )
+    };
+    let tmp = crate::util::mkdtemp_in(temp, "atlas-jdex-").map_err(failed)?;
+    let lst = tmp.join("listing.jsonl");
+    let body: String = rows
+        .iter()
+        .map(|r| pyjson::dumps(&Value::Object(r.clone())) + "\n")
+        .collect();
+    if let Err(e) = fs::write(&lst, body) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(failed(e));
+    }
+    Ok((tmp, lst))
+}
+
 /// `run_rules(root, schema, now=, store_key=)` -> `(findings, info)`.
 pub fn run_rules(root: &Path, schema: &Obj, now: &DateTime<FixedOffset>, store_key: Option<&str>) -> (Vec<Obj>, Obj) {
     let caps = effective(Some(schema)).jdex;
@@ -803,15 +825,11 @@ pub fn run_rules(root: &Path, schema: &Obj, now: &DateTime<FixedOffset>, store_k
                 .unwrap_or_default()
         ),
     );
-    let Ok(tmp) = crate::util::mkdtemp("atlas-jdex-") else {
-        return (findings, info);
+    let (tmp, lst) = match stage_listing(&std::env::temp_dir(), &rows) {
+        Ok(staged) => staged,
+        // Nothing can be checked without the listing: fail closed.
+        Err(e) => return (vec![jd018(&e)], info),
     };
-    let lst = tmp.join("listing.jsonl");
-    let body: String = rows
-        .iter()
-        .map(|r| pyjson::dumps(&Value::Object(r.clone())) + "\n")
-        .collect();
-    let _ = fs::write(&lst, body);
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let (lst_s, reg_s) = (s(&lst), s(&reg_path));
     let runs: [Vec<String>; 3] = [
@@ -1141,6 +1159,23 @@ mod tests {
                 .categories
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn staging_the_listing_fails_closed() {
+        let base = crate::core::pyval::test_dir("jdex-stage");
+        let rows = vec![json!({"path": "/a.md", "kind": "file"}).as_object().unwrap().clone()];
+        let (tmp, lst) = stage_listing(&base, &rows).unwrap();
+        assert_eq!(tmp.parent(), Some(base.as_path()));
+        assert_eq!(
+            fs::read_to_string(&lst).unwrap(),
+            "{\"path\": \"/a.md\", \"kind\": \"file\"}\n"
+        );
+        assert_eq!(
+            stage_listing(&base.join("missing"), &rows).unwrap_err(),
+            "cannot stage the checker listing: No such file or directory"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     // Expected rows are Python `jdex.listing` output for the same fixture.

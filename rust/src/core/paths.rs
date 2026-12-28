@@ -73,7 +73,38 @@ pub fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// `os.path.expanduser`.
+/// `os.path.expanduser` (`posixpath`): `~` is `$HOME` (even when empty), else
+/// the current user's password-database home; `~name` is `name`'s home. A
+/// prefix that cannot be expanded (an unknown user) is left unchanged.
+#[cfg(unix)]
+pub fn expanduser(p: &str) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    if !p.starts_with('~') {
+        return PathBuf::from(p);
+    }
+    let i = p[1..].find('/').map_or(p.len(), |j| j + 1);
+    let home = if i == 1 {
+        std::env::var_os("HOME")
+            .map(|h| h.as_bytes().to_vec())
+            .or_else(|| pwd::home(None))
+    } else {
+        pwd::home(Some(&p[1..i]))
+    };
+    let Some(mut home) = home else {
+        return PathBuf::from(p);
+    };
+    while home.last() == Some(&b'/') {
+        home.pop();
+    }
+    home.extend_from_slice(&p.as_bytes()[i..]);
+    if home.is_empty() {
+        home.push(b'/');
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(home))
+}
+
+/// `os.path.expanduser` for `~` and `~/...` only.
+#[cfg(not(unix))]
 pub fn expanduser(p: &str) -> PathBuf {
     if (p == "~" || p.starts_with("~/"))
         && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
@@ -85,6 +116,90 @@ pub fn expanduser(p: &str) -> PathBuf {
         return b;
     }
     PathBuf::from(p)
+}
+
+/// `pwd.getpwnam(name).pw_dir`, or `pwd.getpwuid(os.getuid()).pw_dir` for
+/// `None`; `None` when there is no such entry.
+#[cfg(unix)]
+mod pwd {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn home(name: Option<&str>) -> Option<Vec<u8>> {
+        use std::ffi::{CStr, CString, c_char, c_int};
+
+        #[cfg(target_os = "linux")]
+        #[repr(C)]
+        struct Passwd {
+            pw_name: *mut c_char,
+            pw_passwd: *mut c_char,
+            pw_uid: u32,
+            pw_gid: u32,
+            pw_gecos: *mut c_char,
+            pw_dir: *mut c_char,
+            pw_shell: *mut c_char,
+        }
+
+        #[cfg(target_os = "macos")]
+        #[repr(C)]
+        struct Passwd {
+            pw_name: *mut c_char,
+            pw_passwd: *mut c_char,
+            pw_uid: u32,
+            pw_gid: u32,
+            pw_change: std::ffi::c_long,
+            pw_class: *mut c_char,
+            pw_gecos: *mut c_char,
+            pw_dir: *mut c_char,
+            pw_shell: *mut c_char,
+            pw_expire: std::ffi::c_long,
+        }
+
+        type Found = *mut Passwd;
+        unsafe extern "C" {
+            safe fn getuid() -> u32;
+            fn getpwnam_r(
+                name: *const c_char,
+                pwd: *mut Passwd,
+                buf: *mut c_char,
+                len: usize,
+                found: *mut Found,
+            ) -> c_int;
+            fn getpwuid_r(uid: u32, pwd: *mut Passwd, buf: *mut c_char, len: usize, found: *mut Found) -> c_int;
+        }
+        const ERANGE: c_int = 34;
+
+        let name = match name {
+            Some(n) => Some(CString::new(n).ok()?),
+            None => None,
+        };
+        let mut len = 1024usize;
+        loop {
+            let mut buf = vec![0 as c_char; len];
+            let mut entry = std::mem::MaybeUninit::<Passwd>::uninit();
+            let mut found: Found = std::ptr::null_mut();
+            // SAFETY: every pointer is valid for the call; `len` is `buf`'s length.
+            let rc = unsafe {
+                match &name {
+                    Some(n) => getpwnam_r(n.as_ptr(), entry.as_mut_ptr(), buf.as_mut_ptr(), len, &mut found),
+                    None => getpwuid_r(getuid(), entry.as_mut_ptr(), buf.as_mut_ptr(), len, &mut found),
+                }
+            };
+            if rc == ERANGE && len < 1 << 20 {
+                len *= 4;
+                continue;
+            }
+            if rc != 0 || found.is_null() {
+                return None;
+            }
+            // SAFETY: on success `found` points at `entry`, whose strings live in `buf`.
+            let dir = unsafe { (*found).pw_dir };
+            return (!dir.is_null()).then(|| unsafe { CStr::from_ptr(dir) }.to_bytes().to_vec());
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn home(_name: Option<&str>) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// `Path.resolve()` (non-strict), as `os.path.realpath` computes it: an
@@ -247,9 +362,23 @@ pub fn s(p: &Path) -> String {
 /// `store_root(root)`.
 pub fn store_root(root: Option<&str>) -> PathBuf {
     match root {
-        Some(r) if !r.is_empty() => resolve(&expanduser(r)),
+        Some(r) if !r.is_empty() => resolve(&path_expanduser(r)),
         _ => resolve(&cwd()),
     }
+}
+
+/// `Path(p).expanduser()`: [`expanduser`], except that a `~` prefix it cannot
+/// expand raises `RuntimeError`, which Python's commands leave uncaught
+/// (traceback, exit 1) rather than using a literal `~name` directory.
+fn path_expanduser(p: &str) -> PathBuf {
+    let path = expanduser(p);
+    if cfg!(unix) && path.as_os_str().as_encoded_bytes().starts_with(b"~") {
+        crate::out::eprintln("Traceback (most recent call last):");
+        crate::out::eprintln("RuntimeError: Could not determine home directory.");
+        crate::out::flush();
+        std::process::exit(1);
+    }
+    path
 }
 
 pub fn has_contract_file(root: &Path) -> bool {
@@ -658,6 +787,23 @@ pub fn staging_files(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Expected values are `os.path.expanduser` on CI (root's passwd home).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn expanduser_reads_named_homes_from_the_password_database() {
+        let home = if cfg!(target_os = "macos") {
+            "/var/root"
+        } else {
+            "/root"
+        };
+        let x = |p: &str| expanduser(p).into_os_string().into_string().unwrap();
+        assert_eq!(x("~root"), home);
+        assert_eq!(x("~root/"), format!("{home}/"));
+        assert_eq!(x("~root//a/../b"), format!("{home}//a/../b"));
+        for literal in ["~no-such-atlas-user/store", "~no-such-atlas-user", "a/~root", "/~root"] {
+            assert_eq!(x(literal), literal);
+        }
+    }
     #[test]
     fn join_under_rejects_escapes() {
         let b = Path::new("/tmp/x");

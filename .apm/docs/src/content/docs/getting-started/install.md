@@ -15,7 +15,7 @@ the agent then loads it like any other skill.
 | --- | --- | --- |
 | APM CLI | 0.30.0 or newer | Installs the package and its `okf` dependency. |
 | Python | 3.10 or newer | Runs `scripts/atlas.py`. |
-| Python packages | `jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0` | The CLI's runtime requirements, listed in `scripts/requirements.txt`. You install them yourself (see below). |
+| Python packages | `jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0.5` | The CLI's runtime requirements, listed in `scripts/requirements.txt`. You install them yourself (see below). |
 | Git | any recent release | Stores are Git-backed. `atlas init` only writes local files and runs in any directory, but `atlas store init`, `atlas mount` and `atlas resolve` need a Git repository. |
 | Git LFS | optional | Only for stores that enable raw evidence with `*.raw.blob` payloads. |
 

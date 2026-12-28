@@ -142,7 +142,7 @@ Dependencies install from the exact lock shipped with that CLI, `scripts/require
 attrs==26.1.0
 click==8.1.8
 jsonschema==4.25.1
-PyYAML==6.0.2
+PyYAML==6.0.5
 jsonschema-specifications==2025.9.1
 referencing==0.36.2
 rpds-py==0.27.1

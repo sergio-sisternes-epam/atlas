@@ -76,6 +76,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import io
+import itertools
 import json
 import os
 import re
@@ -395,8 +396,35 @@ def setup_jdex(ws: Path) -> dict[str, str]:
     return {}
 
 
-# PyYAML merge keys: a list merges first-listed-wins, later ``<<`` keys and own keys override.
+# PyYAML (>= 6.0.5) merge keys: a repeated ``<<`` keeps its last value only; a list merges from its end,
+# skipping key nodes already merged through another alias (``exempt`` already holds ``base``'s), so the
+# first mapping listed wins unless a later one overrides a key it shares; own keys override merged ones.
 POLICY_YAML_MERGE = """\
+policy_version: "2027.1"
+issued_at: "2026-12-20T00:00:00Z"
+issuer: &issuer test-issuer
+x-defaults:
+  base: &base {management_classification: managed, confidentiality_boundary: standard, compliance_state: inventoried}
+  exempt: &exempt {<<: *base, management_classification: exempt, compliance_state: exempted}
+  wave: &wave {migration_wave: 2, steward: *issuer}
+namespaces: [{prefix: example.org/, complete: false}]
+enforcement: {enforcement_at: "2027-06-01T00:00:00+02:00", status: &published published}
+new_store_rule: {effective_from: "2027-02-12", status: *published}
+stores:
+  - &managed
+    <<: *base
+    store_key: example.org/test-owner/other-store
+    steward: test-steward
+    migration_wave: 1
+    provisioned_on: 2026-12-01
+  - <<: *managed
+    <<: [*wave, *base, *exempt]
+    store_key: example.org/test-owner/test-store
+"""
+
+# Two ``<<`` keys in one mapping: only the last one (``*wave``) merges, so ``stores[1]`` lacks the
+# managed fields and the policy is unavailable in both engines.
+POLICY_YAML_REPEATED_MERGE = """\
 policy_version: "2027.1"
 issued_at: "2026-12-20T00:00:00Z"
 issuer: &issuer test-issuer
@@ -425,6 +453,13 @@ def setup_jdex_policy_yaml(ws: Path) -> dict[str, str]:
     """A JDex store and a YAML fleet policy sharing fields through anchors, aliases and merge keys."""
     setup_jdex(ws)
     _write(ws / "policy.yaml", POLICY_YAML_MERGE)
+    return {}
+
+
+def setup_jdex_policy_yaml_repeated_merge(ws: Path) -> dict[str, str]:
+    """A JDex store and a YAML fleet policy whose store entry repeats the ``<<`` merge key."""
+    setup_jdex(ws)
+    _write(ws / "policy.yaml", POLICY_YAML_REPEATED_MERGE)
     return {}
 
 
@@ -617,6 +652,7 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "raw-alias": setup_raw_alias,
     "jdex": setup_jdex,
     "jdex-policy-yaml": setup_jdex_policy_yaml,
+    "jdex-policy-yaml-repeated-merge": setup_jdex_policy_yaml_repeated_merge,
     "tgrep": setup_tgrep,
     "jdex-legacy": setup_jdex_legacy,
     "git-store": setup_git_store,
@@ -897,6 +933,8 @@ JDEX = [
     C("jdex-compliance-text", "jdex", "compliance", "--root", S, "--now", NOW, setup="jdex"),
     C("jdex-compliance-policy-yaml-merge", "jdex", "compliance", "--root", S, "--fleet-policy", "{ws}/policy.yaml", "--now", NOW, "--json", setup="jdex-policy-yaml"),
     C("validate-policy-yaml-merge", "validate", "--root", S, "--fleet-policy", "{ws}/policy.yaml", "--now", NOW, "--json", setup="jdex-policy-yaml"),
+    C("jdex-compliance-policy-yaml-repeated-merge", "jdex", "compliance", "--root", S, "--fleet-policy", "{ws}/policy.yaml", "--now", NOW, "--json", setup="jdex-policy-yaml-repeated-merge"),
+    C("validate-policy-yaml-repeated-merge", "validate", "--root", S, "--fleet-policy", "{ws}/policy.yaml", "--now", NOW, "--json", setup="jdex-policy-yaml-repeated-merge"),
     C("jdex-migrate-dry-run", "jdex", "migrate", "--dry-run", "--root", S, "--jdex", "{ws}/draft-jdex.md", "--mapping", "{ws}/mapping.jsonl", "--out", "{ws}/plans", "--now", NOW, "--json", setup="jdex-legacy"),
     C("jdex-migrate-dry-run-no-registry", "jdex", "migrate", "--dry-run", "--root", S, "--out", "{ws}/plans", "--now", NOW, "--json", setup="git-store"),
     C("jdex-archive-dry-run", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--dry-run", "--json", setup="jdex"),
@@ -1443,6 +1481,29 @@ class RustParity(unittest.TestCase):
             self.assertRegex(json.loads(proc.stdout)["error"], rf"^envelope invalid: invalid envelope YAML: {budget}$")
             self.assertLess(took, 30)
 
+    def test_jdex_check_fails_closed_without_a_staged_listing(self) -> None:
+        """The checker reads a temporary listing; if it cannot be created nothing was checked, so JD018 blocks.
+        (Python falls back from an unusable TMPDIR to /tmp, so its own fail-closed path is a unit test.)"""
+        import v015_testlib as lib
+
+        with tempfile.TemporaryDirectory(prefix="atlas-rs-jdex-tmp-") as td:
+            ws = Path(td).resolve()
+            lib.configure_checker(ws / "home" / ".config")
+            setup_jdex(ws)
+
+            def check(tmp: Path) -> tuple[int, list[tuple[str, bool, str]]]:
+                proc = subprocess.run([str(self.binary_path), "jdex", "check", "--root", str(ws / "store"), "--now", NOW, "--json"],
+                                      cwd=ws, env=run_env(ws, {"TMPDIR": str(tmp)}), capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                data = json.loads(proc.stdout)
+                return proc.returncode, [(f["jd_code"], f["blocking"], f["msg"]) for f in data["findings"]]
+
+            (ws / "tmp").mkdir()
+            self.assertEqual(check(ws / "tmp"), (0, []))
+            self.assertEqual(list((ws / "tmp").iterdir()), [])
+            self.assertEqual(check(ws / "missing"),
+                             (2, [("JD018", True, "JD018: cannot stage the checker listing: No such file or directory")]))
+            self.assertFalse((ws / "missing").exists())
+
 
 def _slug(name: str) -> str:
     return re.sub(r"[^0-9A-Za-z_]+", "_", name).strip("_")
@@ -1488,6 +1549,21 @@ FAKE_ENGINE = textwrap.dedent(
 )
 
 ENGINE_VARS = ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_RUST_BIN", "ATLAS_PARALLEL_DIFF_LOG")
+
+_STAT_DIRTY_TIMES = itertools.count(1)
+
+
+def make_stat_dirty(tree: Path) -> None:
+    """Give every page under ``tree`` a modification time no git index has recorded yet.
+
+    The next ``git status`` must then re-read each page through the repository's filter. Reusing one
+    timestamp is not enough: a git that writes the stat data it refreshed back to the index (as
+    ``git status`` does in newer releases) leaves the next run stat-clean, even though ``utime``
+    changed the ctime, and the filter would never run again.
+    """
+    stamp = next(_STAT_DIRTY_TIMES)
+    for page in tree.rglob("*.md"):
+        os.utime(page, (stamp, stamp))
 
 # ``sitecustomize``: logs every read in ATLAS_PRIVACY_PROBE_ROOTS to ATLAS_PRIVACY_PROBE_LOG.
 # Listing or opening a root, or stat-ing anything in it, is a read; a root's own
@@ -2359,6 +2435,37 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(snap[".git#log"], "signed\nseed")
         self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
 
+    def test_snapshot_records_directory_links_without_following_them(self) -> None:
+        """``os.walk`` lists a link to a directory among the directories it never enters: the snapshot records its
+        target, so adding, retargeting or removing one is a change, while the documented exclusions stay reduced."""
+        tree = self.tmp / "tree"
+        for d in ("notes", "archive", "only-links", ".local/state", ".atlas/indexes"):
+            (tree / d).mkdir(parents=True)
+        (tree / "notes" / "a.md").write_text("a\n", encoding="utf-8")
+        (tree / "archive" / "b.md").write_text("b\n", encoding="utf-8")
+        (tree / "only-links" / "notes").symlink_to("../notes", target_is_directory=True)
+        for excluded in ("__pycache__", ".atlas-index", ".local/state/gh", ".atlas/indexes/fts5"):
+            (tree / excluded).symlink_to(tree / "notes", target_is_directory=True)
+        base = er.snapshot_tree(tree)
+        self.assertEqual(base["only-links/notes"], "symlink:../notes")
+        self.assertNotIn("only-links/", base)
+        self.assertEqual((base[".atlas-index/"], base[".atlas/indexes/fts5/"]), ("index-dir", "index-dir"))
+        self.assertEqual([k for k in base if k.startswith(("__pycache__", ".local/state/gh", "only-links/notes/"))], [])
+        self.assertEqual([k for k in base if k.endswith("a.md")], ["notes/a.md"])
+
+        link = tree / "linked"
+        link.symlink_to("notes", target_is_directory=True)
+        added = er.snapshot_tree(tree)
+        self.assertEqual(er.diff_snapshots(base, added)["only_rust"], ["linked"])
+        link.unlink()
+        link.symlink_to("archive", target_is_directory=True)
+        retargeted = er.snapshot_tree(tree)
+        self.assertEqual((added["linked"], retargeted["linked"]), ("symlink:notes", "symlink:archive"))
+        self.assertEqual(er.diff_snapshots(added, retargeted)["content_differs"], ["linked"])
+        link.unlink()
+        self.assertEqual(er.diff_snapshots(retargeted, er.snapshot_tree(tree))["only_python"], ["linked"])
+        self.assertEqual(er.snapshot_tree(tree), base)
+
     def test_isolated_rust_git_signs_no_commits(self) -> None:
         fired, signers = self.signers()
 
@@ -2453,8 +2560,7 @@ class ExperimentalLauncher(unittest.TestCase):
 
         def callbacks(argv: list[str], **engine: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
             # Stat-dirty pages: git status re-reads them through the clean filter.
-            for page in user.rglob("*.md"):
-                os.utime(page, (1, 1))
+            make_stat_dirty(user)
             fired.unlink(missing_ok=True)
             # GIT_CONFIG_COUNT=0: no command-scope configuration inherited from the caller switches the monitor off.
             proc = self.atlas(*argv, GIT_CONFIG_COUNT="0", **engine)
@@ -2577,6 +2683,53 @@ class ExperimentalLauncher(unittest.TestCase):
                         subprocess.run(["git", "-C", str(home / "store"), "reset", "-q", "--hard"], check=True, capture_output=True)
                         subprocess.run(["git", "-C", str(home / "store"), "clean", "-qfd"], check=True, capture_output=True)
 
+    def test_parallel_fleet_compliance_from_outside_git_skips_rust_for_live_checkouts(self) -> None:
+        """``jdex compliance --fleet`` runs ``git log`` in every checkout under ``--checkouts``; isolation copies only
+        the ``--root``/cwd tree, so even from a cwd outside git both engines would read the live checkouts and a
+        checkout's ``log.showSignature`` verifier would run for each. Rust is skipped."""
+        import v015_testlib as lib
+
+        fired, signers = self.signers()
+        checkouts = self.tmp / "checkouts"
+        checkouts.mkdir()
+        store = lib.make_store(checkouts, "store", jdex=lib.JDEX_CAP, commit=False)
+        lib.jdex_tree(store)
+        for key, value in {"commit.gpgSign": "true", **signers["openpgp"]}.items():
+            lib.git(store, "config", key, value)
+        lib.commit_all(store, "signed jdex tree")
+        lib.git(store, "config", "log.showSignature", "true")
+        inventory = self.tmp / "fleet.yaml"
+        inventory.write_text(
+            "namespaces: [{prefix: example.org/, complete: false}]\n"
+            'enforcement: {enforcement_at: "2027-06-01T00:00:00+02:00", status: published}\n'
+            'new_store_rule: {effective_from: "2027-02-12", status: published}\n'
+            "stores:\n"
+            f"  - {{store_key: {lib.STORE_ID}, steward: test-steward, management_classification: managed,\n"
+            "     confidentiality_boundary: standard, migration_wave: 1, compliance_state: inventoried}\n",
+            encoding="utf-8",
+        )
+        work = self.tmp / "work"
+        work.mkdir()
+        argv = ["jdex", "compliance", "--fleet", str(inventory), "--checkouts", str(checkouts), "--now", NOW, "--json"]
+        self.assertEqual(er.parse_invocation(argv).kind, er.NOT_ISOLATABLE)
+        self.assertIsNone(er._git_toplevel(work))
+
+        def run(**engine: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            fired.unlink(missing_ok=True)
+            proc = self.atlas(*argv, cwd=work, **engine)
+            return proc, sorted(fired.read_text(encoding="utf-8").split()) if fired.exists() else []
+
+        alone, expected = run()
+        self.assertIn(str(store), expected, alone.stdout + alone.stderr)
+        engine = binary() or self.fake
+        proc, lines = run(ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(engine))
+        self.assertEqual((proc.returncode, proc.stdout), (alone.returncode, alone.stdout))
+        self.assertEqual(lines, expected, "a checkout's signature verifier ran again for Rust")
+        rep = self.report(proc.stderr)
+        self.assertEqual((rep["classification"], rep["rust"]), (er.NOT_ISOLATABLE, er.SKIPPED_NOT_ISOLATABLE), rep)
+        self.assertIn("--checkouts", rep["reason"])
+        self.assertEqual(self.engine_calls(), [])
+
     def test_parallel_named_home_root_without_a_store_copy(self) -> None:
         import pwd
 
@@ -2594,6 +2747,35 @@ class ExperimentalLauncher(unittest.TestCase):
                 proc = self.atlas(*argv, "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found))
                 rep = self.report(proc.stderr)
                 self.assertEqual((rep["mode"], rep["status"]), (mode, "match"), rep)
+
+    def test_direct_rust_named_home_root_matches_python(self) -> None:
+        """``~name`` is that user's home in both engines; an unknown user is ``Path.expanduser``'s RuntimeError,
+        never a literal ``~name`` directory under the working directory."""
+        import pwd
+
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        store = self.store()
+        account = pwd.getpwuid(os.getuid())
+        named = f"~{account.pw_name}/{os.path.relpath(store, Path(account.pw_dir).resolve())}"
+        for label, root, argv in (
+            ("named home", named, ["validate", "--dry-run"]),
+            ("unknown user", "~no-such-atlas-user/store", ["validate", "--dry-run"]),
+            ("unknown user, creating", "~no-such-atlas-user/store", ["init"]),
+        ):
+            with self.subTest(root=label, command=argv[0]):
+                py, rs = (self.atlas(*argv, "--root", root, "--json", ATLAS_CLI_ENGINE=engine, ATLAS_RUST_BIN=str(found))
+                          for engine in ("python", "rust"))
+                self.assertEqual(rs.returncode, py.returncode, (py.stderr, rs.stderr))
+                if label == "named home":
+                    self.assertEqual(json.loads(rs.stdout), json.loads(py.stdout))
+                    self.assertIn(str(store), py.stdout)
+                    continue
+                self.assertEqual((py.returncode, py.stdout, rs.stdout), (1, "", ""))
+                for proc in (py, rs):
+                    self.assertEqual(proc.stderr.splitlines()[-1], "RuntimeError: Could not determine home directory.")
+                self.assertFalse((self.tmp / "~no-such-atlas-user").exists())
 
     def test_isolation_refuses_log_show_signature(self) -> None:
         fired, signers = self.signers()
@@ -3274,8 +3456,7 @@ class ExperimentalLauncher(unittest.TestCase):
 
                 def run(**engine: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
                     # Stat-dirty pages: every git status re-reads them through the filter.
-                    for page in user.rglob("*.md"):
-                        os.utime(page, (1, 1))
+                    make_stat_dirty(user)
                     fired.unlink(missing_ok=True)
                     proc = self.atlas(*argv, GIT_CONFIG_GLOBAL=config, **self.IDENTITY, **engine)
                     return proc, sorted(fired.read_text(encoding="utf-8").splitlines()) if fired.exists() else []

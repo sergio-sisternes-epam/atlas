@@ -14,9 +14,11 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,6 +259,30 @@ class JdexRules(PolicyCase):
         return code, sorted(f.get("jd_code") for f in data["critical"] + data["warnings"] if f.get("code") == "JDEX-RULE")
 
     def test_clean_tree(self) -> None:
+        self.assertEqual(self.rule_codes(), (0, []))
+
+    def test_unstaged_listing_fails_closed(self) -> None:
+        """Without a temporary listing nothing is checked: a blocking JD018, never a clean result."""
+        from atlas_cli.core import jdex
+
+        staging = self.tmp / "staging"
+        staging.mkdir()
+        full = OSError(28, "No space left on device")
+        cases = {
+            "mkdtemp": (patch("atlas_cli.core.jdex.tempfile.TemporaryDirectory", side_effect=full),),
+            "write": (
+                patch("atlas_cli.core.jdex.tempfile.TemporaryDirectory", partial(tempfile.TemporaryDirectory, dir=staging)),
+                patch.object(Path, "write_text", side_effect=full),
+            ),
+        }
+        for step, patches in cases.items():
+            with self.subTest(step=step), ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                findings, info = jdex.run_rules(self.root, contract(self.root), now=fleet_policy.parse_now(NOW))
+            self.assertEqual([(f["jd_code"], f["blocking"], f["msg"]) for f in findings],
+                             [("JD018", True, "JD018: cannot stage the checker listing: No space left on device")])
+            self.assertEqual(list(staging.iterdir()), [])
         self.assertEqual(self.rule_codes(), (0, []))
 
     def test_missing_registry_and_unregistered_folders(self) -> None:

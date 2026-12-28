@@ -76,6 +76,7 @@ mod sys {
 
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
     pub const O_NOFOLLOW: c_int = if cfg!(not(any(target_os = "linux", target_os = "android"))) {
         0x0100
     } else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
@@ -97,11 +98,24 @@ mod sys {
         }
     }
 
+    /// `fcntl.flock(fd, LOCK_UN)`. Closing alone is not enough: a child that
+    /// another thread is spawning holds a copy of every descriptor until it
+    /// execs, and with it the lease.
+    pub fn unlock(fd: i32) {
+        flock(fd, LOCK_UN);
+    }
+
     /// `os.close(fd)`.
     pub fn close_fd(fd: i32) {
         use std::os::unix::io::FromRawFd;
         // SAFETY: `fd` came from `into_raw_fd` and is closed exactly once here.
         drop(unsafe { std::fs::File::from_raw_fd(fd) });
+    }
+
+    /// Give up a lease and its descriptor.
+    pub fn release_lease(fd: i32) {
+        unlock(fd);
+        close_fd(fd);
     }
 }
 
@@ -156,24 +170,31 @@ fn resumable_lock(path: &Path, tag: &str) -> std::io::Result<StoreLock> {
             e
         });
     }
-    let mut raw = Vec::new();
-    (&mut f).take(content.len() as u64 + 1).read_to_end(&mut raw)?;
-    let opened = f.metadata()?;
-    let current = std::fs::metadata(path)?;
-    let same = |m: &std::fs::Metadata| m.dev() == opened.dev() && m.ino() == opened.ino();
-    let token = raw.strip_prefix(tag.as_bytes()).and_then(|r| r.strip_prefix(b" "));
-    let valid = token.is_some_and(|t| {
-        t.len() == 33 && t[32] == b'\n' && t[..32].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-    });
-    if !same(&info) || !same(&current) || !valid {
-        return Err(held(path));
+    let claimed = (|| -> std::io::Result<Option<Vec<u8>>> {
+        let mut raw = Vec::new();
+        (&mut f).take(content.len() as u64 + 1).read_to_end(&mut raw)?;
+        let opened = f.metadata()?;
+        let current = std::fs::metadata(path)?;
+        let same = |m: &std::fs::Metadata| m.dev() == opened.dev() && m.ino() == opened.ino();
+        let token = raw.strip_prefix(tag.as_bytes()).and_then(|r| r.strip_prefix(b" "));
+        let valid = token.is_some_and(|t| {
+            t.len() == 33 && t[32] == b'\n' && t[..32].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        Ok((same(&info) && same(&current) && valid).then_some(raw))
+    })();
+    match claimed {
+        Ok(Some(raw)) => Ok(StoreLock {
+            path: path.to_path_buf(),
+            content: String::from_utf8_lossy(&raw).into_owned(),
+            fd: Some(f.into_raw_fd()),
+            recovered: true,
+        }),
+        refused => {
+            // Not this request's lease: drop the one just taken before anyone retries.
+            sys::unlock(f.as_raw_fd());
+            refused.and_then(|_| Err(held(path)))
+        }
     }
-    Ok(StoreLock {
-        path: path.to_path_buf(),
-        content: String::from_utf8_lossy(&raw).into_owned(),
-        fd: Some(f.into_raw_fd()),
-        recovered: true,
-    })
 }
 
 #[cfg(not(unix))]
@@ -250,7 +271,7 @@ pub fn release_store_lock(lock: &StoreLock) -> bool {
     .unwrap_or(false);
     #[cfg(unix)]
     if let Some(fd) = lock.fd {
-        sys::close_fd(fd);
+        sys::release_lease(fd);
     }
     released
 }
@@ -587,7 +608,7 @@ mod tests {
         assert_eq!(kind(tag), std::io::ErrorKind::AlreadyExists);
         assert_eq!(kind(NEW_LOCK_TAG), std::io::ErrorKind::AlreadyExists);
         // The process died: its lease is gone but the lock file remains.
-        sys::close_fd(lock.fd.unwrap());
+        sys::release_lease(lock.fd.unwrap());
         assert_eq!(kind("resume:jdex-publish 01J other"), std::io::ErrorKind::AlreadyExists);
         let again = acquire_store_lock(&root, tag).unwrap();
         assert!(again.recovered);
@@ -605,6 +626,43 @@ mod tests {
         assert!(!release_store_lock(&replaced));
         assert!(replaced.path.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Another thread spawning processes must not keep a refused or released
+    /// lease alive through the descriptor copy its child holds until `exec`.
+    #[cfg(unix)]
+    #[test]
+    fn resumable_lock_reclaim_is_immune_to_concurrent_spawns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = pyval::test_dir("schema_upgrade_resume_spawns");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
+        let tag = "resume:jdex-publish 01J abc";
+        let refused = (0..300)
+            .filter(|_| {
+                let lock = acquire_store_lock(&root, tag).unwrap();
+                sys::release_lease(lock.fd.unwrap());
+                let other = acquire_store_lock(&root, "resume:jdex-publish 01J other").unwrap_err();
+                assert_eq!(other.kind(), std::io::ErrorKind::AlreadyExists);
+                match acquire_store_lock(&root, tag) {
+                    Ok(again) => !release_store_lock(&again),
+                    Err(_) => std::fs::remove_file(root.join(LOCK_NAME)).is_ok(),
+                }
+            })
+            .count();
+        stop.store(true, Ordering::Relaxed);
+        spawners.into_iter().for_each(|s| s.join().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(refused, 0, "{refused} of 300 dead leases could not be reclaimed");
     }
 
     #[test]

@@ -121,12 +121,20 @@ differences, all confined to error paths or optional external tools:
   fallback path. An optional, unshipped external JDex checker script is
   still run with `python3` when one is configured; the built-in JDex rules
   are native.
+- **YAML merge keys.** `<<` handling follows PyYAML 6.0.5, the floor in
+  `scripts/requirements.txt`: a merge key that repeats in one mapping keeps
+  its last value, and a key node already merged through one alias is not
+  merged again through another. A Python CLI running an older PyYAML can
+  resolve such documents differently.
 - **Malformed YAML edge cases.** `atlas mv` rewrites `path` values in
   `redirects.yaml` / frontmatter textually; anchored, tagged or aliased
   `path` values and non-ASCII block scalars are handled approximately.
   Non-string YAML mapping keys in frontmatter are stringified.
 - **Symlinked paths.** A symlink whose target is missing is not followed by
   path resolution (Python's `Path.resolve()` follows it lexically).
+- **Home directories.** `~` and `~name` expand as `os.path.expanduser` does
+  on Linux and macOS (`$HOME`, then the password database). Elsewhere only
+  `~` and `~/...` are expanded, from `HOME` or `USERPROFILE`.
 - **Large integers / NaN.** Integers beyond 64 bits are read as floats, and
   `NaN`/`Infinity` literals in JSON files are rejected rather than accepted.
 <!-- /divergences -->

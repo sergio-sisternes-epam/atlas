@@ -19,7 +19,7 @@ python3 "$ATLAS_SKILL/scripts/atlas.py" compile --root .
 
 - Python 3.10 or newer.
 - `apm.yml` declares `jsonschema>=4.0` and `click>=8.0`.
-- `scripts/requirements.txt` pins `jsonschema>=4.18`, `click>=8.0` and `PyYAML>=6.0`. PyYAML is imported by ingest, evidence, mv and jdex.
+- `scripts/requirements.txt` pins `jsonschema>=4.18`, `click>=8.0` and `PyYAML>=6.0.5`. PyYAML is imported by ingest, evidence, mv and jdex.
 
 See [Install](/atlas/getting-started/install/).
 

@@ -306,11 +306,10 @@ fn run_inner(m: &Matches) -> Result<i32, String> {
     Ok(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn target_through_a_link_out_of_the_store_is_refused_before_anything_changes() {
         let base = paths::resolve(&crate::util::mkdtemp("atlas-rs-promote-").unwrap());

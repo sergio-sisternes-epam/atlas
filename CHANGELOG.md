@@ -41,6 +41,11 @@
   consumers; CI fails if a consumer install contains them.
 - Compile and recall JSON include eligibility and capability summaries even
   when the store has not opted into raw or JDex.
+- The CLI requires PyYAML 6.0.5 or newer: earlier releases combine YAML merge
+  keys (`<<`) that repeat in one mapping, or that reach one key through two
+  aliases, differently, and the experimental Rust CLI follows 6.0.5.
+- A JDex check whose temporary listing cannot be created reports a blocking
+  `JD018` finding instead of certifying the unchecked store.
 
 ## 0.14.2 - 2026-12-14
 
