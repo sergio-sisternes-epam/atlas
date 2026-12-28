@@ -120,8 +120,11 @@ followed by the parity suite with `ATLAS_REQUIRE_RUST_PARITY=1`.
 
 `.github/workflows/rust-release.yml` runs on `v*` tags (alongside the package
 release) and `rust-v*` tags (binary-only pre-releases), or by manual dispatch
-with a tag. It checks that the tag version equals `Cargo.toml` and the
-release surfaces, then builds:
+run from that tag (the `tag` input must name the tag the run was started
+from, and the tag must still point at the run's commit, because the build
+provenance names the run's ref and commit as its source; every build checks
+out exactly that commit). It checks that the tag version equals `Cargo.toml`
+and the release surfaces, then builds:
 
 | Target | Runner | Toolchain | Archive |
 | --- | --- | --- | --- |

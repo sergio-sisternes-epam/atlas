@@ -125,7 +125,10 @@ stderr or environment options.
 ### Release workflow and artefacts
 
 The **Release atlas-rs** workflow (`.github/workflows/rust-release.yml`) runs
-on `v*` and `rust-v*` tags, or by manual dispatch with a tag. It refuses a tag
+on `v*` and `rust-v*` tags, or by manual dispatch run from the tag it
+rebuilds: build provenance names the run's ref and commit as the source, so
+the workflow refuses a dispatch from any other ref, or a tag that has moved
+since the run started, and builds exactly that commit. It refuses a tag
 whose version differs from `rust/Cargo.toml`, then builds four targets:
 
 | Target | Runner | Archive |

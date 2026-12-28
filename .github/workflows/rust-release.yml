@@ -8,6 +8,10 @@ name: Release atlas-rs
 # - rust-v* tags: binary-only pre-releases; the publish job creates the
 #   GitHub Release (marked pre-release) itself.
 # - workflow_dispatch: rebuild and (re)attach the binaries for an existing tag.
+#   Run it from that tag ("Use workflow from": the tag): build provenance names
+#   the run's ref and commit (GITHUB_REF, GITHUB_SHA) as the source, so the
+#   prepare job refuses any other ref, or a tag that no longer points at the
+#   run's commit, and every build checks out exactly that commit.
 #
 # musl targets are cross-compiled with cargo-zigbuild (zig cc as C compiler and
 # linker, installed from hash-pinned PyPI wheels in
@@ -22,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to build (vX.Y.Z or rust-vX.Y.Z)
+        description: Existing release tag to build (vX.Y.Z or rust-vX.Y.Z); run the workflow from this tag
         required: true
         type: string
 
@@ -45,6 +49,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - name: Validate tag name
         run: |
@@ -56,6 +61,23 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
+      - name: Bind the build to the tag's commit
+        id: source
+        run: |
+          # The provenance attestation names this run's ref and commit
+          # (GITHUB_REF, GITHUB_SHA) as the source: build only that revision.
+          if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error title=Run from the tag::Run this workflow from refs/tags/$RELEASE_TAG (Use workflow from: $RELEASE_TAG), not $GITHUB_REF; its provenance names the run's ref and commit as the source."
+            exit 1
+          fi
+          tagged="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          run_commit="$(git rev-parse --verify --quiet "$GITHUB_SHA^{commit}" || true)"
+          if [ -z "$tagged" ] || [ "$tagged" != "$run_commit" ] || [ "$(git rev-parse HEAD)" != "$tagged" ]; then
+            echo "::error title=Tag moved::refs/tags/$RELEASE_TAG is at ${tagged:-no commit}, but this run is for $GITHUB_SHA; re-run the workflow from the tag."
+            exit 1
+          fi
+          echo "commit=$tagged" >> "$GITHUB_OUTPUT"
+          echo "source=$GITHUB_REF commit=$tagged" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check version surfaces (Cargo.toml included)
         id: version
         run: |
@@ -111,7 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
       - name: Install Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"

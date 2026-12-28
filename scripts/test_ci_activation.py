@@ -30,6 +30,7 @@ SCENARIO = ROOT / "references/scenarios/ci-activation-adversarial-v1.yaml"
 CI_REQUIREMENTS = ROOT / "scripts/requirements-ci.txt"
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
+RUST_RELEASE_WORKFLOW = ROOT / ".github/workflows/rust-release.yml"
 DOCS_SITE_WORKFLOW = ROOT / ".github/workflows/docs-site.yml"
 DOCS_WORKFLOW = ROOT / ".github/workflows/docs.yml"
 DOCS_SITE_ROOT = ROOT / ".apm/docs"
@@ -1067,6 +1068,52 @@ class WorkflowStepExecutionTests(unittest.TestCase):
                     [call for call in self._calls("gh") if call[:2] != ["release", "view"]],
                 )
                 self.assertNotIn("::notice title=Release already exists::", result.stdout)
+
+    # --- atlas-rs release: build and provenance bound to the tag's commit --
+
+    def test_rust_release_builds_only_the_commit_its_provenance_names(self) -> None:
+        workflow = yaml.safe_load(RUST_RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+        self.assertEqual("${{ steps.source.outputs.commit }}", jobs["prepare"]["outputs"]["commit"])
+        names = [step.get("name") for step in jobs["prepare"]["steps"]]
+        self.assertLess(names.index("Bind the build to the tag's commit"), names.index("Check version surfaces (Cargo.toml included)"))
+        checkouts = [step for step in jobs["build"]["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual([{"ref": "${{ needs.prepare.outputs.commit }}"}], [step["with"] for step in checkouts])
+
+        step = workflow_step(RUST_RELEASE_WORKFLOW, "prepare", "Bind the build to the tag's commit")
+        self.assertEqual("source", step.get("id"))
+        repo = self._repo(())
+        tagged = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "tag", "-a", "-m", "release", "v9.9.9")
+        self._git(repo, "tag", "rust-v9.9.9")
+        tag_object = self._git(repo, "rev-parse", "v9.9.9")
+        (repo / "later.md").write_text("later\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "later")
+        later = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "checkout", "-q", "v9.9.9")
+        for tag, ref, sha, error in (
+            ("v9.9.9", "refs/tags/v9.9.9", tagged, None),
+            ("rust-v9.9.9", "refs/tags/rust-v9.9.9", tagged, None),
+            ("v9.9.9", "refs/tags/v9.9.9", tag_object, None),
+            # Dispatched from main: provenance would name main and its head, not the tag's commit.
+            ("v9.9.9", "refs/heads/main", later, "::error title=Run from the tag::"),
+            ("v9.9.9", "refs/heads/main", tagged, "::error title=Run from the tag::"),
+            ("v9.9.9", "refs/tags/rust-v9.9.9", tagged, "::error title=Run from the tag::"),
+            # The tag no longer points at the run's commit.
+            ("v9.9.9", "refs/tags/v9.9.9", later, "::error title=Tag moved::"),
+            ("v9.9.9", "refs/tags/v9.9.9", "0" * 40, "::error title=Tag moved::"),
+        ):
+            with self.subTest(tag=tag, ref=ref, sha=sha):
+                self.output.write_text("", encoding="utf-8")
+                result = self._run(step, {"RELEASE_TAG": tag, "GITHUB_REF": ref, "GITHUB_SHA": sha}, cwd=repo)
+                if error is None:
+                    self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                    self.assertEqual(f"commit={tagged}\n", self.output.read_text(encoding="utf-8"))
+                else:
+                    self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                    self.assertIn(error, result.stdout)
+                    self.assertEqual("", self.output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
