@@ -1334,6 +1334,41 @@ class RustParity(unittest.TestCase):
             _write(consumer / "scripts" / "build.sh", "#!/bin/sh\nexit 0\n")
             self.check_installed(consumer / "tools" / "bin" / self.binary_path.name)
 
+    def test_incomplete_package_cannot_hide_templates_or_disable_contract_checks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="atlas-rs-incomplete-") as td:
+            consumer = Path(td).resolve()
+            installed = consumer / "bin" / self.binary_path.name
+            installed.parent.mkdir()
+            shutil.copy2(self.binary_path, installed)
+            refs = consumer / "references"
+            _write(consumer / "scripts" / "atlas_cli" / "__init__.py", "")
+            _write(refs / "SCHEMA.contract.json", "{}")
+            shutil.copytree(REPO / "references" / "contracts", refs / "contracts")
+            (refs / "templates").mkdir()
+            templates = sorted((REPO / "references" / "templates").glob("*.md"))
+
+            def run(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(installed), *args, "--root", "store", "--json"], cwd=consumer,
+                                      env=run_env(consumer), capture_output=True, text=True, timeout=RUN_TIMEOUT)
+
+            init = run("init")
+            self.assertEqual(init.returncode, 0, init.stderr)
+            self.assertEqual(json.loads(init.stdout)["templates"], [p.name for p in templates])
+            for template in templates:
+                self.assertEqual((consumer / "store" / "templates" / template.name).read_bytes(), template.read_bytes())
+
+            # Even a complete set of templates cannot make an empty package contract authoritative.
+            shutil.copytree(REPO / "references" / "templates", refs / "templates", dirs_exist_ok=True)
+            path = consumer / "store" / "CONTRACT.json"
+            store = json.loads(path.read_text(encoding="utf-8"))
+            store["required_root_fields"] = ["schema_version"]  # pass shape checks, not the package contract
+            del store["atlas_id"]
+            _write(path, json.dumps(store))
+            result = run("validate", "--dry-run")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            critical = json.loads(result.stdout)["critical"]
+            self.assertIn("SCHEMA missing contract field: atlas_id", [r["msg"] for r in critical if r["id"] == "schema_contract"])
+
     def test_yaml_alias_amplification_fails_fast_within_bounds(self) -> None:
         """Doubling anchors (2^40 nodes if copied) in a fleet policy or raw envelope fail cleanly, not by exhausting memory.
 
@@ -1363,9 +1398,17 @@ class RustParity(unittest.TestCase):
             pol_ws = Path(td).resolve() / "policy"
             (pol_ws / "home").mkdir(parents=True)
             setup_jdex(pol_ws)
-            for merge in (False, True):
-                with self.subTest(policy="merge" if merge else "list"):
-                    _write(pol_ws / "policy.yaml", doubling("a", merge))
+            # Clones alone fit: the merge (before duplicate collapse) or the final JSON copy takes it over.
+            base = "base: &b {items: [" + ", ".join(["x"] * 256) + "]}\n"
+            aliases = "[" + ", ".join(["*b"] * 240) + "]"
+            for name, policy in (
+                ("list", doubling("a", False)),
+                ("merge", doubling("a", True)),
+                ("merge budget", base + "merged: {<<: " + aliases + "}\n"),
+                ("JSON budget", base + "copies: " + aliases + "\n"),
+            ):
+                with self.subTest(policy=name):
+                    _write(pol_ws / "policy.yaml", policy)
                     proc, took = run(pol_ws, "validate", "--root", str(pol_ws / "store"), "--fleet-policy", str(pol_ws / "policy.yaml"), "--now", NOW, "--json")
                     # 2: no JDex checker is pinned here (JD018); the policy only warns.
                     self.assertEqual(proc.returncode, 2, proc.stderr)
@@ -2497,6 +2540,24 @@ class ExperimentalLauncher(unittest.TestCase):
                     if kind == er.MUTATING:
                         subprocess.run(["git", "-C", str(home / "store"), "reset", "-q", "--hard"], check=True, capture_output=True)
                         subprocess.run(["git", "-C", str(home / "store"), "clean", "-qfd"], check=True, capture_output=True)
+
+    def test_parallel_named_home_root_without_a_store_copy(self) -> None:
+        import pwd
+
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        store = self.store()
+        account = pwd.getpwuid(os.getuid())
+        root = f"~{account.pw_name}/{os.path.relpath(store, Path(account.pw_dir).resolve())}"
+        for mode, argv in (
+            ("shared-tree", ["validate", "--dry-run", f"--root={root}"]),
+            ("isolated", ["graph", "export", "--root", root, "--format", "json", "--out", "~/export"]),
+        ):
+            with self.subTest(mode=mode):
+                proc = self.atlas(*argv, "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found))
+                rep = self.report(proc.stderr)
+                self.assertEqual((rep["mode"], rep["status"]), (mode, "match"), rep)
 
     def test_isolation_refuses_log_show_signature(self) -> None:
         fired, signers = self.signers()

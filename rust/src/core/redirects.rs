@@ -149,7 +149,7 @@ fn unparseable(m: &str) -> (Option<Redirects>, Option<String>) {
 
 /// `_parse(text)`: the YAML document and its `{version: 1, entries: [...]}` shape.
 pub fn parse(text: &str) -> (Option<Redirects>, Option<String>) {
-    let data = match pyyaml::safe_load(text) {
+    let (data, mut budget) = match pyyaml::load_with_budget(text, &Default::default()) {
         Ok(d) => d,
         Err(e) => return unparseable(&e.0),
     };
@@ -189,7 +189,10 @@ pub fn parse(text: &str) -> (Option<Redirects>, Option<String>) {
                     }
                 }
             }
-            entries.push(pyyaml::to_json(item));
+            match budget.convert(item) {
+                Ok(value) => entries.push(value),
+                Err(e) => return unparseable(&e.0),
+            }
         }
     }
     (Some(Redirects { version: 1, entries }), None)

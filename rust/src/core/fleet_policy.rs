@@ -366,11 +366,9 @@ pub fn policy_yaml(text: &str) -> Result<Value, String> {
         timestamps: false,
         ..Default::default()
     };
-    match crate::pyyaml::load(text, &opts) {
-        Ok(Some(v)) => Ok(crate::pyyaml::to_json(&v)),
-        Ok(None) => Ok(Value::Null),
-        Err(e) => Err(e.to_string()),
-    }
+    crate::pyyaml::load_json(text, &opts)
+        .map(|v| v.unwrap_or(Value::Null))
+        .map_err(|e| e.to_string())
 }
 
 /// `_parse_document(data, fmt)`.

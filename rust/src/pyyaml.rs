@@ -250,9 +250,9 @@ fn explicit(tag: &str, v: &str, opts: &LoadOpts) -> Result<YVal, YamlError> {
 const MERGE_TAG: &str = "tag:yaml.org,2002:merge";
 const VALUE_TAG: &str = "tag:yaml.org,2002:value";
 
-/// Nodes, and scalar bytes, that aliases may copy into one document,
-/// counting each anchored value kept for a later alias as well: these floors
-/// plus `ALIAS_COPY_RATIO` times the parsed document's own nodes and bytes.
+/// One cumulative budget for retained anchors, aliases, merge expansion and
+/// JSON conversion: these floors plus `ALIAS_COPY_RATIO` times the document's
+/// own nodes and bytes.
 /// PyYAML shares an aliased node instead of copying it, so a few anchors that
 /// each repeat the previous one twice load at once there, and only blow up
 /// when something walks the result (`json.dumps`, validation). Every copy
@@ -272,7 +272,8 @@ struct Size {
 }
 
 impl Size {
-    fn scalar(v: &YVal) -> Self {
+    /// One node, not its children.
+    fn node(v: &YVal) -> Self {
         let bytes = match v {
             YVal::Str(s) | YVal::Timestamp(s) => s.len(),
             _ => 0,
@@ -308,9 +309,27 @@ impl Size {
                 children.add(Size::of(k));
                 children.add(Size::of(v));
             }),
-            _ => return Size::scalar(v),
+            _ => return Size::node(v),
         }
         children.wrapped()
+    }
+}
+
+pub struct ExpansionBudget {
+    used: Size,
+    limit: Size,
+}
+
+impl ExpansionBudget {
+    fn charge(&mut self, size: Size) -> Result<(), YamlError> {
+        self.used.add(size);
+        if self.used.nodes > self.limit.nodes || self.used.bytes > self.limit.bytes {
+            return Err(YamlError(format!(
+                "YAML aliases expand to more than {} nodes or {} bytes",
+                self.limit.nodes, self.limit.bytes
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -367,8 +386,7 @@ struct Builder<'o> {
     /// Anchored values some alias refers to, with their size.
     anchors: HashMap<usize, (YVal, Size, Option<Special>)>,
     referenced: HashSet<usize>,
-    copied: Size,
-    budget: Size,
+    budget: ExpansionBudget,
 }
 
 struct MapFrame {
@@ -376,9 +394,8 @@ struct MapFrame {
     items: Vec<(YVal, YVal)>,
     pending: Option<YVal>,
     pending_merge: bool,
-    /// Pairs from merge keys, in PyYAML's `flatten_mapping` order.
-    merge: Vec<(YVal, YVal)>,
-    merged: bool,
+    /// Unexpanded merge operands, in source order.
+    merge: Vec<YVal>,
     size: Size,
 }
 
@@ -415,15 +432,16 @@ fn merge_pairs(v: YVal) -> Result<Vec<(YVal, YVal)>, YamlError> {
     }
 }
 
-/// Anchor ids that some alias in `text` refers to (only those are kept),
-/// and the alias copy budget for it.
-fn referenced_anchors(text: &str) -> (HashSet<usize>, Size) {
+/// Count the original nodes even without aliases: inline merges and JSON
+/// conversion also draw on this allowance. Strict frontmatter has separate
+/// event and size caps below the floors and cannot contain aliases or merges.
+fn expansion_inputs(text: &str, opts: &LoadOpts) -> (HashSet<usize>, ExpansionBudget) {
     let mut ids = HashSet::new();
     let mut own = Size {
         bytes: text.len(),
         ..Size::default()
     };
-    if text.contains('*') {
+    if !opts.strict {
         let mut parser = Parser::new_from_str(text);
         while let Ok((ev, _)) = parser.next_token() {
             match ev {
@@ -436,12 +454,18 @@ fn referenced_anchors(text: &str) -> (HashSet<usize>, Size) {
             }
         }
     }
-    let budget = Size {
+    let limit = Size {
         nodes: MAX_ALIAS_NODES.saturating_add(own.nodes.saturating_mul(ALIAS_COPY_RATIO)),
         bytes: MAX_ALIAS_BYTES.saturating_add(own.bytes.saturating_mul(ALIAS_COPY_RATIO)),
         height: 0,
     };
-    (ids, budget)
+    (
+        ids,
+        ExpansionBudget {
+            used: Size::default(),
+            limit,
+        },
+    )
 }
 
 impl Builder<'_> {
@@ -508,7 +532,7 @@ impl Builder<'_> {
                     if stack.len() + size.height > 64 {
                         return Err(YamlError("YAML nesting too deep".into()));
                     }
-                    self.charge(size)?;
+                    self.budget.charge(size)?;
                     Some((self.anchors[&id].0.clone(), 0, size, special))
                 }
                 Event::Scalar(s, style, anchor, tag) => {
@@ -542,7 +566,7 @@ impl Builder<'_> {
                         }
                         None => YVal::Str(s),
                     };
-                    let size = Size::scalar(&v);
+                    let size = Size::node(&v);
                     Some((v, anchor, size, special))
                 }
                 Event::SequenceStart(anchor, tag) => {
@@ -560,7 +584,6 @@ impl Builder<'_> {
                         pending: None,
                         pending_merge: false,
                         merge: Vec::new(),
-                        merged: false,
                         size: Size::default(),
                     }));
                     None
@@ -580,7 +603,7 @@ impl Builder<'_> {
             };
             if let Some((v, anchor, size, special)) = value {
                 if anchor > 0 && self.referenced.contains(&anchor) {
-                    self.charge(size)?;
+                    self.budget.charge(size)?;
                     self.anchors.insert(anchor, (v.clone(), size, special));
                 }
                 if stack.len() > 64 {
@@ -621,8 +644,7 @@ impl Builder<'_> {
                             }
                             Some(k) => {
                                 if std::mem::take(&mut m.pending_merge) {
-                                    m.merge.extend(merge_pairs(v)?);
-                                    m.merged = true;
+                                    m.merge.push(v);
                                 } else {
                                     if let Some(sp) = special {
                                         return Err(sp.constructor_error());
@@ -638,29 +660,24 @@ impl Builder<'_> {
         Ok(docs.into_iter().next())
     }
 
-    /// Count a copy of `size` against the alias budget before it is made.
-    fn charge(&mut self, size: Size) -> Result<(), YamlError> {
-        self.copied.add(size);
-        if self.copied.nodes > self.budget.nodes || self.copied.bytes > self.budget.bytes {
-            return Err(YamlError(format!(
-                "YAML aliases expand to more than {} nodes or {} bytes",
-                self.budget.nodes, self.budget.bytes
-            )));
-        }
-        Ok(())
-    }
-
     /// A finished mapping's pairs and size. With merge keys, merged pairs come
     /// first (`flatten_mapping`), then its own, collapsed as a Python dict
     /// would (first position, last value); with unique keys, no key may
     /// repeat across them.
-    fn flatten(&self, m: MapFrame) -> Result<(Vec<(YVal, YVal)>, Size), YamlError> {
-        if !m.merged {
+    fn flatten(&mut self, m: MapFrame) -> Result<(Vec<(YVal, YVal)>, Size), YamlError> {
+        if m.merge.is_empty() {
             return Ok((m.items, m.size.wrapped()));
         }
-        let mut pairs: Vec<(YVal, YVal)> = Vec::with_capacity(m.merge.len() + m.items.len());
+        // Charge all inputs before expanding or indexing any pairs, including
+        // repeated keys whose values will disappear during dict collapse.
+        self.budget.charge(m.size)?;
+        let mut merged = Vec::new();
+        for operand in m.merge {
+            merged.extend(merge_pairs(operand)?);
+        }
+        let mut pairs: Vec<(YVal, YVal)> = Vec::with_capacity(merged.len() + m.items.len());
         let mut index: HashMap<KeyId, usize> = HashMap::new();
-        for (position, (k, v)) in m.merge.into_iter().chain(m.items).enumerate() {
+        for (position, (k, v)) in merged.into_iter().chain(m.items).enumerate() {
             match index.entry(KeyId::of(&k, position)) {
                 std::collections::hash_map::Entry::Occupied(e) => {
                     if self.opts.unique_keys {
@@ -726,60 +743,71 @@ pub fn py_repr(v: &YVal) -> String {
     }
 }
 
-/// `yaml.safe_load(text)`; `None` for an empty document.
-pub fn load(text: &str, opts: &LoadOpts) -> Result<Option<YVal>, YamlError> {
-    let (referenced, budget) = if opts.strict {
-        (HashSet::new(), Size::default())
-    } else {
-        referenced_anchors(text)
-    };
-    Builder {
+/// Keep the remaining allowance when converting selected parts of a document.
+pub fn load_with_budget(text: &str, opts: &LoadOpts) -> Result<(Option<YVal>, ExpansionBudget), YamlError> {
+    let (referenced, budget) = expansion_inputs(text, opts);
+    let mut builder = Builder {
         opts,
         anchors: HashMap::new(),
         referenced,
-        copied: Size::default(),
         budget,
-    }
-    .load(text)
+    };
+    let value = builder.load(text)?;
+    Ok((value, builder.budget))
+}
+
+/// `yaml.safe_load(text)`; `None` for an empty document.
+pub fn load(text: &str, opts: &LoadOpts) -> Result<Option<YVal>, YamlError> {
+    load_with_budget(text, opts).map(|(value, _)| value)
 }
 
 pub fn safe_load(text: &str) -> Result<Option<YVal>, YamlError> {
     load(text, &LoadOpts::default())
 }
 
-/// Convert to JSON. Non-string keys are stringified the way `json.dumps`
-/// would (ints/floats/bools/None); timestamps become their `str()` form.
-pub fn to_json(v: &YVal) -> Value {
-    match v {
-        YVal::Null => Value::Null,
-        YVal::Bool(b) => Value::Bool(*b),
-        YVal::Int(i) => Value::from(*i),
-        YVal::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        YVal::Str(s) | YVal::Timestamp(s) => Value::String(s.clone()),
-        YVal::Seq(items) => Value::Array(items.iter().map(to_json).collect()),
-        YVal::Map(items) => {
-            let mut m = Map::new();
-            for (k, val) in items {
-                let key = match k {
-                    YVal::Str(s) | YVal::Timestamp(s) => s.clone(),
-                    YVal::Int(i) => i.to_string(),
-                    YVal::Bool(b) => {
-                        if *b {
-                            "true".into()
-                        } else {
-                            "false".into()
-                        }
-                    }
-                    YVal::Null => "null".into(),
-                    YVal::Float(f) => crate::pyjson::py_float_repr(*f),
-                    other => crate::pyjson::dumps_compact(&to_json(other)),
-                };
-                m.insert(key, to_json(val));
+pub fn load_json(text: &str, opts: &LoadOpts) -> Result<Option<Value>, YamlError> {
+    let (value, mut budget) = load_with_budget(text, opts)?;
+    value.map(|v| budget.convert(&v)).transpose()
+}
+
+impl ExpansionBudget {
+    /// Charge each JSON node before copying it, including mapping keys.
+    pub fn convert(&mut self, v: &YVal) -> Result<Value, YamlError> {
+        self.charge(Size::node(v))?;
+        Ok(match v {
+            YVal::Null => Value::Null,
+            YVal::Bool(b) => Value::Bool(*b),
+            YVal::Int(i) => Value::from(*i),
+            YVal::Float(f) => serde_json::Number::from_f64(*f)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            YVal::Str(s) | YVal::Timestamp(s) => Value::String(s.clone()),
+            YVal::Seq(items) => {
+                let mut array = Vec::new();
+                for item in items {
+                    array.push(self.convert(item)?);
+                }
+                Value::Array(array)
             }
-            Value::Object(m)
-        }
+            YVal::Map(items) => {
+                let mut m = Map::new();
+                for (k, val) in items {
+                    self.charge(Size::node(k))?;
+                    let key = match k {
+                        YVal::Str(s) | YVal::Timestamp(s) => s.clone(),
+                        YVal::Int(i) => i.to_string(),
+                        YVal::Bool(b) => b.to_string(),
+                        YVal::Null => "null".into(),
+                        YVal::Float(f) => crate::pyjson::py_float_repr(*f),
+                        // SafeLoader rejects collection keys. Recursively stringifying
+                        // them would repeatedly escape the previous key's JSON.
+                        YVal::Map(_) | YVal::Seq(_) => return Err(merge_error("found unhashable key")),
+                    };
+                    m.insert(key, self.convert(val)?);
+                }
+                Value::Object(m)
+            }
+        })
     }
 }
 
@@ -821,8 +849,8 @@ mod tests {
         };
         assert!(load("a: &x 1\nb: *x\n", &o).is_err());
         assert!(load("a: 1\na: 2\n", &o).is_err());
-        let v = load("a: [1, 'b']\nc: {d: null}\n", &o).unwrap().unwrap();
-        assert_eq!(to_json(&v), serde_json::json!({"a": [1, "b"], "c": {"d": null}}));
+        let v = load_json("a: [1, 'b']\nc: {d: null}\n", &o).unwrap().unwrap();
+        assert_eq!(v, serde_json::json!({"a": [1, "b"], "c": {"d": null}}));
     }
 
     /// `levels` anchors, each holding the previous one twice: in a list, or
@@ -879,22 +907,53 @@ mod tests {
     }
 
     #[test]
+    fn merges_and_json_share_the_alias_budget() {
+        // About 62k copied nodes. Expanding the merge must count all inputs
+        // even though its 240 identical keys collapse into just one.
+        let base = format!("base: &b {{items: [{}]}}\n", vec!["x"; 256].join(", "));
+        let copies = vec!["*b"; 240].join(", ");
+        let merged = format!("{base}merged: {{<<: [{copies}]}}\n");
+        assert!(safe_load(&merged).unwrap_err().0.starts_with("YAML aliases expand"));
+
+        // The aliases fit on their own, but copying them into JSON doesn't.
+        let doc = format!("{base}copies: [{copies}]\n");
+        assert!(safe_load(&doc).is_ok());
+        assert!(
+            load_json(&doc, &LoadOpts::default())
+                .unwrap_err()
+                .0
+                .starts_with("YAML aliases expand")
+        );
+
+        // The same applies to scalar bytes, even when the string is a mapping key.
+        let wide = format!("base: &b {{'{}': 1}}\ncopies: [{copies}]\n", "x".repeat(48 * 1024));
+        assert!(safe_load(&wide).is_ok());
+        assert!(
+            load_json(&wide, &LoadOpts::default())
+                .unwrap_err()
+                .0
+                .starts_with("YAML aliases expand")
+        );
+        assert!(
+            load_json("? [a, b]\n: 1\n", &LoadOpts::default())
+                .unwrap_err()
+                .0
+                .contains("unhashable key")
+        );
+    }
+
+    #[test]
     fn aliases_within_the_budget_and_unreferenced_anchors_load() {
+        let json = |text: &str| load_json(text, &LoadOpts::default()).unwrap().unwrap();
         // 2^12 leaves: well inside the budget.
-        let v = to_json(&safe_load(&doubling(12, false)).unwrap().unwrap());
+        let v = json(&doubling(12, false));
         assert_eq!(v["a11"].to_string().matches('x').count(), 1 << 12);
         // An anchor no alias refers to is never copied, whatever its size.
         let big = format!("root: &r [{}]\n", vec!["1"; MAX_ALIAS_NODES + 10].join(", "));
-        assert_eq!(
-            to_json(&safe_load(&big).unwrap().unwrap())["root"]
-                .as_array()
-                .unwrap()
-                .len(),
-            MAX_ALIAS_NODES + 10
-        );
+        assert_eq!(json(&big)["root"].as_array().unwrap().len(), MAX_ALIAS_NODES + 10);
         let shared = "base: &b {k: [1, 2]}\nuses: [*b, *b, *b]\n";
         assert_eq!(
-            to_json(&safe_load(shared).unwrap().unwrap())["uses"],
+            json(shared)["uses"],
             serde_json::json!([{"k": [1, 2]}, {"k": [1, 2]}, {"k": [1, 2]}])
         );
         // Merging the same mapping twice collapses as a dict does, so a chain of them stays small.
@@ -902,7 +961,7 @@ mod tests {
         for i in 1..60 {
             chain.push_str(&format!("m{i}: &m{i} {{<<: [*m{p}, *m{p}], k{i}: {i}}}\n", p = i - 1));
         }
-        let v = to_json(&safe_load(&chain).unwrap().unwrap());
+        let v = json(&chain);
         assert_eq!(v["m59"].as_object().unwrap().len(), 60);
         // The budget grows with the document: a large policy merging shared
         // defaults into every entry copies more than the floor and still loads.
@@ -912,7 +971,7 @@ mod tests {
         for i in 0..6000 {
             fleet.push_str(&format!("  - {{<<: *d, store_key: s{i}}}\n"));
         }
-        let v = to_json(&safe_load(&fleet).unwrap().unwrap());
+        let v = json(&fleet);
         assert_eq!(v["stores"].as_array().unwrap().len(), 6000);
         assert_eq!(v["stores"][5999].as_object().unwrap().len(), 11);
     }
@@ -937,7 +996,7 @@ mod tests {
             unique_keys: true,
             ..policy
         };
-        let ok = |text: &str, o: &LoadOpts| to_json(&load(text, o).unwrap().unwrap());
+        let ok = |text: &str, o: &LoadOpts| load_json(text, o).unwrap().unwrap();
         let err = |text: &str, o: &LoadOpts| load(text, o).unwrap_err().0;
         use serde_json::json;
         for o in [&policy, &raw] {

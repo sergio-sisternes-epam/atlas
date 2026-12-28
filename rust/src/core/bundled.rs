@@ -2,11 +2,31 @@
 //! has no skill checkout beside it ([`crate::core::schema::skill_root`] is
 //! `None`), so it reads these copies instead of `references/` on disk.
 
+use serde_json::{Map, Value};
+use std::path::Path;
+
 /// `references/SCHEMA.contract.json`.
 pub const CONTRACT: &str = include_str!("../../../references/SCHEMA.contract.json");
 
 /// `references/contracts/<CONTRACT_VERSION>/CONTRACT.json`.
 pub const LOCKED_CONTRACT: &str = include_str!("../../../references/contracts/0.14.0/CONTRACT.json");
+
+/// A missing, unreadable or incomplete checkout contract must never turn
+/// package checks off. The embedded copy is a build-time invariant.
+pub fn package_contract(
+    path: Option<&Path>,
+    bundled: &str,
+    usable: impl Fn(&Map<String, Value>) -> bool,
+) -> Map<String, Value> {
+    let parse = |text: &str| match crate::core::jsonutil::loads(text) {
+        Ok(Value::Object(obj)) if usable(&obj) => Some(obj),
+        _ => None,
+    };
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .as_deref()
+        .and_then(parse)
+        .unwrap_or_else(|| parse(bundled).expect("valid bundled Atlas contract"))
+}
 
 /// `references/templates/*.md`, in `sorted(os.listdir())` order.
 pub const TEMPLATES: &[(&str, &[u8])] = &[
@@ -48,7 +68,6 @@ pub fn template_label(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn references() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("references")

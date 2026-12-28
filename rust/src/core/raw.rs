@@ -100,12 +100,11 @@ pub fn load_yaml(text: &str) -> Result<Option<Value>, pyyaml::YamlError> {
         unique_keys: true,
         ..Default::default()
     };
-    match pyyaml::load(text, &opts) {
-        Ok(v) => Ok(v.map(|v| pyyaml::to_json(&v))),
+    match pyyaml::load_json(text, &opts) {
         Err(e) if e.0.starts_with("duplicate key ") || e.0 == "found an unhashable key" => {
             Err(pyyaml::YamlError(format!("while constructing a mapping\n{}", e.0)))
         }
-        Err(e) => Err(e),
+        result => result,
     }
 }
 

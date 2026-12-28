@@ -1891,8 +1891,19 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         "reason": "",
         "status": "skipped",
     }
+    rust_argv = list(argv)
     try:
         inv = parse_invocation(argv)
+        # Shared trees and output-only isolation never rebase the store.
+        # Expand named homes for Rust there too, without changing Python's argv.
+        root = inv.params.get("root")
+        if root and root.startswith("~") and "root" in inv.options:
+            expanded = str(Path(root).expanduser())
+            rust_argv = _rewrite(rust_argv, inv.options["root"], expanded)
+            check = parse_invocation(rust_argv)
+            if check.command != inv.command or check.params != {**inv.params, "root": expanded}:
+                raise NotIsolatable("expanded root could not be verified")
+            inv = check
         report["command"] = inv.command
         report["classification"] = inv.kind
         report["reason"] = inv.reason
@@ -1911,7 +1922,7 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         reason = inv.reason if inv.kind == MUTATING else "; ".join(filter(None, [inv.reason, GIT_ISOLATION_REASON]))
         report["reason"] = reason
         try:
-            iso = prepare_isolation(inv, argv, cwd, env)
+            iso = prepare_isolation(inv, rust_argv, cwd, env)
         except NotIsolatable as e:
             rust_skip = SKIPPED_NOT_ISOLATABLE if inv.kind == MUTATING else SKIPPED_GIT_NOT_ISOLATABLE
             report["reason"] = f"{reason}; {e}"
@@ -1929,7 +1940,7 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
     try:
         before = snapshot_tree(iso.source, git_detail="tree") if iso is not None and iso.copy != iso.source else None
         py, rs = _Run(), _Run()
-        rust_args = [prog, *(iso.argv if iso else argv)]
+        rust_args = [prog, *(iso.argv if iso else rust_argv)]
         threads = [
             threading.Thread(target=_run_child, args=(py_args,), kwargs=dict(executable=None, cwd=cwd, env=py_env, stdin=None, capture=True, result=py)),
             threading.Thread(

@@ -210,28 +210,24 @@ fn init_locked(r: &Path, version: &str, force: bool, as_json: bool) -> i32 {
         return crash(oserror(&e, &tmpl_dst));
     }
     let mut copied: Vec<String> = Vec::new();
-    match &tmpl_src {
-        Some(tmpl_src) if tmpl_src.is_dir() => {
-            let names: Vec<String> = paths::sorted_listdir(tmpl_src)
-                .into_iter()
-                .filter(|n| n.ends_with(".md"))
-                .collect();
-            for n in names {
-                if let Err(e) = copy2(&tmpl_src.join(&n), &tmpl_dst.join(&n)) {
-                    return crash(oserror(&e, &tmpl_src.join(&n)));
-                }
-                copied.push(n);
+    if let Some(tmpl_src) = tmpl_src {
+        for n in paths::sorted_listdir(&tmpl_src)
+            .into_iter()
+            .filter(|n| n.ends_with(".md"))
+        {
+            if let Err(e) = copy2(&tmpl_src.join(&n), &tmpl_dst.join(&n)) {
+                return crash(oserror(&e, &tmpl_src.join(&n)));
             }
+            copied.push(n);
         }
-        Some(_) => {}
-        None => {
-            for (n, data) in crate::core::bundled::TEMPLATES {
-                let dst = tmpl_dst.join(n);
-                if let Err(e) = std::fs::write(&dst, data) {
-                    return crash(oserror(&e, &dst));
-                }
-                copied.push((*n).to_string());
+    }
+    if copied.is_empty() {
+        for (n, data) in crate::core::bundled::TEMPLATES {
+            let dst = tmpl_dst.join(n);
+            if let Err(e) = std::fs::write(&dst, data) {
+                return crash(oserror(&e, &dst));
             }
+            copied.push((*n).to_string());
         }
     }
     let atlas_id = schema["atlas_id"].as_str().unwrap_or_default().to_string();

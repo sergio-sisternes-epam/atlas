@@ -71,21 +71,15 @@ pub fn contract_path() -> Option<PathBuf> {
     })
 }
 
-/// The shipped contract 0.14.0 document (empty when missing). Cached.
+/// The shipped contract 0.14.0 document, falling back to the bundled copy. Cached.
 pub fn locked_contract() -> &'static Obj {
     static CACHE: OnceLock<Obj> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let text = match contract_path() {
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(_) => return Obj::new(),
-            },
-            None => crate::core::bundled::LOCKED_CONTRACT.to_string(),
-        };
-        match crate::core::jsonutil::loads(&text) {
-            Ok(Value::Object(m)) => m,
-            _ => Obj::new(),
-        }
+        crate::core::bundled::package_contract(contract_path().as_deref(), crate::core::bundled::LOCKED_CONTRACT, |c| {
+            c.get("diagnostics")
+                .and_then(Value::as_object)
+                .is_some_and(|d| !d.is_empty())
+        })
     })
 }
 

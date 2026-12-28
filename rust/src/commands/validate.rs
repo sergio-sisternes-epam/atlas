@@ -169,7 +169,7 @@ pub fn run_args(a: &ValidateArgs) -> i32 {
                 critical.push(crit("schema_shape", &contract_name, msg.clone()));
             }
             if shape_msgs.is_empty() {
-                for msg in validate_against_contract(&merged, load_contract().as_ref()) {
+                for msg in validate_against_contract(&merged, &load_contract()) {
                     critical.push(crit("schema_contract", &contract_name, msg));
                 }
                 if schema_version(Some(&merged)) == "2.0" {

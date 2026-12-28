@@ -1,5 +1,6 @@
 //! Port of `scripts/atlas_cli/core/schema.py`.
 
+use crate::core::bundled;
 use crate::core::paths::{
     CONTRACT_NAME, SCHEMA_NAME, is_symlink_entry, note_skipped_symlink, regular_file, skipping_symlinks,
 };
@@ -255,14 +256,20 @@ thread_local! {
 /// resources never stand in for the bundled ones.
 fn holds_atlas_package(d: &Path) -> bool {
     let refs = d.join("references");
+    let templates = refs.join("templates");
     refs.join("SCHEMA.contract.json").is_file()
         && refs
             .join("contracts")
             .join(crate::core::capabilities::CONTRACT_VERSION)
             .join("CONTRACT.json")
             .is_file()
-        && refs.join("templates").is_dir()
         && d.join("scripts").join("atlas_cli").join("__init__.py").is_file()
+        && bundled::TEMPLATES.iter().all(|(name, _)| {
+            templates
+                .join(name)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
 }
 
 fn find_skill_root(exe: Option<&Path>, build_checkout: Option<&Path>) -> Option<PathBuf> {
@@ -273,21 +280,13 @@ fn find_skill_root(exe: Option<&Path>, build_checkout: Option<&Path>) -> Option<
         .map(Path::to_path_buf)
 }
 
-pub fn load_contract() -> Option<Schema> {
-    let text = match skill_root() {
-        Some(root) => {
-            let path = root.join("references").join("SCHEMA.contract.json");
-            if !path.is_file() {
-                return None;
-            }
-            std::fs::read_to_string(&path).ok()?
-        }
-        None => crate::core::bundled::CONTRACT.to_string(),
-    };
-    match crate::core::jsonutil::loads(&text) {
-        Ok(Value::Object(m)) => Some(m),
-        _ => None,
-    }
+pub fn load_contract() -> Schema {
+    let path = skill_root().map(|root| root.join("references").join("SCHEMA.contract.json"));
+    bundled::package_contract(path.as_deref(), bundled::CONTRACT, |c| {
+        c.get("required_root_fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| !fields.is_empty() && fields.iter().all(Value::is_string))
+    })
 }
 
 pub fn recommended_types(schema: &Schema) -> Vec<String> {
@@ -319,20 +318,12 @@ pub fn page_contract(schema: &Schema) -> Schema {
 }
 
 /// Layer 1: live SCHEMA must carry the contract's required root fields.
-pub fn validate_against_contract(schema: &Schema, contract: Option<&Schema>) -> Vec<String> {
-    let Some(contract) = contract.filter(|c| !c.is_empty()) else {
-        return Vec::new();
-    };
-    let mut errs = Vec::new();
-    if let Some(v) = contract.get("required_root_fields") {
-        for key in py_iter(v) {
-            let k = pyval::str_(&key);
-            if !(key.is_string() && schema.contains_key(&k)) {
-                errs.push(format!("SCHEMA missing contract field: {k}"));
-            }
-        }
-    }
-    errs
+pub fn validate_against_contract(schema: &Schema, contract: &Schema) -> Vec<String> {
+    required_root_fields(contract)
+        .into_iter()
+        .filter(|k| !schema.contains_key(k))
+        .map(|k| format!("SCHEMA missing contract field: {k}"))
+        .collect()
 }
 
 /// Recommended types that have no by_type block and are not marked unconstrained.
@@ -538,7 +529,11 @@ mod tests {
                 .join("contracts")
                 .join(crate::core::capabilities::CONTRACT_VERSION);
             std::fs::create_dir_all(&contracts).unwrap();
-            std::fs::create_dir_all(d.join("references").join("templates")).unwrap();
+            let templates = d.join("references").join("templates");
+            std::fs::create_dir_all(&templates).unwrap();
+            for (name, data) in bundled::TEMPLATES {
+                std::fs::write(templates.join(name), data).unwrap();
+            }
             std::fs::create_dir_all(d.join("scripts").join("atlas_cli")).unwrap();
             std::fs::write(contracts.join("CONTRACT.json"), "{}").unwrap();
             std::fs::write(d.join("references").join("SCHEMA.contract.json"), "{}").unwrap();
@@ -571,6 +566,7 @@ mod tests {
         for part in [
             Path::new("references/SCHEMA.contract.json"),
             Path::new("scripts/atlas_cli/__init__.py"),
+            Path::new("references/templates/decision.md"),
         ] {
             package(&consumer);
             assert_eq!(find_skill_root(Some(&vendored), Some(&gone)), Some(consumer.clone()));
@@ -582,16 +578,23 @@ mod tests {
                 part.display()
             );
         }
-        std::fs::remove_dir_all(checkout.join("references").join("templates")).unwrap();
+        let templates = checkout.join("references").join("templates");
+        std::fs::remove_dir_all(&templates).unwrap();
+        assert_eq!(find_skill_root(Some(&installed), Some(&checkout)), None);
+        std::fs::create_dir(&templates).unwrap();
         assert_eq!(find_skill_root(Some(&installed), Some(&checkout)), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn installed_binary_loads_the_bundled_contract() {
-        let disk = load_contract().expect("checkout contract");
+        let disk = load_contract();
         AS_INSTALLED.set(true);
-        assert_eq!(load_contract(), Some(disk));
+        assert_eq!(load_contract(), disk);
+        assert!(
+            validate_against_contract(&Schema::new(), &load_contract())
+                .contains(&"SCHEMA missing contract field: atlas_id".to_string())
+        );
     }
 
     #[test]
