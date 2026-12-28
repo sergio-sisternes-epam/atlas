@@ -68,8 +68,9 @@ Local builds and explicit overrides are not version-checked.
   keep a symbolic link, hard link, git variable, `core.worktree`,
   `commondir`, `--into`, `structure.staging_dir` or `ATLAS_INDEX_ROOT`
   leading out of it, or a git content filter (`clean`/`smudge`/`process`,
-  Git LFS included) or `log.showSignature` (signature verification) that git
-  would run from it;
+  Git LFS included), custom submodule update command
+  (`submodule.<name>.update=!...`) or `log.showSignature` (signature
+  verification) that git would run from it;
   the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 

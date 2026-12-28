@@ -2342,6 +2342,99 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual(set(fired.read_text(encoding="utf-8").split()), {str(user)})
         self.assertEqual(self.engine_calls(), [])
 
+    def test_isolation_refuses_custom_submodule_update_commands(self) -> None:
+        user = self.store()
+        env = self.git_env()
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=env)
+        module = user / ".git" / "modules" / "sub"
+        subprocess.run(["git", "init", "-q", "--bare", str(module)], check=True, env=env)
+        argv = ["mount", "github.com/acme/alpha", "--cwd", str(user)]
+        key, command = "submodule.store.update", f"!pwd >> '{self.tmp / 'updated.log'}'"
+
+        def isolate(env: dict[str, str]) -> None:
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env).workdir)
+
+        def git_config(*args: str) -> None:
+            subprocess.run(["git", *args], check=True, env=env)
+
+        isolate(env)
+        for mode in ("checkout", "rebase", "merge", "none"):
+            git_config("-C", str(user), "config", key, mode)
+            isolate(env)
+        git_config("-C", str(user), "config", "--unset-all", key)
+
+        def repository() -> dict[str, str]:
+            git_config("-C", str(user), "config", key, command)
+            return env
+
+        def included() -> dict[str, str]:
+            git_config("config", "-f", str(user / ".git" / "updater.inc"), key, command)
+            git_config("-C", str(user), "config", "include.path", "updater.inc")
+            return env
+
+        def global_() -> dict[str, str]:
+            path = self.tmp / "user.gitconfig"
+            git_config("config", "-f", str(path), key, command)
+            return {**env, "GIT_CONFIG_GLOBAL": str(path)}
+
+        def config_count() -> dict[str, str]:
+            return {**env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": command}
+
+        def config_parameters() -> dict[str, str]:
+            return {**env, "GIT_CONFIG_PARAMETERS": er._sq_quote(f"{key}={command}")}
+
+        def submodule_repository() -> dict[str, str]:
+            git_config("--git-dir", str(module), "config", key, command)
+            return env
+
+        for scope in (repository, included, global_, config_count, config_parameters, submodule_repository):
+            with self.subTest(scope=scope.__name__):
+                with self.assertRaisesRegex(er.NotIsolatable, r"custom submodule update command \(store\) could run from the copy"):
+                    isolate(scope())
+                for gitdir in (user / ".git", module):
+                    subprocess.run(["git", "--git-dir", str(gitdir), "config", "--unset-all", key], env=env)
+                subprocess.run(["git", "-C", str(user), "config", "--unset-all", "include.path"], env=env)
+        # A later value that is not a command wins, as it does for git.
+        git_config("-C", str(user), "config", key, command)
+        isolate({**env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": "checkout"})
+
+    def test_parallel_mount_runs_a_custom_submodule_updater_from_the_live_tree_only(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        env = self.git_env()
+        bare = self.tmp / "remote" / "store.git"
+        remote = local_remote_env(bare, STORE_URL)
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=env)
+        seed = self.tmp / "seed"
+        subprocess.run(["git", "clone", "-q", str(bare), str(seed)], check=True, env=env, capture_output=True)
+        self.assertEqual(self.atlas("init", "--root", str(seed)).returncode, 0)
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "seed store"], check=True, env=env)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD"], check=True, env=env)
+        proj, rel = self.tmp / "user" / "proj", ".atlas/github.com/example/store"
+        subprocess.run(["git", "init", "-q", str(proj)], check=True, env=env)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "--allow-empty", "-m", "seed"], check=True, env=env)
+        subprocess.run(["git", "-C", str(proj), "submodule", "add", "-q", STORE_URL, rel], check=True, env={**env, **remote}, capture_output=True)
+        subprocess.run(["git", "-C", str(proj), "commit", "-qm", "add store"], check=True, env=env)
+        # As in a fresh clone of the project: listed in .gitmodules, not initialised.
+        subprocess.run(["git", "-C", str(proj), "submodule", "deinit", "-q", "-f", "--", rel], check=True, env=env)
+        shutil.rmtree(proj / ".git" / "modules")
+        updated, updater = self.tmp / "updated.log", self.tmp / "updater"
+        updater.write_text(f"#!/bin/sh\npwd >> '{updated}'\nexec git checkout -q \"$1\"\n", encoding="utf-8")
+        updater.chmod(0o755)
+        subprocess.run(["git", "-C", str(proj), "config", f"submodule.{rel}.update", f"!{updater}"], check=True, env=env)
+        proc = self.atlas(
+            "mount", "github.com/example/store", "--cwd", str(proj), "--json",
+            ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **remote, **self.IDENTITY,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["status"], "mounted", proc.stdout)
+        self.assertEqual(updated.read_text(encoding="utf-8").split("\n"), [str(proj / rel), ""])
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+        self.assertIn(f"custom submodule update command ({rel}) could run from the copy", rep["reason"])
+
     def contract_staging(self, user: Path, value: str) -> bytes:
         contract = user / "SCHEMA.json"
         text = contract.read_text(encoding="utf-8")

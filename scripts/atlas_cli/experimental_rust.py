@@ -61,7 +61,9 @@ classified:
   leads out of the copy, or a git content filter driver with a ``clean``,
   ``smudge`` or ``process`` command in any configuration git reads for the
   copy, Git LFS included: it is a program that git would run from the copy,
-  and switching it off would change what Rust stages; or
+  and switching it off would change what Rust stages; a custom submodule
+  update command (``submodule.<name>.update=!...``), for the same reason:
+  ``git submodule update`` (``mount``) would run it from the copy too; or
   ``log.showSignature``, for the same reason: ``git log`` and
   ``git show`` would run the signature verifier from the copy and print its
   output) run Python only and report
@@ -585,31 +587,36 @@ def _check_gitdirs(source: Path, copy: Path, env: Mapping[str, str] | None = Non
 _FILTER_KEYS = r"^filter\..+\.(clean|smudge|process)$"
 
 
-def _filter_drivers(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> set[str]:
-    """Filter drivers with an effective non-empty command in every scope ``git config`` reads there.
+def _effective_config(args: Sequence[str], cwd: Path, env: Mapping[str, str], pattern: str, what: str) -> dict[str, str | None]:
+    """The last value (``None``: none given) of each key matching ``pattern``, in every scope ``git config`` reads there.
 
     Git keeps the last value of each key across system, global, repository,
-    worktree, included and ``GIT_CONFIG_*`` configuration, and runs nothing for
-    an empty command.
+    worktree, included and ``GIT_CONFIG_*`` configuration.
     """
     if shutil.which("git", path=env.get("PATH", os.defpath)) is None:
-        return set()  # the Rust run finds no git either
+        return {}  # the Rust run finds no git either
     try:
         proc = subprocess.run(
-            ["git", *args, "config", "-z", "--get-regexp", _FILTER_KEYS],
+            ["git", *args, "config", "-z", "--get-regexp", pattern],
             cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", env=dict(env), timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as e:
-        raise NotIsolatable(f"cannot read the git filter configuration ({type(e).__name__})") from e
+        raise NotIsolatable(f"cannot read the git {what} configuration ({type(e).__name__})") from e
     if proc.returncode == 1:
-        return set()
+        return {}
     if proc.returncode != 0:
-        raise NotIsolatable("cannot read the git filter configuration")
+        raise NotIsolatable(f"cannot read the git {what} configuration")
     effective: dict[str, str | None] = {}
     for entry in proc.stdout.split("\0"):
         if entry:
             key, newline, value = entry.partition("\n")
             effective[key] = value if newline else None
+    return effective
+
+
+def _filter_drivers(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> set[str]:
+    """Filter drivers with an effective non-empty command (git runs nothing for an empty one)."""
+    effective = _effective_config(args, cwd, env, _FILTER_KEYS, "filter")
     return {key[len("filter."):key.rindex(".")] for key, value in effective.items() if value != ""}
 
 
@@ -636,6 +643,35 @@ def _check_filters(copy: Path, start: Path, gitdirs: Sequence[Path], rust_env: M
         drivers |= _filter_drivers(["--git-dir", str(gitdir)], copy, scrubbed)
     if drivers:
         raise NotIsolatable(f"git filter driver {', '.join(sorted(drivers))} could run outside the copy")
+
+
+# ``git submodule update`` without an update mode (``mount`` runs ``submodule
+# update --init``) runs ``submodule.<name>.update = !command`` in the submodule.
+_UPDATE_KEYS = r"^submodule\..+\.update$"
+
+
+def _custom_updaters(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> set[str]:
+    """Submodules whose effective ``submodule.<name>.update`` is a ``!command``."""
+    effective = _effective_config(args, cwd, env, _UPDATE_KEYS, "submodule")
+    return {key[len("submodule."):-len(".update")] for key, value in effective.items() if value is not None and value.startswith("!")}
+
+
+def _check_submodule_updaters(copy: Path, start: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
+    """Refuse a copy in which the Rust run's ``git submodule update`` could run a custom update command.
+
+    A ``!command`` update mode is an arbitrary program that may write absolute
+    paths or call a service; run from the live tree by Python and again from
+    the copy by Rust, its effects would happen twice. Switching it off would
+    change what Rust checks out, so, like a content filter, it is refused.
+    Git refuses a ``!command`` in ``.gitmodules``, so only configuration
+    counts, read as :func:`_check_filters` reads it.
+    """
+    names = _custom_updaters([], start, {k: v for k, v in rust_env.items() if k != "GIT_CONFIG"})
+    scrubbed = _scrubbed_git_env(rust_env)
+    for gitdir in gitdirs:
+        names |= _custom_updaters(["--git-dir", str(gitdir)], copy, scrubbed)
+    if names:
+        raise NotIsolatable(f"custom submodule update command ({', '.join(sorted(names))}) could run from the copy")
 
 
 def _shows_signatures(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> bool:
@@ -1009,6 +1045,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             probe_env = rust_env if rust_env is not None else {**_scrubbed_git_env(None), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
             _check_filters(copy, start, gitdirs, probe_env)
             _check_signature_display(copy, start, gitdirs, probe_env)
+            _check_submodule_updaters(copy, start, gitdirs, probe_env)
             for dest in in_tree:
                 raw = p.get(dest)
                 if not raw:
