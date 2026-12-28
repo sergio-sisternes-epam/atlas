@@ -15,6 +15,8 @@ This script picks the archive for the host (or ``--target``), checks its
 SHA-256 against ``SHA256SUMS``, optionally verifies the provenance attestation
 with ``gh attestation verify``, and installs the binary in the versioned
 user cache unless ``--dest`` is given.
+Downloads use ``https://`` only (``file://`` for ``--base-url`` mirrors), and a
+redirect is followed only to another ``https://`` URL.
 It only uses the standard library. Nothing is executed from the download.
 
 Examples::
@@ -152,13 +154,29 @@ def release_base_url(repo: str, tag: str) -> str:
     return f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag)}"
 
 
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another ``https://`` URL (``urlopen`` alone also follows one to plain HTTP)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        target = urllib.parse.urlparse(newurl)
+        if target.scheme != "https":
+            fp.close()
+            source = urllib.parse.urlparse(req.full_url)
+            raise InstallError(
+                f"refusing a redirect from {source.scheme}://{source.hostname or '?'} to "
+                f"{target.scheme or 'an unknown scheme'}://{target.hostname or '?'}: only https:// redirects are followed"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download(url: str, dest: Path) -> None:
     scheme = urllib.parse.urlparse(url).scheme
     if scheme not in {"https", "file"}:
         raise InstallError(f"refusing to download over {scheme or 'an unknown scheme'}: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": "atlas-install-rust-binary"})
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as fh:  # noqa: S310 (scheme checked above)
+        with opener.open(req, timeout=60) as resp, dest.open("wb") as fh:  # noqa: S310 (scheme and redirects checked)
             total = 0
             for chunk in iter(lambda: resp.read(1 << 20), b""):
                 total += len(chunk)

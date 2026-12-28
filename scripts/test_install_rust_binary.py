@@ -4,13 +4,19 @@
 from __future__ import annotations
 
 import contextlib
+import email.message
 import hashlib
+import http.server
 import io
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+import urllib.request
+import urllib.response
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -187,6 +193,84 @@ class EndToEnd(unittest.TestCase):
     def test_refuses_plain_http(self) -> None:
         with self.assertRaises(irb.InstallError):
             irb.download("http://example.invalid/x", self.tmp / "x")
+
+
+class Redirects(unittest.TestCase):
+    """Offline: a stand-in TLS layer answers ``https://`` requests; urllib's own redirect handling does the rest."""
+
+    tearDown = EndToEnd.tearDown
+    run_main = EndToEnd.run_main
+
+    def setUp(self) -> None:
+        EndToEnd.setUp(self)  # type: ignore[arg-type]
+        hits = self.plain_hits = []
+
+        class Plain(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                body = b"tampered\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Plain)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.plain = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def serving(self, routes: dict[str, str | bytes]) -> contextlib.ExitStack:
+        """``https://`` URL -> redirect target (``str``) or body (``bytes``)."""
+
+        class FakeTLS(urllib.request.HTTPSHandler):
+            def https_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:
+                answer, headers = routes[req.full_url], email.message.Message()
+                if isinstance(answer, str):
+                    headers["Location"] = answer
+                body = answer if isinstance(answer, bytes) else b""
+                resp = urllib.response.addinfourl(io.BytesIO(body), headers, req.full_url, 200 if body else 302)
+                resp.msg = "OK" if body else "Found"
+                return resp
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(urllib.request, "HTTPSHandler", FakeTLS))
+        stack.enter_context(patch.object(urllib.request, "_opener", None))
+        return stack
+
+    def test_refuses_a_redirect_to_plain_http(self) -> None:
+        base = "https://mirror.invalid/rel"
+        for name in ("SHA256SUMS", self.name):
+            with self.subTest(name=name), self.serving({f"{base}/{name}": f"{self.plain}/{name}"}):
+                dest = self.tmp / name
+                with self.assertRaisesRegex(irb.InstallError, "refusing a redirect from https://mirror.invalid to http://127.0.0.1: only https:// redirects are followed"):
+                    irb.download(f"{base}/{name}", dest)
+                self.assertFalse(dest.exists())
+        self.assertEqual(self.plain_hits, [])
+
+    def test_follows_https_redirects_and_refuses_a_later_downgrade(self) -> None:
+        base, objects = "https://mirror.invalid/rel", "https://objects.mirror.invalid"
+        routes: dict[str, str | bytes] = {
+            f"{base}/SHA256SUMS": f"{objects}/sums",
+            f"{objects}/sums": (self.mirror / "SHA256SUMS").read_bytes(),
+            f"{base}/{self.name}": f"{objects}/archive",
+            f"{objects}/archive": (self.mirror / self.name).read_bytes(),
+        }
+        with self.serving(routes):
+            code, _out, err = self.run_main("--base-url", base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.tmp / "bin" / "atlas-rs").read_bytes(), b"#!fake binary\n")
+        shutil.rmtree(self.tmp / "bin")
+        routes[f"{objects}/archive"] = f"{self.plain}/archive"
+        with self.serving(routes):
+            code, _out, err = self.run_main("--base-url", base)
+        self.assertEqual(code, 1)
+        self.assertIn("refusing a redirect from https://objects.mirror.invalid to http://127.0.0.1", err)
+        self.assertFalse((self.tmp / "bin").exists())
+        self.assertEqual(self.plain_hits, [])
 
 
 if __name__ == "__main__":

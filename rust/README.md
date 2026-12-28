@@ -170,7 +170,8 @@ on Unix or `%LOCALAPPDATA%\atlas\bin\<version>\atlas-rs.exe` (fallback
 `~/AppData/Local`) on Windows. Use `--version` or `--tag` for another release
 or `--dest` for another directory.
 
-The installer detects the target, downloads the archive and `SHA256SUMS`,
+The installer detects the target, downloads the archive and `SHA256SUMS`
+over `https://` (it follows a redirect only to another `https://` URL),
 refuses a checksum mismatch, extracts only the binary and prints the
 `ATLAS_RUST_BIN` and `ATLAS_CLI_ENGINE` settings to use. With
 `--verify-attestation` it also runs

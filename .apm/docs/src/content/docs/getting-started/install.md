@@ -183,7 +183,8 @@ A GitHub Release that carries native binaries has these assets:
 | `binary-manifest.json` | `version`, `tag` and, per target, the archive `file` and its `sha256`. |
 
 Every archive and the manifest also carry a GitHub build-provenance
-attestation. The installer downloads the archive for your platform, checks it
+attestation. The installer downloads the archive for your platform over
+`https://` (following a redirect only to another `https://` URL), checks it
 against `SHA256SUMS` and installs only the binary. With no arguments it
 installs the version of the Atlas package containing the script:
 
