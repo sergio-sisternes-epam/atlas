@@ -1769,6 +1769,23 @@ class ExperimentalLauncher(unittest.TestCase):
             self.assertEqual(fires(iso.copy, iso.env), [])
         finally:
             shutil.rmtree(iso.workdir)
+        # The launcher's own snapshot git commands start no monitor from the copy either
+        # (``quiet`` also drops any inherited command-scope git configuration).
+        monitor.write_text(f"#!/bin/sh\npwd >> '{fired}'\nexit 1\n", encoding="utf-8")
+        with patch.dict(os.environ, quiet, clear=True):
+            iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, quiet)
+            try:
+                fired.unlink(missing_ok=True)
+                self.assertIn(".git#status", er.snapshot_tree(iso.copy))
+                self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
+            finally:
+                shutil.rmtree(iso.workdir)
+            fired.unlink(missing_ok=True)
+            proc = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        ran_in = set(fired.read_text(encoding="utf-8").split()) if fired.exists() else set()
+        self.assertLessEqual(ran_in, {str(user)})
 
     IDENTITY = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
 

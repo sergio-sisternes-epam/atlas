@@ -37,7 +37,8 @@ classified:
   ``promote`` act on, rewritten in the copied contract for the run and
   restored before the comparison) and ``ATLAS_INDEX_ROOT`` rebased into it,
   git discovery stopped at it, git hooks (``.git/hooks`` and any
-  ``core.hooksPath``) and ``core.fsmonitor`` disabled for the Rust run, and
+  ``core.hooksPath``) and ``core.fsmonitor`` disabled for the Rust run (and
+  ``core.fsmonitor`` for the launcher's own snapshot git commands), and
   output directories (``--out``, ``--staging``) and the fleet-policy
   freshness state redirected; the resulting file trees are compared as well
   as the outputs (a hook that changes what Python commits therefore shows up
@@ -1039,9 +1040,10 @@ INDEX_DIRS = (".atlas/indexes/", ".atlas-index/")
 
 
 def _git(repo: Path, *args: str) -> str:
+    # Snapshots also run in the copy: no repository-configured fsmonitor may start from there.
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo), *args],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
             capture_output=True,
             text=True,
             env={k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"},
