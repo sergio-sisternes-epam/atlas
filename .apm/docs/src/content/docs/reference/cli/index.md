@@ -25,7 +25,7 @@ See [Install](/atlas/getting-started/install/).
 
 ```text
 $ atlas --version
-atlas, version 0.14.2
+atlas, version 0.15.0
 ```
 
 `--version` is accepted at the top level. `-h` and `--help` work on every command and group. The top-level help lists the commands and ends with the gate legend. The usage line names the script that was run, so through the shorthand it shows `atlas.py`:

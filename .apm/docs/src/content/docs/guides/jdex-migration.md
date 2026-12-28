@@ -235,7 +235,7 @@ plans you no longer need. Excerpt of the plan (the registry text is omitted):
   "migration_id": "01MAR2MSN3YSBAKSRVNQGB28EZ",
   "store_key": "github.com/example-org/example-atlas",
   "base_revision": "861486cef944ba5a16a8150d1983ee8a6595b3e2",
-  "tool_version": "atlas 0.14.2 / jdex 0.1.1",
+  "tool_version": "atlas 0.15.0 / jdex 0.1.1",
   "confidentiality_boundary": "standard",
   "legacy_units": [{"src": "payments", "id": "10.11", "legacy": true}],
   "triage": [],

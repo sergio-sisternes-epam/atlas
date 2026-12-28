@@ -25,7 +25,7 @@ Both adapters fail closed, with exit `2`, unless the root holds **exactly one** 
 
 ## Step 2a: Call the reusable workflow (preferred)
 
-Copy `references/ci/github-actions.caller.yml` to `.github/workflows/atlas-compile.yml` in the store repository. It pins the shipped release, `v0.14.2`:
+Copy `references/ci/github-actions.caller.yml` to `.github/workflows/atlas-compile.yml` in the store repository. It pins the shipped release, `v0.15.0`:
 
 ```yaml
 # Preferred mount workflow when the Atlas repository grants reusable-workflow access.
@@ -41,10 +41,10 @@ permissions:
 
 jobs:
   compile:
-    uses: sergio-sisternes-epam/atlas/.github/workflows/atlas-compile.yml@v0.14.2
+    uses: sergio-sisternes-epam/atlas/.github/workflows/atlas-compile.yml@v0.15.0
     with:
       root: .
-      atlas_ref: v0.14.2
+      atlas_ref: v0.15.0
     secrets:
       ATLAS_CLI_TOKEN: ${{ secrets.ATLAS_CLI_TOKEN }}
 ```
@@ -54,7 +54,7 @@ Reusable workflow inputs:
 | Option | Value | Default | Meaning |
 | --- | --- | --- | --- |
 | `root` | path | `.` | Folder that holds the contract file, in the caller repository. |
-| `atlas_ref` | tag or 40-character SHA | `v0.14.2` | Immutable Atlas CLI ref. |
+| `atlas_ref` | tag or 40-character SHA | `v0.15.0` | Immutable Atlas CLI ref. |
 | `atlas_repo` | `owner/repo` | `sergio-sisternes-epam/atlas` | Repository that contains `scripts/atlas.py`. |
 | `ATLAS_CLI_TOKEN` (secret) | token | `github.token` | Read-only contents token. Needed only when `atlas_repo` is private. |
 
@@ -78,7 +78,7 @@ jobs:
       ATLAS_CLI_TOKEN: ${{ secrets.ATLAS_CLI_TOKEN }}
 ```
 
-A 40-character SHA skips the tag lookup and is downloaded directly. Use this on a test branch only. Once `v0.15.0` is tagged, switch both values to that tag.
+A 40-character SHA skips the tag lookup and is downloaded directly. Use this on a test branch only. Once the release you are testing is tagged, switch both values to that tag.
 
 ## Step 2b: Copy in the self-contained workflow (fallback)
 
@@ -87,7 +87,7 @@ Copy [`references/ci/github-actions.compile.yml`](https://github.com/sergio-sist
 ```yaml
     env:
       ATLAS_ROOT: .
-      ATLAS_REF: v0.14.2
+      ATLAS_REF: v0.15.0
       ATLAS_REPO: sergio-sisternes-epam/atlas
 ```
 

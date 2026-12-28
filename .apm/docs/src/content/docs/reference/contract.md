@@ -276,7 +276,7 @@ The contract decides only whether a store is technically valid. All four raw/JDe
 
 ## atlas_release stamps
 
-`atlas_release` names a version of the contract format. It is not the Atlas product version: the product that reads these stamps reports `atlas, version 0.14.2` from `atlas --version`. The stamp is checked against `memory.layers` and the `capabilities` block, and a mismatch is critical `stamp_shape`.
+`atlas_release` names a version of the contract format. It is not the Atlas product version: the product that reads these stamps reports `atlas, version 0.15.0` from `atlas --version`. The stamp is checked against `memory.layers` and the `capabilities` block, and a mismatch is critical `stamp_shape`.
 
 | `atlas_release` | `memory.layers` | Result |
 |---|---|---|
@@ -290,7 +290,7 @@ The stamps that older contract files carry are listed in [accepted contract shap
 Two rules govern the capability stamp:
 
 - **Capabilities need the capability stamp.** A contract with a `capabilities` key, even an empty `{}`, and any other `atlas_release` fails `stamp_shape`, for example `a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`. `"0.14.0"` without capabilities is valid.
-- **Readers first.** A store must not add a `capabilities` block or take the capability stamp until every reader and writer of that store understands capabilities. A reader that does not support capabilities rejects the store: it reports `stamp_shape` for the `"0.14.0"` stamp and, on a SCHEMA 2.0 store, `schema_v2` for the unknown `capabilities` key. A reader supports capabilities when its `atlas compile --json` output has a `capabilities` key. See [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities).
+- **Readers first.** A store must not add a `capabilities` block or take the capability stamp until every reader and writer of that store understands capabilities. A reader that does not support capabilities rejects the store: it reports `stamp_shape` for the `"0.14.0"` stamp and, on a SCHEMA 2.0 store, `schema_v2` for the unknown `capabilities` key. A reader supports capabilities when its `atlas compile --json` output has a `capabilities` key. See [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-capabilities).
 
 A store must also not disable a capability while it still holds content that depends on it (raw envelopes, a JDex registry, redirects), unless a validated migration removes or converts that content.
 

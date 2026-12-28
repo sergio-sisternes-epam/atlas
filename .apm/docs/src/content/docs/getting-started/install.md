@@ -92,7 +92,7 @@ atlas --help
 `--version` prints the version of the package you installed, for example:
 
 ```text
-atlas, version 0.14.2
+atlas, version 0.15.0
 ```
 
 The bundled help articles under `$ATLAS_SKILL/references/help/` carry the
