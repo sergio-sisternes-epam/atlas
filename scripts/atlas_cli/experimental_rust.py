@@ -54,7 +54,9 @@ classified:
   filter driver with a ``clean``, ``smudge`` or ``process`` command in any
   configuration git reads for the copy, Git LFS included: it is a program
   that git would run from the copy, and switching it off would change what
-  Rust stages) run Python only and report
+  Rust stages; or ``log.showSignature``, for the same reason: ``git log`` and
+  ``git show`` would run the signature verifier from the copy and print its
+  output) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``.
 """
 
@@ -591,6 +593,38 @@ def _check_filters(copy: Path, start: Path, gitdirs: Sequence[Path], rust_env: M
         raise NotIsolatable(f"git filter driver {', '.join(sorted(drivers))} could run outside the copy")
 
 
+def _shows_signatures(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> bool:
+    """Whether ``log.showSignature`` is in effect for every scope ``git config`` reads there."""
+    if shutil.which("git", path=env.get("PATH", os.defpath)) is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", *args, "config", "--type=bool", "--get", "log.showSignature"],
+            cwd=str(cwd), capture_output=True, text=True, env=dict(env), timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise NotIsolatable(f"cannot read log.showSignature ({type(e).__name__})") from e
+    if proc.returncode not in (0, 1):
+        raise NotIsolatable("cannot read log.showSignature")
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def _check_signature_display(copy: Path, start: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
+    """Refuse a copy in which the Rust run's ``git log`` and ``git show`` would verify signatures.
+
+    With ``log.showSignature`` on they run the signature verifier
+    (``gpg.program``, ``gpg.ssh.program``, ...) for every signed commit they
+    show, which may use the user's live keyring or a key server, and print its
+    output among theirs. Switching it off would change what Rust reads, so,
+    like a content filter, it is refused; configuration is read as
+    :func:`_check_filters` reads it.
+    """
+    probes = [([], start, {k: v for k, v in rust_env.items() if k != "GIT_CONFIG"})]
+    probes += [(["--git-dir", str(gitdir)], copy, _scrubbed_git_env(rust_env)) for gitdir in gitdirs]
+    if any(_shows_signatures(args, cwd, env) for args, cwd, env in probes):
+        raise NotIsolatable("log.showSignature would run the signature verifier from the copy")
+
+
 def _contain_links(sources: Sequence[Path], copy: Path) -> None:
     """Re-point absolute links into the copied tree at the copy; refuse links that still leave it.
 
@@ -888,6 +922,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                 start = start.parent
             probe_env = rust_env if rust_env is not None else {**_scrubbed_git_env(None), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
             _check_filters(copy, start, gitdirs, probe_env)
+            _check_signature_display(copy, start, gitdirs, probe_env)
             for dest in in_tree:
                 raw = p.get(dest)
                 if not raw:

@@ -1975,6 +1975,36 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual((rep["mode"], rep["status"]), ("isolated", "match"), rep)
                 self.assertEqual(rep["fs_diff"]["store"]["python_changes"], rep["fs_diff"]["store"]["rust_changes"], rep)
 
+    def test_isolation_refuses_log_show_signature(self) -> None:
+        fired, signers = self.signers()
+        user, env = self.signing_store("show-signature", signers["openpgp"])
+        argv = ["validate", "--root", str(user)]
+        refused = "log.showSignature would run the signature verifier from the copy"
+
+        def isolate(env: dict[str, str]) -> None:
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env).workdir)
+
+        isolate(env)
+        by_count = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "log.showSignature", "GIT_CONFIG_VALUE_0": "yes"}
+        subprocess.run(["git", "-C", str(user), "config", "log.showSignature", "true"], check=True, env=env)
+        for label, scoped in (("repository", env), ("GIT_CONFIG_COUNT", {**env, **by_count})):
+            if label != "repository":
+                subprocess.run(["git", "-C", str(user), "config", "--unset", "log.showSignature"], check=True, env=env)
+            with self.subTest(scope=label):
+                fired.unlink(missing_ok=True)
+                subprocess.run(["git", "-C", str(user), "log", "--format=%s"], check=True, env=scoped, capture_output=True)
+                self.assertEqual(fired.read_text(encoding="utf-8").split(), [str(user)])
+                with self.assertRaisesRegex(er.NotIsolatable, refused):
+                    isolate(scoped)
+        # A later command-scope false switches it off again.
+        isolate({**env, **by_count, "GIT_CONFIG_PARAMETERS": er._sq_quote("log.showSignature=false")})
+        subprocess.run(["git", "-C", str(user), "config", "log.showSignature", "true"], check=True, env=env)
+        proc = self.atlas("validate", "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+        self.assertIn(refused, rep["reason"])
+        self.assertEqual(self.engine_calls(), [])
+
     IDENTITY = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
 
     def filter_store(self, name: str, repo: Path | None = None) -> tuple[Path, dict[str, str]]:
