@@ -54,10 +54,19 @@ Local builds and explicit overrides are not version-checked.
   the result; a one-line `atlas-parity: {...}` JSON report follows on stderr
   (or goes to `ATLAS_PARALLEL_DIFF_LOG`); its `argv` masks the user
   information, query and fragment of URLs and of the `--source-uri` value.
-  Read-only commands run both engines on the same tree. Mutating commands
+  Read-only commands run both engines on the same tree, except where git may
+  run: read-only commands still start git (`mv --dry-run` and
+  `jdex archive --dry-run` check for a dirty tree), and git runs a
+  repository's `core.fsmonitor` hook and `clean`/`process` filters from the
+  tree it works in, so a read-only command on a store in a git work tree or
+  mesh project, or with a git location variable such as `GIT_DIR` set, is
+  isolated like a mutating one and those programs run for Python only (when
+  the store is not isolatable, Python runs alone and the report says
+  `"rust": "skipped (read-only command may run git, store not isolatable)"`).
+  Mutating commands
   run Rust on a temporary copy of the store (or its project or git work
   tree), which keeps its hard-link groups inside the copy, with
-  `--root`/`--cwd` rewritten,
+  `--root`/`--cwd` rewritten (`--root ~/store` expanded as Python expands it),
   and compare the resulting file trees as well; the Rust run's repository-local
   git paths (`GIT_DIR`, `GIT_INDEX_FILE`, ...), an absolute `--into`,
   `mount --target` or contract `structure.staging_dir`, a copied git

@@ -67,12 +67,12 @@ The selector variables are removed from the environment of both child engines, s
 
 ### Mutating commands in parallel mode
 
-Parallel mode never lets both engines change the same tree. The launcher parses the command line with the Python CLI's own option definitions and classifies it:
+Parallel mode never lets both engines change the same tree, or run a repository's git programs twice. The launcher parses the command line with the Python CLI's own option definitions and classifies it:
 
 | Class | Commands | Rust run |
 |---|---|---|
-| Read-only | `id`, `resolve`, `--help`, `--version`, `validate`/`compile --dry-run`, `recall status`/`profiles`/`show`/`validate`, `index show`/`status`, `graph nodes`/`edges`/`neighbours`/`drivers`, `evidence` without `--fetch`, `jdex check`/`compliance`/`verify`, `mv --dry-run`, `jdex archive --dry-run`, `schema upgrade` without `--apply`, `memory-migrate --operation assess`/`inventory`, `auth list` | Same tree as Python. |
-| Mutating, isolatable | `init`, `validate`/`compile` without `--dry-run`, `migrate`, `promote`, `schema new`/`install`/`uninstall`/`memory-rung`, `schema upgrade --apply`, `memory-migrate --operation apply`, `recall run`/`activate`/`disable`/`index build`, `graph neighbours --driver nanograph`, `index set`/`unset`/`build`, `mv` and `jdex archive` without `--dry-run`, `evidence show --fetch`, `ingest --bundle` without `--audit-log`, `mount` | A temporary copy of the isolation root, with `--root` and `--cwd` rewritten into the copy. The resulting file trees are compared too. |
+| Read-only | `id`, `resolve`, `--help`, `--version`, `validate`/`compile --dry-run`, `recall status`/`profiles`/`show`/`validate`, `index show`/`status`, `graph nodes`/`edges`/`neighbours`/`drivers`, `evidence` without `--fetch`, `jdex check`/`compliance`/`verify`, `mv --dry-run`, `jdex archive --dry-run`, `schema upgrade` without `--apply`, `memory-migrate --operation assess`/`inventory`, `auth list` | Same tree as Python, unless git may run there: a store (`--root`, or `--cwd`) in a git work tree or an `atlas-mesh.json` project, or a git location variable such as `GIT_DIR`, gets the isolation of a mutating command, so the repository's `core.fsmonitor` hook and `clean`/`process` filters run only for Python. A store that is not isolatable runs Python only; the report says `"rust": "skipped (read-only command may run git, store not isolatable)"`. |
+| Mutating, isolatable | `init`, `validate`/`compile` without `--dry-run`, `migrate`, `promote`, `schema new`/`install`/`uninstall`/`memory-rung`, `schema upgrade --apply`, `memory-migrate --operation apply`, `recall run`/`activate`/`disable`/`index build`, `graph neighbours --driver nanograph`, `index set`/`unset`/`build`, `mv` and `jdex archive` without `--dry-run`, `evidence show --fetch`, `ingest --bundle` without `--audit-log`, `mount` | A temporary copy of the isolation root, with `--root` and `--cwd` rewritten into the copy (`--root ~/store` and `--root ~user/store` expanded as Python expands them). The resulting file trees are compared too. |
 | Mutating, output only | `graph export` (`--out`), `jdex migrate --dry-run` (`--out`, `--staging`) | Same store, with the output paths redirected to a temporary directory and compared. |
 | Not isolatable (`not-isolatable`) | `jdex migrate --apply`/`--publish`/`--rollback`, `ingest` (except `--bundle` without `--audit-log`), `store init`, `store rehost`, `auth login`/`status`/`logout` (each writes the user-level `auth.json`; `status` records the host like `login`), any command line that cannot be parsed or contains `--` | Skipped; the report says `"rust": "skipped (mutating command, store not isolatable)"`. |
 
@@ -92,7 +92,7 @@ Each report is one JSON object:
 | `python`, `rust` | Each engine's `exit_code` and `duration_ms`, plus the `binary` path for Rust. `rust` is a string when the Rust run was skipped, for example because no binary was found. |
 | `exit_code_equal`, `stdout_equal`, `stderr_equal` | Comparisons after normalising the program name (`atlas-rs` and `atlas.py`), temporary root paths and the ids of Rust commits that differ from Python's only by Python's signature. |
 | `json_diff` | When both stdouts parse as JSON: `equal` and the differing key `paths`. |
-| `fs_diff` | For mutating runs: per tree (`store`, and each redirected output option), the paths that differ between the two engines' results, plus each engine's change count for the store; `equal` summarises them. `null` for read-only runs. |
+| `fs_diff` | For isolated runs: per tree (`store`, and each redirected output option), the paths that differ between the two engines' results, plus each engine's change count for the store; `equal` summarises them. `null` for shared-tree runs. |
 
 ## Recall engine precedence
 

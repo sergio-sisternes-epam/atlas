@@ -32,6 +32,7 @@ import hashlib
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -233,10 +234,16 @@ def install(binary: bytes, dest_dir: Path, target: str) -> Path:
     return dest
 
 
-def usage_hint(dest: Path) -> str:
-    if os.name == "nt":
-        return f'  set ATLAS_RUST_BIN={dest}\n  set ATLAS_CLI_ENGINE=rust      (or parallel to compare with the Python CLI)'
-    return f"  export ATLAS_RUST_BIN={dest}\n  export ATLAS_CLI_ENGINE=rust   # or: parallel, to compare with the Python CLI"
+def usage_hint(dest: Path, *, windows: bool | None = None) -> str:
+    """Commands that point the launcher at ``dest``, quoted for the shell they are printed for."""
+    if os.name == "nt" if windows is None else windows:
+        # cmd: quoting the whole assignment keeps spaces and & ^ | < > in the value; PowerShell: '' is a quote.
+        literal = str(dest).replace("'", "''")
+        return (
+            f'  set "ATLAS_RUST_BIN={dest}"\n  set ATLAS_CLI_ENGINE=rust      (or parallel to compare with the Python CLI)\n'
+            f"  PowerShell: $env:ATLAS_RUST_BIN = '{literal}'; $env:ATLAS_CLI_ENGINE = 'rust'"
+        )
+    return f"  export ATLAS_RUST_BIN={shlex.quote(str(dest))}\n  export ATLAS_CLI_ENGINE=rust   # or: parallel, to compare with the Python CLI"
 
 
 def main(argv: list[str] | None = None) -> int:

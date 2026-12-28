@@ -84,6 +84,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -385,6 +386,39 @@ def setup_jdex(ws: Path) -> dict[str, str]:
     return {}
 
 
+# PyYAML merge keys: a list merges first-listed-wins, later ``<<`` keys and own keys override.
+POLICY_YAML_MERGE = """\
+policy_version: "2027.1"
+issued_at: "2026-12-20T00:00:00Z"
+issuer: &issuer test-issuer
+x-defaults:
+  exempt: &exempt {management_classification: exempt, compliance_state: exempted}
+  wave: &wave {migration_wave: 2, steward: *issuer}
+namespaces: [{prefix: example.org/, complete: false}]
+enforcement: {enforcement_at: "2027-06-01T00:00:00+02:00", status: &published published}
+new_store_rule: {effective_from: "2027-02-12", status: *published}
+stores:
+  - &managed
+    store_key: example.org/test-owner/other-store
+    steward: test-steward
+    management_classification: managed
+    confidentiality_boundary: standard
+    migration_wave: 1
+    compliance_state: inventoried
+    provisioned_on: 2026-12-01
+  - <<: [*managed, *exempt]
+    <<: *wave
+    store_key: example.org/test-owner/test-store
+"""
+
+
+def setup_jdex_policy_yaml(ws: Path) -> dict[str, str]:
+    """A JDex store and a YAML fleet policy sharing fields through anchors, aliases and merge keys."""
+    setup_jdex(ws)
+    _write(ws / "policy.yaml", POLICY_YAML_MERGE)
+    return {}
+
+
 def setup_jdex_legacy(ws: Path) -> dict[str, str]:
     """A legacy raw store plus a draft registry and mapping, ready for ``jdex migrate --dry-run``."""
     import v015_testlib as lib
@@ -572,6 +606,7 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "raw-deployed": setup_raw_deployed,
     "raw-alias": setup_raw_alias,
     "jdex": setup_jdex,
+    "jdex-policy-yaml": setup_jdex_policy_yaml,
     "tgrep": setup_tgrep,
     "jdex-legacy": setup_jdex_legacy,
     "git-store": setup_git_store,
@@ -850,6 +885,8 @@ JDEX = [
     C("jdex-check-not-enabled", "jdex", "check", "--root", S, "--json", setup="init1"),
     C("jdex-compliance-json", "jdex", "compliance", "--root", S, "--now", NOW, "--json", setup="jdex"),
     C("jdex-compliance-text", "jdex", "compliance", "--root", S, "--now", NOW, setup="jdex"),
+    C("jdex-compliance-policy-yaml-merge", "jdex", "compliance", "--root", S, "--fleet-policy", "{ws}/policy.yaml", "--now", NOW, "--json", setup="jdex-policy-yaml"),
+    C("validate-policy-yaml-merge", "validate", "--root", S, "--fleet-policy", "{ws}/policy.yaml", "--now", NOW, "--json", setup="jdex-policy-yaml"),
     C("jdex-migrate-dry-run", "jdex", "migrate", "--dry-run", "--root", S, "--jdex", "{ws}/draft-jdex.md", "--mapping", "{ws}/mapping.jsonl", "--out", "{ws}/plans", "--now", NOW, "--json", setup="jdex-legacy"),
     C("jdex-migrate-dry-run-no-registry", "jdex", "migrate", "--dry-run", "--root", S, "--out", "{ws}/plans", "--now", NOW, "--json", setup="git-store"),
     C("jdex-archive-dry-run", "jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", S, "--now", NOW, "--dry-run", "--json", setup="jdex"),
@@ -1269,21 +1306,84 @@ class RustParity(unittest.TestCase):
         if problems:
             self.fail(f"parity case {case.name!r} (args: {' '.join(case.args)}):\n" + "\n".join(problems))
 
+    INSTALLED_CASES = ("init-1.0-json", "init-force", "validate-init1-dry-json", "validate-jdex-now", "jdex-migrate-dry-run", "promote-decision", "memory-migrate-apply")
+
+    def check_installed(self, installed: Path) -> None:
+        cases = {c.name: c for c in CASES if c.name in self.INSTALLED_CASES}
+        self.assertEqual(sorted(cases), sorted(self.INSTALLED_CASES))
+        installed.parent.mkdir(parents=True)
+        shutil.copy2(self.binary_path, installed)
+        for name in self.INSTALLED_CASES:
+            with self.subTest(case=name):
+                case = cases[name]
+                problems = compare(case, self.workspace.python(case), self.workspace.rust(case, installed))
+                self.assertEqual(problems, [], f"parity case {name!r} with the binary at {installed}")
+
     def test_binary_copied_outside_the_checkout(self) -> None:
         """Shipped templates and contracts still apply to an installed binary (bundled when no checkout is found)."""
-        names = ("init-1.0-json", "init-force", "validate-init1-dry-json", "validate-jdex-now", "jdex-migrate-dry-run", "promote-decision", "memory-migrate-apply")
-        cases = {c.name: c for c in CASES if c.name in names}
-        self.assertEqual(sorted(cases), sorted(names))
         with tempfile.TemporaryDirectory(prefix="atlas-rs-installed-") as td:
             installed = Path(td).resolve() / "bin" / self.binary_path.name
             self.assertFalse(installed.is_relative_to(REPO))
-            installed.parent.mkdir()
-            shutil.copy2(self.binary_path, installed)
-            for name in names:
-                with self.subTest(case=name):
-                    case = cases[name]
-                    problems = compare(case, self.workspace.python(case), self.workspace.rust(case, installed))
-                    self.assertEqual(problems, [], f"parity case {name!r} with the binary at {installed}")
+            self.check_installed(installed)
+
+    def test_binary_installed_beneath_a_consumer_repository(self) -> None:
+        """A consumer repository's own ``references/`` and ``scripts/`` are not the Atlas package."""
+        with tempfile.TemporaryDirectory(prefix="atlas-rs-consumer-") as td:
+            consumer = Path(td).resolve() / "consumer"
+            _write(consumer / "references" / "README.md", "Consumer reference notes.\n")
+            _write(consumer / "scripts" / "build.sh", "#!/bin/sh\nexit 0\n")
+            self.check_installed(consumer / "tools" / "bin" / self.binary_path.name)
+
+    def test_yaml_alias_amplification_fails_fast_within_bounds(self) -> None:
+        """Doubling anchors (2^40 nodes if copied) in a fleet policy or raw envelope fail cleanly, not by exhausting memory.
+
+        Rust-only: PyYAML shares an aliased node, so Python loads these at once and stalls only when it later walks them.
+        """
+
+        def doubling(name: str, merge: bool) -> str:
+            lines = [f"{name}0: &{name}0 " + ("{k0: [x, x]}" if merge else "[x, x]")]
+            for i in range(1, 40):
+                p = f"*{name}{i - 1}"
+                lines.append(f"{name}{i}: &{name}{i} " + (f"{{<<: {p}, k{i}: {p}}}" if merge else f"[{p}, {p}]"))
+            return "\n".join(lines) + "\n"
+
+        def limit() -> None:
+            import resource
+
+            resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+
+        def run(ws: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], float]:
+            started = time.monotonic()
+            proc = subprocess.run([str(self.binary_path), *args], cwd=ws, env=run_env(ws), capture_output=True, text=True,
+                                  timeout=60, preexec_fn=limit if os.name == "posix" else None)
+            return proc, time.monotonic() - started
+
+        budget = r"YAML aliases expand to more than \d+ nodes or \d+ bytes"
+        with tempfile.TemporaryDirectory(prefix="atlas-rs-alias-") as td:
+            pol_ws = Path(td).resolve() / "policy"
+            (pol_ws / "home").mkdir(parents=True)
+            setup_jdex(pol_ws)
+            for merge in (False, True):
+                with self.subTest(policy="merge" if merge else "list"):
+                    _write(pol_ws / "policy.yaml", doubling("a", merge))
+                    proc, took = run(pol_ws, "validate", "--root", str(pol_ws / "store"), "--fleet-policy", str(pol_ws / "policy.yaml"), "--now", NOW, "--json")
+                    # 2: no JDex checker is pinned here (JD018); the policy only warns.
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    msgs = [w["msg"] for w in json.loads(proc.stdout)["warnings"] if w["id"] == "JDEX-POLICY-UNKNOWN"]
+                    self.assertEqual(len(msgs), 1, proc.stdout)
+                    self.assertRegex(msgs[0], rf"\(policy source unparseable: {budget}\)$")
+                    self.assertLess(took, 30)
+            raw_ws = Path(td).resolve() / "raw"
+            (raw_ws / "home").mkdir(parents=True)
+            envelope = setup_raw(raw_ws)["envelope"]
+            path = raw_ws / "store" / envelope
+            text = path.read_text(encoding="utf-8")
+            end = text.index("\n---\n", 4) + 1
+            path.write_text(text[:end] + doubling("z", False) + text[end:], encoding="utf-8")
+            proc, took = run(raw_ws, "evidence", "inspect", envelope, "--root", str(raw_ws / "store"), "--json")
+            self.assertEqual(proc.returncode, 4, proc.stderr)
+            self.assertRegex(json.loads(proc.stdout)["error"], rf"^envelope invalid: invalid envelope YAML: {budget}$")
+            self.assertLess(took, 30)
 
 
 def _slug(name: str) -> str:
@@ -2249,6 +2349,154 @@ class ExperimentalLauncher(unittest.TestCase):
                 rep = self.report(proc.stderr)
                 self.assertEqual((rep["mode"], rep["status"]), ("isolated", "match"), rep)
                 self.assertEqual(rep["fs_diff"]["store"]["python_changes"], rep["fs_diff"]["store"]["rust_changes"], rep)
+
+    def test_parallel_read_only_git_commands_run_repository_programs_once(self) -> None:
+        """``mv --dry-run`` and a partial ``jdex archive --dry-run`` check for a dirty tree, so git starts the
+        repository's fsmonitor hook and clean filter: from Python's live tree only, never again for Rust."""
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        ws = self.tmp / "user"
+        ws.mkdir()
+        setup_jdex(ws)
+        user = ws / "store"
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        fired = outside / "fired.log"
+        monitor = outside / "fsmonitor"
+        monitor.write_text(f"#!/bin/sh\necho \"fsmonitor $PWD\" >> '{fired}'\nexit 1\n", encoding="utf-8")
+        monitor.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(user), *args], check=True, env=env, capture_output=True)
+
+        def callbacks(argv: list[str], **engine: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            # Stat-dirty pages: git status re-reads them through the clean filter.
+            for page in user.rglob("*.md"):
+                os.utime(page, (1, 1))
+            fired.unlink(missing_ok=True)
+            # GIT_CONFIG_COUNT=0: no command-scope configuration inherited from the caller switches the monitor off.
+            proc = self.atlas(*argv, GIT_CONFIG_COUNT="0", **engine)
+            return proc, sorted(fired.read_text(encoding="utf-8").splitlines()) if fired.exists() else []
+
+        git("config", "core.fsmonitor", str(monitor))
+        commands = {
+            "mv": ["mv", "10 Projects/10.11 Alpha/plan.md", "10 Projects/10.12 Beta/plan.md", "--root", str(user), "--now", NOW, "--dry-run", "--json"],
+            "jdex archive": ["jdex", "archive", "10 Projects/10.11 Alpha/plan.md", "--year", "2026", "--root", str(user), "--now", NOW, "--dry-run", "--json"],
+        }
+        for programs in ("fsmonitor", "fsmonitor and clean filter"):
+            if programs != "fsmonitor":
+                git("config", "filter.probe.clean", f"echo \"clean $PWD\" >> '{fired}'; cat")
+                (user / ".git" / "info" / "attributes").write_text("*.md filter=probe\n", encoding="utf-8")
+            for name, argv in commands.items():
+                with self.subTest(command=name, programs=programs):
+                    self.assertEqual(er.parse_invocation(argv).kind, er.READ_ONLY)
+                    alone, expected = callbacks(argv)
+                    self.assertIn(f"fsmonitor {user}", expected)
+                    self.assertEqual(any(line.startswith("clean ") for line in expected), programs != "fsmonitor", expected)
+                    proc, lines = callbacks(argv, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found))
+                    self.assertEqual((proc.returncode, proc.stdout), (alone.returncode, alone.stdout))
+                    self.assertEqual(lines, expected, "a repository-configured git program ran again for Rust")
+                    rep = self.report(proc.stderr)
+                    self.assertEqual(rep["classification"], er.READ_ONLY)
+                    self.assertIn(er.GIT_ISOLATION_REASON, rep["reason"])
+                    if programs == "fsmonitor":
+                        self.assertEqual((rep["mode"], rep["status"]), ("isolated", "match"), rep)
+                        self.assertEqual(rep["fs_diff"]["store"]["python_changes"], 0, rep)
+                        self.assertEqual(rep["fs_diff"]["store"]["rust_changes"], 0, rep)
+                    else:
+                        self.assertEqual(rep["rust"], er.SKIPPED_GIT_NOT_ISOLATABLE, rep)
+                        self.assertIn("filter", rep["reason"])
+
+    def test_parallel_read_only_commands_outside_git_still_share_the_tree(self) -> None:
+        user = self.store()
+        cases = {
+            "mv --dry-run": ["mv", "notes/a.md", "notes/b.md", "--root", str(user), "--dry-run", "--json"],
+            "id": ["id", "github.com/acme/alpha", "--json"],
+        }
+        for name, argv in cases.items():
+            with self.subTest(command=name):
+                self.log.unlink(missing_ok=True)
+                rep = self.report(self.atlas(*argv, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake)).stderr)
+                self.assertEqual((rep["classification"], rep["mode"], rep["fs_diff"]), (er.READ_ONLY, "shared-tree", None), rep)
+                self.assertEqual(self.engine_calls()[0]["args"], argv)
+        # A repository selected through the environment makes git reachable from anywhere.
+        self.log.unlink(missing_ok=True)
+        argv = cases["mv --dry-run"]
+        rep = self.report(self.atlas(*argv, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), GIT_DIR=str(self.tmp / "elsewhere.git")).stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_GIT_NOT_ISOLATABLE, rep)
+        self.assertEqual(self.engine_calls(), [])
+
+    def test_parallel_tilde_root_isolates_the_home_store(self) -> None:
+        """A quoted ``--root '~/store'`` reaches Python unexpanded; it expands ``~``, so the copy must be of that store."""
+        home = self.tmp / "home"
+        user = home / "store"
+        shutil.copytree(FIXTURES / "mini-atlas", user)
+        work = self.tmp / "work"
+        work.mkdir()
+        for form in (["--root", "~/store"], ["--root=~/store"]):
+            with self.subTest(form=form):
+                self.log.unlink(missing_ok=True)
+                proc = self.atlas("validate", *form, "--json", cwd=work, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+                rep = self.report(proc.stderr)
+                self.assertEqual((rep["classification"], rep["mode"]), (er.MUTATING, "isolated"), rep)
+                args = self.engine_calls()[0]["args"]
+                value = args[args.index("--root") + 1] if "--root" in args else next(a for a in args if a.startswith("--root="))[len("--root="):]
+                self.assertEqual(Path(value).name, "store")
+                self.assertNotIn("~", value)
+                self.assertFalse((work / "~").exists())
+                if "--root" in args:
+                    self.assertEqual(rep["fs_diff"]["store"]["only_rust"], ["RUST_WAS_HERE"], rep)
+                self.assertFalse((user / "RUST_WAS_HERE").exists())
+                self.assertEqual(json.loads(proc.stdout)["root"], str(user.resolve()))
+        # ``~user`` expands through the password database, as ``Path.expanduser`` does.
+        import pwd
+
+        entry = pwd.struct_passwd(("someone", "x", 4242, 4242, "", str(home), "/bin/sh"))
+        argv = ["validate", "--root", "~someone/store", "--json"]
+        with patch("pwd.getpwnam", return_value=entry):
+            iso = er.prepare_isolation(er.parse_invocation(argv), argv, work, dict(os.environ))
+        try:
+            self.assertEqual(iso.source, user.resolve())
+            self.assertEqual(iso.argv[iso.argv.index("--root") + 1], str(iso.copy))
+        finally:
+            shutil.rmtree(iso.workdir)
+        # ``graph export --out`` expands ``~`` too; ``jdex migrate --out`` keeps it literal, like Python.
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            for argv, py_out in (
+                (["graph", "export", "--root", "~/store", "--out", "~/export"], home / "export"),
+                (["jdex", "migrate", "--dry-run", "--root", "~/store", "--out", "~/plans"], work / "~" / "plans"),
+            ):
+                with self.subTest(argv=argv):
+                    iso = er.prepare_isolation(er.parse_invocation(argv), argv, work, dict(os.environ))
+                    try:
+                        self.assertEqual(iso.outs["out"][0], py_out)
+                    finally:
+                        shutil.rmtree(iso.workdir)
+
+    def test_parallel_tilde_root_matches_with_the_real_binary(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        home = self.tmp / "home"
+        home.mkdir()
+        setup_git_store(home)
+        work = self.tmp / "work"
+        work.mkdir()
+        for extra, kind in ((["--dry-run"], er.READ_ONLY), (["--no-commit"], er.MUTATING)):
+            for form in (["--root", "~/store"], ["--root=~/store"]):
+                with self.subTest(kind=kind, form=form):
+                    proc = self.atlas("mv", "notes/alpha.md", "notes/beta.md", *form, "--now", NOW, *extra, "--json", cwd=work,
+                                      ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **self.IDENTITY)
+                    self.assertTrue(json.loads(proc.stdout)["ok"], proc.stdout + proc.stderr)
+                    rep = self.report(proc.stderr)
+                    self.assertEqual((rep["classification"], rep["mode"], rep["status"]), (kind, "isolated", "match"), rep)
+                    self.assertFalse((work / "~").exists())
+                    if kind == er.MUTATING:
+                        subprocess.run(["git", "-C", str(home / "store"), "reset", "-q", "--hard"], check=True, capture_output=True)
+                        subprocess.run(["git", "-C", str(home / "store"), "clean", "-qfd"], check=True, capture_output=True)
 
     def test_isolation_refuses_log_show_signature(self) -> None:
         fired, signers = self.signers()

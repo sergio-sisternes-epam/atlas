@@ -29,13 +29,25 @@ Parallel mode never lets both engines mutate the same tree. The command line is
 parsed with the Python CLI's own Click definitions (``resilient_parsing``) and
 classified:
 
-* read-only commands run both engines on the same tree;
+* read-only commands run both engines on the same tree, unless git may run
+  there: they still start git (``mv --dry-run`` and ``jdex archive
+  --dry-run`` check for a dirty tree, ``validate --dry-run``, ``evidence
+  verify`` and ``jdex verify|check|compliance`` read status and history),
+  and git runs a repository's ``core.fsmonitor`` hook and ``clean`` or
+  ``process`` filters from the tree it works in. A read-only command whose
+  store (``--root``, or ``--cwd``) lies in a git work tree or an
+  ``atlas-mesh.json`` project, or that runs with a git location variable
+  such as ``GIT_DIR``, therefore gets the same isolation as a mutating
+  command (below), so those programs run only for Python; when that store
+  is not isolatable, Python runs alone and the report says
+  ``"rust": "skipped (read-only command may run git, store not isolatable)"``;
 * mutating commands run Rust against a temporary copy of the isolation root
   (the outermost of the target store, its ``atlas-mesh.json`` project and its
   git work tree), which keeps the tree's hard-link groups (each inode is
   copied once and its other names are linked to that private copy, so a
   page hard-linked to a raw payload stays a ``raw_alias``), with
-  ``--root``/``--cwd`` rewritten into the copy, absolute
+  ``--root``/``--cwd`` rewritten into the copy (``--root ~/store`` and
+  ``--root ~user/store`` expanded as Python expands them), absolute
   in-store paths (``mount --target``, ``migrate --into``, and the contract's
   ``structure.staging_dir`` that ``migrate`` without ``--into`` and
   ``promote`` act on, rewritten in the copied contract for the run and
@@ -122,6 +134,8 @@ BUILD_HINT = "cargo build --manifest-path rust/Cargo.toml --release"
 INSTALL_HINT = f"python3 scripts/install_rust_binary.py --version {__version__}"
 
 SKIPPED_NOT_ISOLATABLE = "skipped (mutating command, store not isolatable)"
+SKIPPED_GIT_NOT_ISOLATABLE = "skipped (read-only command may run git, store not isolatable)"
+GIT_ISOLATION_REASON = "git may run the repository's fsmonitor or filters"
 MESH_LISTING = "atlas-mesh.json"
 
 # Copy budget for isolating a mutating command (files and bytes, .git included).
@@ -311,6 +325,22 @@ _ROOT_RELATIVE_PARAMS: dict[str, tuple[str, ...]] = {
 # Commands that write (``migrate`` without ``--into``) or delete (``promote``) under the
 # contract's ``structure.staging_dir``, which both engines also join to the store root.
 _STAGING_COMMANDS = frozenset({"migrate", "promote"})
+# Path options besides ``--root`` that the Python CLI expands ``~`` in (``Path(value).expanduser()``);
+# ``--cwd``, ``--target``, ``--into`` and ``jdex migrate --out/--staging`` it takes literally.
+_EXPANDED_PARAMS: dict[str, tuple[str, ...]] = {
+    "graph export": ("out",),
+}
+
+
+def _target_dest(command: str) -> str:
+    return "start" if command in _START_COMMANDS else "root"
+
+
+def _param_path(command: str, dest: str, raw: str, cwd: Path) -> Path:
+    """Absolute, unresolved path of a path option as the Python CLI reads it: ``--root`` expands ``~`` and ``~user``."""
+    if dest == "root" or dest in _EXPANDED_PARAMS.get(command, ()):
+        raw = os.path.expanduser(raw)
+    return Path(os.path.abspath(cwd / raw))
 
 
 def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
@@ -452,6 +482,41 @@ def isolation_root(target: Path) -> Path | None:
     if root.parent == root or root == home or root in home.parents:
         return None
     return root
+
+
+def read_only_runs_git(inv: Invocation, cwd: Path, env: Mapping[str, str]) -> bool:
+    """Whether a read-only store command may start git where a repository configures programs.
+
+    Read-only commands still run git: ``mv --dry-run`` and ``jdex archive
+    --dry-run`` check for a dirty tree, ``validate``/``compile --dry-run``,
+    ``evidence verify`` and ``jdex verify|check|compliance`` read status and
+    history. Git starts a repository's ``core.fsmonitor`` hook and its
+    ``clean``/``process`` filters from the tree it runs in, so on a shared
+    tree both engines would run them. True for a store (``--root``/``--cwd``)
+    in a git work tree or a mesh project (whose members may be repositories),
+    or with a git location variable (``GIT_DIR``...) set; storeless commands
+    (``id``, ``auth list``) never start git in a store.
+    """
+    dest = _target_dest(inv.command)
+    if dest not in inv.options:
+        return False
+    if any(env.get(k) for k in _GIT_LOCATION_VARS):
+        return True
+    try:
+        raw = inv.params.get(dest)
+        t = _param_path(inv.command, dest, raw, cwd) if raw else cwd
+        while not t.exists():
+            if t.parent == t:
+                return False
+            t = t.parent
+        t = t.resolve()
+        if not t.is_dir():
+            t = t.parent
+        if any((d / MESH_LISTING).is_file() for d in (t, *t.parents)):
+            return True
+    except Exception:  # noqa: BLE001 - undecidable: isolate (or skip Rust) rather than share the tree
+        return True
+    return _git_toplevel(t) is not None
 
 
 # ``(atlas id, status, root)`` of an excluded or invalid mesh row (:func:`_closed_mesh_roots`).
@@ -1295,7 +1360,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
     if "--" in argv:
         raise NotIsolatable("'--' in argv")
     p = inv.params
-    target_dest = "start" if inv.command in _START_COMMANDS else "root"
+    target_dest = _target_dest(inv.command)
     out_dests = _OUT_PARAMS.get(inv.command, ())
     in_tree = _IN_TREE_PARAMS.get(inv.command, ())
     # Mutating commands that only write an output directory leave the store alone.
@@ -1309,17 +1374,17 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
         rust_env = None if env is None else dict(env)
         rewritten: list[tuple[Path, bytes, bytes]] = []
         raw_target = p.get(target_dest)
+        # ``--root ~/store`` (quoted, so the shell left it alone) names the home store, as Python expands it.
+        target = _param_path(inv.command, target_dest, raw_target, cwd) if raw_target else cwd
         if out_only:
             # Only the outputs move. Git reads in the shared store (notably
             # HEAD:<path> in a JDex plan) can still lazy-fetch over SSH or git://.
-            store = cwd / os.path.expanduser(raw_target) if raw_target else cwd
-            _check_transport_programs(copy, store if store.is_dir() else cwd, cwd, (), os.environ if env is None else env)
+            _check_transport_programs(copy, target if target.is_dir() else cwd, cwd, (), os.environ if env is None else env)
         else:
-            target = (cwd / raw_target) if raw_target else cwd
-            root = isolation_root(Path(os.path.abspath(target)))
+            root = isolation_root(target)
             if root is None:
                 raise NotIsolatable("no isolation root")
-            closed = _check_mesh_privacy(root, Path(os.path.abspath(target)))
+            closed = _check_mesh_privacy(root, target)
             if _tree_size(root, closed) is None:
                 raise NotIsolatable("tree too large to copy")
             source = root
@@ -1336,7 +1401,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             real_cwd = cwd.resolve()
             live_root = real_cwd
             if raw_target:
-                resolved = Path(os.path.abspath(target)).resolve()
+                resolved = target.resolve()
                 if not _within(resolved, source):
                     raise NotIsolatable("target outside the isolation root")
                 live_root = resolved
@@ -1386,7 +1451,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             raw = p.get(dest)
             if not raw:
                 continue
-            py_path = Path(os.path.abspath(cwd / raw))
+            py_path = _param_path(inv.command, dest, raw, cwd)
             rust_path = workdir / "out" / dest / (py_path.name or dest)
             rust_path.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -1842,12 +1907,14 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         rust_skip = f"unavailable ({BINARY_NAME} binary not found; set {BIN_ENV} or run `{INSTALL_HINT}` or `{BUILD_HINT}`)"
     elif inv is None or inv.kind == NOT_ISOLATABLE:
         rust_skip = SKIPPED_NOT_ISOLATABLE
-    elif inv.kind == MUTATING:
+    elif inv.kind == MUTATING or read_only_runs_git(inv, cwd, env):
+        reason = inv.reason if inv.kind == MUTATING else "; ".join(filter(None, [inv.reason, GIT_ISOLATION_REASON]))
+        report["reason"] = reason
         try:
             iso = prepare_isolation(inv, argv, cwd, env)
         except NotIsolatable as e:
-            rust_skip = SKIPPED_NOT_ISOLATABLE
-            report["reason"] = f"{inv.reason}; {e}"
+            rust_skip = SKIPPED_NOT_ISOLATABLE if inv.kind == MUTATING else SKIPPED_GIT_NOT_ISOLATABLE
+            report["reason"] = f"{reason}; {e}"
 
     py_args = [*python_cmd, *argv]
     if rust_skip is not None:

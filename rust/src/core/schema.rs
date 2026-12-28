@@ -228,10 +228,11 @@ pub fn required_root_fields(schema: &Schema) -> Vec<String> {
     }
 }
 
-/// Atlas skill root (the directory holding `references/` and `scripts/`): the
-/// first ancestor of the running executable that holds both, else the checkout
-/// this binary was built from while it still does. `None` for an installed
-/// binary, which uses the resources in [`crate::core::bundled`].
+/// Atlas skill root (the package directory holding `references/` and
+/// `scripts/`): the first ancestor of the running executable that holds the
+/// Atlas package files, else the checkout this binary was built from while
+/// it still does. `None` for an installed binary, which uses the resources
+/// in [`crate::core::bundled`].
 pub fn skill_root() -> Option<PathBuf> {
     #[cfg(test)]
     if AS_INSTALLED.get() {
@@ -247,12 +248,28 @@ thread_local! {
     pub static AS_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether `d` holds the Atlas package: the resources Python reads from its
+/// own package (contracts and templates) and the Python package itself. A
+/// directory that merely has `references/` and `scripts/` (a consumer
+/// repository the binary is installed beneath) is not one, so its absent
+/// resources never stand in for the bundled ones.
+fn holds_atlas_package(d: &Path) -> bool {
+    let refs = d.join("references");
+    refs.join("SCHEMA.contract.json").is_file()
+        && refs
+            .join("contracts")
+            .join(crate::core::capabilities::CONTRACT_VERSION)
+            .join("CONTRACT.json")
+            .is_file()
+        && refs.join("templates").is_dir()
+        && d.join("scripts").join("atlas_cli").join("__init__.py").is_file()
+}
+
 fn find_skill_root(exe: Option<&Path>, build_checkout: Option<&Path>) -> Option<PathBuf> {
-    let holds = |d: &Path| d.join("references").is_dir() && d.join("scripts").is_dir();
     exe.into_iter()
         .flat_map(|exe| exe.ancestors().skip(1))
         .chain(build_checkout)
-        .find(|d| holds(d))
+        .find(|d| holds_atlas_package(d))
         .map(Path::to_path_buf)
 }
 
@@ -511,14 +528,24 @@ mod tests {
 
     #[test]
     fn skill_root_prefers_exe_ancestor_then_build_checkout_else_bundled() {
-        // Outside the checkout: its root really holds `references/` and `scripts/`.
+        // Outside the checkout: its root really holds the Atlas package files.
         let base = crate::util::mkdtemp("atlas-rs-skill-root-").unwrap();
         let skill = base.join("skill");
         let checkout = base.join("checkout");
-        for d in [&skill, &checkout] {
-            std::fs::create_dir_all(d.join("references")).unwrap();
-            std::fs::create_dir_all(d.join("scripts")).unwrap();
-        }
+        let package = |d: &Path| {
+            let contracts = d
+                .join("references")
+                .join("contracts")
+                .join(crate::core::capabilities::CONTRACT_VERSION);
+            std::fs::create_dir_all(&contracts).unwrap();
+            std::fs::create_dir_all(d.join("references").join("templates")).unwrap();
+            std::fs::create_dir_all(d.join("scripts").join("atlas_cli")).unwrap();
+            std::fs::write(contracts.join("CONTRACT.json"), "{}").unwrap();
+            std::fs::write(d.join("references").join("SCHEMA.contract.json"), "{}").unwrap();
+            std::fs::write(d.join("scripts").join("atlas_cli").join("__init__.py"), "").unwrap();
+        };
+        package(&skill);
+        package(&checkout);
         let in_skill = skill.join("bin").join("atlas-rs");
         let installed = base.join("usr").join("bin").join("atlas-rs");
         assert_eq!(find_skill_root(Some(&in_skill), Some(&checkout)), Some(skill.clone()));
@@ -529,7 +556,33 @@ mod tests {
         assert_eq!(find_skill_root(None, Some(&checkout)), Some(checkout.clone()));
         let gone = base.join("moved-away");
         assert_eq!(find_skill_root(Some(&installed), Some(&gone)), None);
-        std::fs::remove_dir_all(checkout.join("scripts")).unwrap();
+        // A consumer repository the binary is installed beneath has its own
+        // `references/` and `scripts/`, but not the Atlas package files.
+        let consumer = base.join("consumer");
+        std::fs::create_dir_all(consumer.join("references")).unwrap();
+        std::fs::create_dir_all(consumer.join("scripts")).unwrap();
+        std::fs::write(consumer.join("references").join("README.md"), "docs\n").unwrap();
+        let vendored = consumer.join("tools").join("bin").join("atlas-rs");
+        assert_eq!(find_skill_root(Some(&vendored), Some(&gone)), None);
+        assert_eq!(
+            find_skill_root(Some(&vendored), Some(&checkout)),
+            Some(checkout.clone())
+        );
+        for part in [
+            Path::new("references/SCHEMA.contract.json"),
+            Path::new("scripts/atlas_cli/__init__.py"),
+        ] {
+            package(&consumer);
+            assert_eq!(find_skill_root(Some(&vendored), Some(&gone)), Some(consumer.clone()));
+            std::fs::remove_file(consumer.join(part)).unwrap();
+            assert_eq!(
+                find_skill_root(Some(&vendored), Some(&gone)),
+                None,
+                "without {}",
+                part.display()
+            );
+        }
+        std::fs::remove_dir_all(checkout.join("references").join("templates")).unwrap();
         assert_eq!(find_skill_root(Some(&installed), Some(&checkout)), None);
         let _ = std::fs::remove_dir_all(&base);
     }

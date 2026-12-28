@@ -10,6 +10,7 @@ import http.server
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -147,9 +148,9 @@ class EndToEnd(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def run_main(self, *extra: str) -> tuple[int, str, str]:
+    def run_main(self, *extra: str, dest: Path | None = None) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
-        args = ["--version", "0.14.2", "--target", self.target, "--dest", str(self.tmp / "bin"), "--base-url", self.mirror.as_uri(), *extra]
+        args = ["--version", "0.14.2", "--target", self.target, "--dest", str(dest or self.tmp / "bin"), "--base-url", self.mirror.as_uri(), *extra]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = irb.main(args)
         return code, out.getvalue(), err.getvalue()
@@ -163,6 +164,25 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (self.tmp / "bin").iterdir()), ["atlas-rs"])
         self.assertIn("ATLAS_RUST_BIN=", out)
         self.assertIn("ATLAS_CLI_ENGINE=rust", out)
+
+    @unittest.skipUnless(Path("/bin/sh").is_file(), "needs a POSIX shell")
+    def test_printed_export_sets_the_exact_path_with_spaces(self) -> None:
+        for name in ("cache space", "it's $HOME `id` \"q\" & ; *"):
+            with self.subTest(dest=name):
+                code, out, err = self.run_main(dest=self.tmp / name / "bin")
+                self.assertEqual(code, 0, err)
+                installed = self.tmp / name / "bin" / "atlas-rs"
+                self.assertTrue(installed.is_file())
+                hint = next(line.strip() for line in out.splitlines() if "ATLAS_RUST_BIN=" in line)
+                env = {k: v for k, v in os.environ.items() if k != "ATLAS_RUST_BIN"}
+                proc = subprocess.run(["/bin/sh", "-c", 'eval "$1" && printf %s "$ATLAS_RUST_BIN"', "sh", hint], capture_output=True, text=True, env=env)
+                self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                self.assertEqual(proc.stdout, str(installed))
+
+    def test_windows_hints_quote_the_path(self) -> None:
+        hint = irb.usage_hint(Path("C:/Users/a b/it's & co/atlas-rs.exe"), windows=True)
+        self.assertIn('set "ATLAS_RUST_BIN=C:/Users/a b/it\'s & co/atlas-rs.exe"', hint)
+        self.assertIn("$env:ATLAS_RUST_BIN = 'C:/Users/a b/it''s & co/atlas-rs.exe'", hint)
 
     def test_checksum_mismatch_installs_nothing(self) -> None:
         (self.mirror / "SHA256SUMS").write_text(f"{'0' * 64}  {self.name}\n", encoding="utf-8")
