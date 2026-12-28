@@ -1931,6 +1931,8 @@ class ExperimentalLauncher(unittest.TestCase):
         found = binary()
         if found is None:
             self.skipTest("no atlas-rs binary")
+        # Pinned dates make Python's and Rust's commits identical, so the reports can match.
+        pinned = {"GIT_AUTHOR_DATE": "2026-12-20T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-12-20T10:00:00+00:00", **self.IDENTITY}
         for layout in ("external", "internal"):
             with self.subTest(layout=layout):
                 user = self.tmp / "user" / f"common-{layout}"
@@ -1944,7 +1946,7 @@ class ExperimentalLauncher(unittest.TestCase):
                 live_pointer = (user / ".git" / "commondir").read_bytes()
                 proc = self.atlas(
                     "mv", "notes/alpha.md", "archive/alpha.md", "--root", str(user), "--json",
-                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **self.IDENTITY,
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **pinned,
                 )
                 # Python's mv is the only commit in the live repository, and the live tree matches it.
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
