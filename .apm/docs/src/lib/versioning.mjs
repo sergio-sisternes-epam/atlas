@@ -14,7 +14,7 @@ export const DEFAULTS = Object.freeze({
 	DOCS_VERSION: 'v0.15',
 	DOCS_IS_LATEST: 'true',
 	// Untagged release the latest docs describe; '' once that release is tagged.
-	DOCS_DRAFT_RELEASE: 'v0.15.0',
+	DOCS_DRAFT_RELEASE: '',
 });
 
 const VERSION_RE = /^v\d+\.\d+$/;

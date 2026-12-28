@@ -27,7 +27,7 @@ The package manifest (`apm.yml`) declares, in excerpt (metadata such as
 
 ```yaml
 name: atlas
-version: 0.14.2
+version: 0.15.0
 type: hybrid
 includes:
   - .apm/skills/code-review/

@@ -126,7 +126,7 @@ $ python3 "$ATLAS_SKILL/scripts/atlas_optimise.py" plan --root . --target retrie
     "/work/optimise-out/receipt.json"
   ],
   "per_folder": {"retries": 4},
-  "receipt": {"schema": "atlas-optimise-receipt/v1", "phase": "plan", "package_version": "0.14.2"}
+  "receipt": {"schema": "atlas-optimise-receipt/v1", "phase": "plan", "package_version": "0.15.0"}
 }
 # exit 1
 

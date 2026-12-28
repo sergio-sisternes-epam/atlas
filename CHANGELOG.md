@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased - v0.15.0 draft (store contract 0.14.0)
+## 0.15.0 - 2026-12-28
+
+Store contract 0.14.0.
 
 - Added the SGM(R) raw primitive: `*.raw.md` envelopes and `*.raw.blob` Git LFS
   pointers, `.gitattributes` validation, admission receipts under
@@ -46,6 +48,18 @@
   aliases, differently, and the experimental Rust CLI follows 6.0.5.
 - A JDex check whose temporary listing cannot be created reports a blocking
   `JD018` finding instead of certifying the unchecked store.
+- Added the Astro Starlight documentation site under `.apm/docs` (not
+  installed into consumers), with versioned snapshots, link, brand and
+  sanitisation checks, and the `Atlas docs (Astro)` workflow. Publishing to
+  GitHub Pages stays opt-in.
+- Added `atlas-rs`, an experimental native Rust port of the CLI under `rust/`.
+  The Python CLI stays the default; `ATLAS_CLI_ENGINE=rust` runs the binary
+  and `ATLAS_CLI_ENGINE=parallel` runs both engines and reports parity
+  differences. CI runs a parity suite against the Python CLI, and the
+  `Release atlas-rs` workflow attaches Linux musl (x86_64, aarch64), macOS
+  aarch64 and Windows x86_64 binaries, `SHA256SUMS`, `binary-manifest.json` and
+  build-provenance attestations to each release.
+  `scripts/install_rust_binary.py` downloads and verifies them.
 
 ## 0.14.2 - 2026-12-14
 

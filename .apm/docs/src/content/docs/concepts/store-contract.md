@@ -22,7 +22,7 @@ lists them and how to move a store to `CONTRACT.json`.
 
 The `atlas_release` field stamps which contract shape the file follows. It is
 a version of the contract format, not the Atlas product version: a store
-written by `atlas, version 0.14.2` is stamped `0.13.0`. Compile checks the
+written by `atlas, version 0.15.0` is stamped `0.13.0`. Compile checks the
 stamp against the memory layers and the presence of a `capabilities` block,
 and fails with the critical finding `stamp_shape` when they disagree.
 
@@ -119,7 +119,7 @@ Rules that keep this safe:
   2.0 store, the `capabilities` key is a critical `schema_v2`. A reader
   supports capabilities when its `atlas compile --json` output has a
   `capabilities` key. See
-  [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities).
+  [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-capabilities).
 - **No silent downgrade.** A capability must not be disabled while the store
   still holds dependent content (raw envelopes, a JDex registry, redirects)
   unless a validated migration removes or converts it. Turning JDex off after

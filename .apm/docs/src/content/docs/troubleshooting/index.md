@@ -14,7 +14,7 @@ Most Atlas problems show up first as a compile finding or as a refused write. Fi
 | `[relates_to] …: relates_to broken path: …` | Edge path not relative to the store root, or target moved | [Compile failures](/atlas/troubleshooting/compile-failures/#relates_to) |
 | `[no_answerable_in_staging] …: staging is not empty` | Unpromoted files in `staging/` | [Compile failures](/atlas/troubleshooting/compile-failures/#no_answerable_in_staging) |
 | `[schema_folder] …: gist … is not listed by any same-folder type=schema page` | New gist without a schema edge | [Compile failures](/atlas/troubleshooting/compile-failures/#schema_folder-and-other-schema-findings) |
-| `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '…'` | Capabilities added without the capability stamp | [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-draft-capabilities) |
+| `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '…'` | Capabilities added without the capability stamp | [Upgrade a store](/atlas/guides/upgrade-a-store/#step-6-turn-on-v0150-capabilities) |
 | `[recall_index] …: failed to publish eligibility manifest: …` | Compile could not write a local index output under `.atlas/indexes/` | [Compile failures](/atlas/troubleshooting/compile-failures/#recall_index) |
 | `.atlas-upgrade.lock present: …` | Another writer is running or was interrupted | [Upgrade a store](/atlas/guides/upgrade-a-store/#the-writer-lock) |
 | `[RAW-ATTRIBUTES] .gitattributes: root .gitattributes must contain the exact line …` | Raw capability on, attributes missing | [Evidence and LFS](/atlas/troubleshooting/evidence-and-lfs/#raw-attributes) |

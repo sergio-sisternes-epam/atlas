@@ -1,6 +1,6 @@
 ---
 title: Changelog
-description: What changed in recent Atlas releases, including the untagged v0.15.0 draft that targets store contract 0.14.0.
+description: What changed in recent Atlas releases, including v0.15.0, which targets store contract 0.14.0.
 ---
 
 This page summarises recent releases. The authoritative, complete history is
@@ -11,12 +11,11 @@ patch releases carry compatible fixes and documentation, and minor releases
 carry new capabilities or compatibility-breaking package or CLI contract
 changes.
 
-## Unreleased — v0.15.0 draft (store contract 0.14.0)
+## 0.15.0 — 2026-12-28 (store contract 0.14.0)
 
-v0.15.0 is a draft and is not tagged yet. On this line the CLI, the APM
-package and `SKILL.md` still report `0.14.2` (`atlas, version 0.14.2`), and
-the shipped CI caller still pins `v0.14.2`; pin a draft commit SHA only to test
-draft behaviour (see [CI compile gate](/atlas/guides/ci-compile-gate/)).
+The CLI, the APM package and `SKILL.md` report `0.15.0`
+(`atlas, version 0.15.0`), and the shipped CI caller pins `v0.15.0` (see
+[CI compile gate](/atlas/guides/ci-compile-gate/)).
 
 - **SGM(R) raw primitive:** `*.raw.md` envelopes and `*.raw.blob` Git LFS
   pointers, `.gitattributes` validation, admission receipts under
@@ -59,10 +58,17 @@ draft behaviour (see [CI compile gate](/atlas/guides/ci-compile-gate/)).
   `eligibility` summary, even when the store has not opted into raw or JDex.
   Non-dry compile also publishes the recall eligibility manifest for every
   store when there are no prior critical findings.
+- **Experimental native CLI (`atlas-rs`):** a Rust port of the CLI under
+  `rust/`. The Python CLI stays the default; `ATLAS_CLI_ENGINE=rust` runs the
+  binary and `ATLAS_CLI_ENGINE=parallel` runs both engines and reports parity
+  differences. Each release attaches Linux musl (x86_64, aarch64), macOS
+  aarch64 and Windows x86_64 binaries with `SHA256SUMS`,
+  `binary-manifest.json` and build-provenance attestations;
+  `scripts/install_rust_binary.py` downloads and verifies them. See
+  [Install](/atlas/getting-started/install/).
 
-This documentation site is also new on this line; its sources live under
-`.apm/docs/` for the same reason as the eval specs. Until v0.15.0 is tagged,
-every page shows a small `v0.15.0 draft` notice. See
+This documentation site is also new in this release; its sources live under
+`.apm/docs/` for the same reason as the eval specs. See
 [Contributing](/atlas/project/contributing/#the-documentation-site).
 
 ## 0.14.2 — 2026-12-14
