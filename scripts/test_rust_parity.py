@@ -1905,6 +1905,76 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(snap[".git#log"], "signed\nseed")
         self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
 
+    def test_isolated_rust_git_signs_no_commits(self) -> None:
+        fired, signers = self.signers()
+
+        def commit(cwd: Path, env: dict[str, str]) -> tuple[list[str], bool]:
+            fired.unlink(missing_ok=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "x"], cwd=cwd, env=env, check=True)
+            return (fired.read_text(encoding="utf-8").split() if fired.exists() else []), self.signed(cwd, env)
+
+        on = "commit.gpgSign=true"
+        for fmt, signer in signers.items():
+            for scope, repo_value, extra in (
+                ("repository", "true", {}),
+                ("GIT_CONFIG_COUNT", "false", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgSign", "GIT_CONFIG_VALUE_0": "true"}),
+                ("GIT_CONFIG_PARAMETERS", "false", {"GIT_CONFIG_PARAMETERS": er._sq_quote(on)}),
+            ):
+                with self.subTest(format=fmt, scope=scope):
+                    user, env = self.signing_store(f"signing-{fmt}-{scope}", signer)
+                    subprocess.run(["git", "-C", str(user), "config", "commit.gpgSign", repo_value], check=True, env=env)
+                    env = {**env, **extra}
+                    self.assertEqual(commit(user, env), ([str(user)], True))
+                    argv = ["mv", "notes/alpha.md", "archive/alpha.md", "--root", str(user)]
+                    iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env)
+                    try:
+                        assert iso.env is not None
+                        self.assertEqual(commit(iso.copy, iso.env), ([], False))
+                    finally:
+                        shutil.rmtree(iso.workdir)
+
+    def test_unsigned_commit_ids_reads_rust_commits_as_pythons_signed_ones(self) -> None:
+        _, signers = self.signers()
+        user, env = self.signing_store("signed-ids", signers["openpgp"])
+        copy = self.tmp / "copy"
+        shutil.copytree(user, copy, symlinks=True)
+        env.update(GIT_AUTHOR_DATE="2026-12-20T10:00:00+00:00", GIT_COMMITTER_DATE="2026-12-20T10:00:00+00:00")
+
+        def commit(repo: Path, message: str, *config: str) -> str:
+            subprocess.run(["git", *config, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", message], check=True, env=env)
+            return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+        python = [commit(user, m) for m in ("one", "two", "three")]
+        rust = [commit(copy, m, "-c", "commit.gpgSign=false") for m in ("one", "two", "other")]
+        self.assertTrue(all(self.signed(user, env, oid) for oid in python))
+        self.assertTrue(all(oid not in python for oid in rust))
+        pairs = er.unsigned_commit_ids(user, copy, [""], " ".join(reversed(python)), " ".join(rust))
+        # "two" is matched through its new signed parent "one"; "three" and "other" differ by more than the signature.
+        self.assertEqual(sorted(pairs), sorted([(rust[0], python[0]), (rust[1], python[1])]))
+        self.assertEqual(er.normalise_paths(" ".join(rust), pairs), " ".join([*python[:2], rust[2]]))
+
+    def test_parallel_mv_with_commit_signing_runs_the_signer_from_the_live_tree_only(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        fired, signers = self.signers()
+        pinned = {"GIT_AUTHOR_DATE": "2026-12-20T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-12-20T10:00:00+00:00", **self.IDENTITY}
+        for fmt, signer in signers.items():
+            with self.subTest(format=fmt):
+                user, env = self.signing_store(f"mv-{fmt}", signer)
+                fired.unlink(missing_ok=True)
+                proc = self.atlas(
+                    "mv", "notes/alpha.md", "archive/alpha.md", "--root", str(user), "--now", NOW, "--json",
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **pinned,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(json.loads(proc.stdout)["ok"], proc.stdout)
+                self.assertTrue(self.signed(user, env))
+                self.assertEqual(fired.read_text(encoding="utf-8").split(), [str(user)])
+                rep = self.report(proc.stderr)
+                self.assertEqual((rep["mode"], rep["status"]), ("isolated", "match"), rep)
+                self.assertEqual(rep["fs_diff"]["store"]["python_changes"], rep["fs_diff"]["store"]["rust_changes"], rep)
+
     IDENTITY = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
 
     def filter_store(self, name: str, repo: Path | None = None) -> tuple[Path, dict[str, str]]:

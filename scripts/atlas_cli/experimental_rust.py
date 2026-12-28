@@ -37,13 +37,14 @@ classified:
   ``promote`` act on, rewritten in the copied contract for the run and
   restored before the comparison) and ``ATLAS_INDEX_ROOT`` rebased into it,
   git discovery stopped at it, git hooks (``.git/hooks`` and any
-  ``core.hooksPath``) and ``core.fsmonitor`` disabled for the Rust run (and
-  ``core.fsmonitor`` and ``log.showSignature`` for the launcher's own
-  snapshot git commands), and
+  ``core.hooksPath``), ``core.fsmonitor`` and commit signing
+  (``commit.gpgSign``) disabled for the Rust run (and ``core.fsmonitor`` and
+  ``log.showSignature`` for the launcher's own snapshot git commands), and
   output directories (``--out``, ``--staging``) and the fleet-policy
   freshness state redirected; the resulting file trees are compared as well
   as the outputs (a hook that changes what Python commits therefore shows up
-  as a divergence);
+  as a divergence, while a Rust commit id that differs from Python's only by
+  Python's signature reads as Python's);
 * commands with effects outside any copyable tree (remote pushes, the user's
   credential configuration, including ``auth status``, external admission
   services) or whose isolation cannot be established (for example a symbolic
@@ -692,16 +693,22 @@ def contain_git_programs(env: Mapping[str, str], workdir: Path) -> dict[str, str
 
     The copy keeps executable hooks, and ``core.hooksPath`` (repository, user or
     environment configuration) may name live or absolute hook directories, so a
-    ``git commit`` in the copy would run them a second time. ``core.hooksPath``
-    is pointed at an empty directory and ``core.fsmonitor`` is disabled by
+    ``git commit`` in the copy would run them a second time. Commit signing
+    (``commit.gpgSign``) would likewise run the signer (``gpg.program``,
+    ``gpg.ssh.program``, ...) a second time, with the user's live key and
+    possibly a signing service. ``core.hooksPath`` is pointed at an empty
+    directory, and ``core.fsmonitor`` and ``commit.gpgSign`` are disabled, by
     entries appended to ``GIT_CONFIG_PARAMETERS``: command-scope configuration
     outranks every configuration file, and git reads ``GIT_CONFIG_PARAMETERS``
     after ``GIT_CONFIG_COUNT``, so the appended entries win over inherited ones,
-    which are kept as they are. Python's environment is never changed.
+    which are kept as they are. Python's environment is never changed; the
+    comparison reads the Rust run's unsigned commits as Python's signed ones
+    (:func:`unsigned_commit_ids`).
     """
     hooks = workdir / "no-hooks"
     hooks.mkdir(exist_ok=True)
-    ours = " ".join(_sq_quote(f"{key}={value}") for key, value in (("core.hooksPath", str(hooks)), ("core.fsmonitor", "false")))
+    entries = (("core.hooksPath", str(hooks)), ("core.fsmonitor", "false"), ("commit.gpgSign", "false"))
+    ours = " ".join(_sq_quote(f"{key}={value}") for key, value in entries)
     inherited = env.get("GIT_CONFIG_PARAMETERS", "").strip()
     return {**env, "GIT_CONFIG_PARAMETERS": f"{inherited} {ours}" if inherited else ours}
 
@@ -1154,6 +1161,81 @@ def _change_count(before: Mapping[str, str], after: Mapping[str, str]) -> int:
     return sum(1 for k in set(before) | set(after) if before.get(k) != after.get(k))
 
 
+_OBJECT_ID = re.compile(r"\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b")
+_SIGNATURE_HEADERS = (b"gpgsig ", b"gpgsig-sha256 ")
+
+
+def _git_bytes(repo: Path, *args: str) -> bytes | None:
+    try:
+        proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=_scrubbed_git_env(None), timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _without_signature(commit: bytes) -> bytes | None:
+    """A commit object's bytes without its signature headers; ``None`` when it has none."""
+    header, sep, message = commit.partition(b"\n\n")
+    kept: list[bytes] = []
+    signed = in_signature = False
+    for line in header.split(b"\n"):
+        if in_signature and line.startswith(b" "):
+            continue
+        in_signature = line.startswith(_SIGNATURE_HEADERS)
+        signed = signed or in_signature
+        if not in_signature:
+            kept.append(line)
+    return b"\n".join(kept) + sep + message if signed else None
+
+
+def _has_commit(repo: Path, oid: str) -> bool:
+    return _git_bytes(repo, "cat-file", "-e", f"{oid}^{{commit}}") is not None
+
+
+def _unsigned_id(py_repo: Path, rs_repo: Path, oid: str, memo: dict[str, str | None]) -> str | None:
+    """The id of signed commit ``oid`` of ``py_repo`` without its signature, when ``rs_repo`` holds that commit."""
+    if oid in memo:
+        return memo[oid]
+    memo[oid] = None
+    raw = _git_bytes(py_repo, "cat-file", "commit", oid)
+    body = _without_signature(raw) if raw is not None else None
+    if body is None:
+        return None
+    header, sep, message = body.partition(b"\n\n")
+    lines = header.split(b"\n")
+    for i, line in enumerate(lines):
+        if line.startswith(b"parent "):
+            parent = line[len(b"parent "):].decode("ascii", "replace")
+            if not _has_commit(rs_repo, parent):
+                lines[i] = b"parent " + (_unsigned_id(py_repo, rs_repo, parent, memo) or parent).encode("ascii")
+    body = b"\n".join(lines) + sep + message
+    rust_id = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"commit %d\0" % len(body) + body).hexdigest()
+    memo[oid] = rust_id if _has_commit(rs_repo, rust_id) else None
+    return memo[oid]
+
+
+def unsigned_commit_ids(source: Path, copy: Path, repos: Sequence[str], python_text: str, rust_text: str) -> list[tuple[str, str]]:
+    """``(rust id, python id)`` for Python's signed commits that the Rust run made without the signature.
+
+    Commit signing is off for the isolated Rust run, so a commit both engines
+    make has another id when Python's is signed. A commit id in Python's output
+    and not in Rust's reads as Rust's only when the copy of the same repository
+    (``repos``: paths relative to both roots) holds exactly that commit with its
+    signature headers removed, new signed parents mapped the same way; any
+    other difference keeps the ids apart.
+    """
+    candidates = [oid for oid in dict.fromkeys(_OBJECT_ID.findall(python_text)) if oid not in rust_text][:MAX_REPORTED_PATHS]
+    found: dict[str, str] = {}
+    for rel in repos if candidates else ():
+        memo: dict[str, str | None] = {}
+        for oid in candidates:
+            if oid not in found:
+                rust_id = _unsigned_id(source / rel, copy / rel, oid, memo)
+                if rust_id is not None:
+                    found[oid] = rust_id
+    return [(rust_id, oid) for oid, rust_id in found.items()]
+
+
 _URL_USERINFO = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
 
 
@@ -1302,6 +1384,10 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         sys.stderr.flush()
 
         replacements = iso.replacements() if iso else []
+        after_py = snapshot_tree(iso.source, git_detail="tree") if iso is not None and before is not None else None
+        if iso is not None and after_py is not None:
+            repos = [k[: -len(".git#branch")] for k in after_py if k.endswith(".git#branch")]
+            replacements += unsigned_commit_ids(iso.source, iso.copy, repos, _decode(py.out + py.err), _decode(rs.out + rs.err))
 
         def norm_rust(text: str) -> str:
             return normalise_prog(normalise_paths(text, replacements), prog)
@@ -1335,8 +1421,7 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         if iso is not None:
             fs = {}
             path_norm: Callable[[str], str] = lambda s: normalise_paths(s, replacements)  # noqa: E731
-            if iso.copy != iso.source and before is not None:
-                after_py = snapshot_tree(iso.source, git_detail="tree")
+            if before is not None and after_py is not None:
                 after_rs = _normalise_link_targets(snapshot_tree(iso.copy, normalise=path_norm, git_detail="tree"), path_norm)
                 fs["store"] = diff_snapshots(after_py, after_rs)
                 fs["store"]["python_changes"] = _change_count(before, after_py)
