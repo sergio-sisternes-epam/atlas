@@ -465,12 +465,9 @@ pub fn load_source(source: &str, project: Option<&Path>) -> Result<(Vec<u8>, Obj
             SourceError::Invalid(format!("invalid policy source: {msg}"))
         }
     };
-    let info = fs::metadata(&path).map_err(io_err)?;
-    #[cfg(unix)]
-    let nlink = std::os::unix::fs::MetadataExt::nlink(&info);
-    #[cfg(not(unix))]
-    let nlink = 1u64;
-    if !info.file_type().is_file() || nlink != 1 {
+    // `os.stat`'s link count, which CPython also reads on Windows.
+    let info = crate::fsx::stat(&path).map_err(io_err)?;
+    if !info.file_type().is_file() || crate::fsx::MetadataExt::nlink(&info) != 1 {
         return Err(SourceError::Invalid(
             "fleet policy must be a regular file without hard links".into(),
         ));
@@ -1569,6 +1566,20 @@ mod tests {
         assert_eq!(blk["classification"], "managed");
         assert_eq!(blk["enforcement_status"], "published");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_hard_linked_to_a_raw_payload_is_refused() {
+        // `policy.json` passes the name check: only the link count, on every platform, refuses it.
+        let dir = pyval::test_dir("fleet-raw-alias");
+        let blob = dir.join("evidence.raw.blob");
+        fs::write(&blob, "{}").unwrap();
+        let alias = dir.join("policy.json");
+        fs::hard_link(&blob, &alias).unwrap();
+        assert_eq!(
+            load_source(&paths::s(&alias), Some(&dir)).unwrap_err(),
+            SourceError::Invalid("fleet policy must be a regular file without hard links".into())
+        );
     }
 
     #[test]
