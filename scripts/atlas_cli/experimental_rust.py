@@ -594,7 +594,7 @@ def _check_filters(copy: Path, start: Path, gitdirs: Sequence[Path], rust_env: M
 
 
 def _shows_signatures(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> bool:
-    """Whether ``log.showSignature`` is in effect for every scope ``git config`` reads there."""
+    """Whether ``log.showSignature`` is on there, after every scope ``git config`` reads."""
     if shutil.which("git", path=env.get("PATH", os.defpath)) is None:
         return False
     try:
@@ -1241,8 +1241,9 @@ def _unsigned_id(py_repo: Path, rs_repo: Path, oid: str, memo: dict[str, str | N
     for i, line in enumerate(lines):
         if line.startswith(b"parent "):
             parent = line[len(b"parent "):].decode("ascii", "replace")
-            if not _has_commit(rs_repo, parent):
-                lines[i] = b"parent " + (_unsigned_id(py_repo, rs_repo, parent, memo) or parent).encode("ascii")
+            mapped = None if _has_commit(rs_repo, parent) else _unsigned_id(py_repo, rs_repo, parent, memo)
+            if mapped is not None:
+                lines[i] = b"parent " + mapped.encode("ascii")
     body = b"\n".join(lines) + sep + message
     rust_id = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"commit %d\0" % len(body) + body).hexdigest()
     memo[oid] = rust_id if _has_commit(rs_repo, rust_id) else None
@@ -1253,11 +1254,12 @@ def unsigned_commit_ids(source: Path, copy: Path, repos: Sequence[str], python_t
     """``(rust id, python id)`` for Python's signed commits that the Rust run made without the signature.
 
     Commit signing is off for the isolated Rust run, so a commit both engines
-    make has another id when Python's is signed. A commit id in Python's output
-    and not in Rust's reads as Rust's only when the copy of the same repository
-    (``repos``: paths relative to both roots) holds exactly that commit with its
-    signature headers removed, new signed parents mapped the same way; any
-    other difference keeps the ids apart.
+    make has another id when Python's is signed. For a commit id in Python's
+    output and not in Rust's, the copy of the same repository (``repos``: paths
+    relative to both roots) is asked for exactly that commit with its signature
+    headers removed (and new signed parents replaced the same way); only that
+    commit's id is then read as Python's, so any other difference keeps the
+    ids apart.
     """
     candidates = [oid for oid in dict.fromkeys(_OBJECT_ID.findall(python_text)) if oid not in rust_text][:MAX_REPORTED_PATHS]
     found: dict[str, str] = {}
@@ -1418,6 +1420,12 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         sys.stderr.buffer.write(py.err)
         sys.stderr.flush()
 
+        report["python"] = {"exit_code": _exit_code(py.code), "duration_ms": py.ms}
+        if rs.error is not None:
+            report["rust"] = f"failed to start ({rs.error})"
+            report["status"] = "error"
+            emit_report(report)
+            return _exit_code(py.code)
         replacements = iso.replacements() if iso else []
         after_py = snapshot_tree(iso.source, git_detail="tree") if iso is not None and before is not None else None
         if iso is not None and after_py is not None:
@@ -1429,12 +1437,6 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
 
         py_out, py_err = _decode(py.out), _decode(py.err)
         rs_out, rs_err = norm_rust(_decode(rs.out)), norm_rust(_decode(rs.err))
-        report["python"] = {"exit_code": _exit_code(py.code), "duration_ms": py.ms}
-        if rs.error is not None:
-            report["rust"] = f"failed to start ({rs.error})"
-            report["status"] = "error"
-            emit_report(report)
-            return _exit_code(py.code)
         report["rust"] = {"exit_code": _exit_code(rs.code), "duration_ms": rs.ms, "binary": str(binary)}
         report["mode"] = "isolated" if iso is not None else "shared-tree"
         report["exit_code_equal"] = _exit_code(py.code) == _exit_code(rs.code)
