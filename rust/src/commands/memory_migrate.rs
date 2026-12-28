@@ -476,9 +476,7 @@ fn beta2_content_pages(root: &Path, schema: &Obj) -> Result<Vec<String>, Value> 
             continue;
         }
         let shown = rel(root, &path);
-        let resolved_ok = std::fs::canonicalize(&path)
-            .map(|r| r.starts_with(&root_resolved))
-            .unwrap_or_else(|_| paths::resolve(&path).starts_with(&root_resolved));
+        let resolved_ok = paths::resolve(&path).starts_with(&root_resolved);
         if !resolved_ok {
             return Err(ambiguous(
                 &shown,

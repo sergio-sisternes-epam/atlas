@@ -131,11 +131,27 @@ pub fn resolve(p: &Path) -> PathBuf {
 
 #[cfg(windows)]
 fn strip_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
+    match p.to_str().and_then(unverbatim) {
+        Some(s) => PathBuf::from(s),
+        None => p,
     }
-    p
+}
+
+/// The form Python's `realpath` reports for a verbatim path from
+/// `canonicalize`: `\\?\C:\x` is `C:\x` and `\\?\UNC\server\share\x` is
+/// `\\server\share\x`. Other verbatim paths (volume GUIDs) stay as they are.
+#[cfg(any(windows, test))]
+fn unverbatim(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    let rest = s.strip_prefix(r"\\?\")?;
+    let drive = rest.as_bytes();
+    if drive.len() >= 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':' {
+        Some(rest.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(not(windows))]
@@ -574,5 +590,18 @@ mod tests {
     fn normpath_collapses_parent() {
         assert_eq!(normpath(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
         assert_eq!(pure(Path::new("a/./b//c")), PathBuf::from("a/b/c"));
+    }
+
+    #[test]
+    fn unverbatim_keeps_drive_and_unc_paths_absolute() {
+        assert_eq!(unverbatim(r"\\?\C:\Users\x").as_deref(), Some(r"C:\Users\x"));
+        assert_eq!(unverbatim(r"\\?\C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(
+            unverbatim(r"\\?\UNC\server\share\dir").as_deref(),
+            Some(r"\\server\share\dir")
+        );
+        assert_eq!(unverbatim(r"\\?\Volume{0a1b2c3d-0000-0000-0000-000000000000}\x"), None);
+        assert_eq!(unverbatim(r"C:\Users\x"), None);
+        assert_eq!(unverbatim(r"\\server\share\dir"), None);
     }
 }
