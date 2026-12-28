@@ -54,9 +54,10 @@ Local builds and explicit overrides are not version-checked.
   the result; a one-line `atlas-parity: {...}` JSON report follows on stderr
   (or goes to `ATLAS_PARALLEL_DIFF_LOG`); its `argv` masks the user
   information, query and fragment of URLs and of the `--source-uri` value.
-  Read-only commands run both engines
-  on the same tree. Mutating commands run Rust on a temporary copy of the
-  store (or its project or git work tree) with `--root`/`--cwd` rewritten,
+  Read-only commands run both engines on the same tree. Mutating commands
+  run Rust on a temporary copy of the store (or its project or git work
+  tree), which keeps its hard-link groups inside the copy, with
+  `--root`/`--cwd` rewritten,
   and compare the resulting file trees as well; the Rust run's repository-local
   git paths (`GIT_DIR`, `GIT_INDEX_FILE`, ...), an absolute `--into`,
   `mount --target` or contract `structure.staging_dir`, and
@@ -64,7 +65,7 @@ Local builds and explicit overrides are not version-checked.
   stops at the copy.
   Commands that push, write credentials (`auth login`/`status`/`logout`) or
   call external services run Python only, and so do commands whose copy would
-  keep a symbolic link, git variable, `core.worktree`, `--into`,
+  keep a symbolic link, hard link, git variable, `core.worktree`, `--into`,
   `structure.staging_dir` or `ATLAS_INDEX_ROOT` leading out of it, or a git
   content filter (`clean`/`smudge`/`process`, Git LFS included) or
   `log.showSignature` (signature verification) that git would run from it;

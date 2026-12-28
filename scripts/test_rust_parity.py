@@ -1677,6 +1677,63 @@ class ExperimentalLauncher(unittest.TestCase):
                     er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
                 (user / name).unlink()
 
+    def test_isolation_keeps_hard_link_groups_inside_the_copy(self) -> None:
+        user = self.store()
+        blob = user / "templates" / "payload.raw.blob"
+        blob.parent.mkdir()
+        blob.write_text("payload\n", encoding="utf-8")
+        alias = user / "decisions" / "alias.md"
+        os.link(blob, alias)
+        live = os.stat(alias)
+        env = {**os.environ, **self.IDENTITY}
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "commit", "-qm", "seed"], check=True, env=env)
+        # A local clone hard-links git's objects from outside the tree: git's own link counts are never read.
+        subprocess.run(["git", "clone", "-q", "--local", str(user), str(self.tmp / "clone")], check=True, env=env)
+        objects = [p for p in (user / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(any(os.stat(p).st_nlink > 1 for p in objects))
+        argv = ["validate", "--root", str(user)]
+        iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+        try:
+            copied = iso.copy / "decisions" / "alias.md"
+            self.assertTrue(os.path.samefile(copied, iso.copy / "templates" / "payload.raw.blob"))
+            self.assertEqual(os.stat(copied).st_nlink, 2)
+            self.assertNotEqual(os.stat(copied).st_ino, live.st_ino)
+            self.assertEqual((os.stat(alias).st_ino, os.stat(alias).st_nlink), (live.st_ino, 2))
+        finally:
+            shutil.rmtree(iso.workdir)
+        os.link(user / "decisions" / "naming.md", self.tmp / "outside.md")
+        with self.assertRaisesRegex(er.NotIsolatable, "hard link decisions/naming.md has links outside the copied tree"):
+            er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+
+    def test_parallel_recall_does_not_read_a_hard_linked_raw_payload_as_a_page(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        import v015_testlib as lib
+
+        (self.tmp / "user").mkdir()
+        user = lib.make_store(self.tmp / "user", schema_version="2.0")
+        body = lib.page("Payload alias", body="aliassentinel hidden evidence text\n")
+        blob = lib.write(user, "templates/payload.raw.blob", body)
+        alias = user / "notes" / "alias.md"
+        os.link(blob, alias)
+        lib.write(user, "notes/visible.md", lib.page("Visible", body="aliassentinel ordinary text\n"))
+        lib.commit_all(user, "seed")
+        inode = os.stat(alias).st_ino
+        for args in (("recall", "run", "aliassentinel"), ("validate",)):
+            with self.subTest(command=args[0]):
+                proc = self.atlas(*args, "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found))
+                rep = self.report(proc.stderr)
+                # Python excludes the alias; Rust's equal output shows it did too, in the copy.
+                self.assertEqual((rep["mode"], rep["status"]), ("isolated", "match"), rep)
+                self.assertTrue(rep["fs_diff"]["equal"], rep)
+                if args[0] == "recall":
+                    self.assertEqual([h["path"] for h in json.loads(proc.stdout)["hits"]], ["notes/visible.md"])
+                self.assertEqual((os.stat(alias).st_ino, os.stat(alias).st_nlink, os.stat(blob).st_ino), (inode, 2, inode))
+                self.assertEqual(alias.read_text(encoding="utf-8"), body)
+
     def test_parallel_internal_absolute_link_is_compared_as_written(self) -> None:
         user = self.store()
         (user / "real").mkdir()

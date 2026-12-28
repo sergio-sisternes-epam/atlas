@@ -32,7 +32,10 @@ classified:
 * read-only commands run both engines on the same tree;
 * mutating commands run Rust against a temporary copy of the isolation root
   (the outermost of the target store, its ``atlas-mesh.json`` project and its
-  git work tree), with ``--root``/``--cwd`` rewritten into the copy, absolute
+  git work tree), which keeps the tree's hard-link groups (each inode is
+  copied once and its other names are linked to that private copy, so a
+  page hard-linked to a raw payload stays a ``raw_alias``), with
+  ``--root``/``--cwd`` rewritten into the copy, absolute
   in-store paths (``mount --target``, ``migrate --into``, and the contract's
   ``structure.staging_dir`` that ``migrate`` without ``--into`` and
   ``promote`` act on, rewritten in the copied contract for the run and
@@ -50,7 +53,8 @@ classified:
   credential configuration, including ``auth status``, external admission
   services) or whose isolation cannot be established (for example a symbolic
   link, a repository-local git variable such as ``GIT_DIR``, a copied
-  repository's ``core.worktree``, an ``ATLAS_INDEX_ROOT``, a ``--into`` or a
+  repository's ``core.worktree``, a hard-linked file outside git directories
+  with a link outside the copied tree, an ``ATLAS_INDEX_ROOT``, a ``--into`` or a
   ``structure.staging_dir`` that leads out of the copy, or a git content
   filter driver with a ``clean``, ``smudge`` or ``process`` command in any
   configuration git reads for the copy, Git LFS included: it is a program
@@ -69,6 +73,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -626,6 +631,47 @@ def _check_signature_display(copy: Path, start: Path, gitdirs: Sequence[Path], r
         raise NotIsolatable("log.showSignature would run the signature verifier from the copy")
 
 
+def _copy_tree(src: Path, dst: Path) -> None:
+    """``shutil.copytree(symlinks=True)`` that keeps hard-link groups, inside the copy only.
+
+    Both engines read link counts: a page sharing its inode with a raw payload
+    or receipt is evidence, not a page (``raw_alias``), and some readers refuse
+    any hard-linked file. A plain copy gives every name its own inode, so the
+    Rust run would read such a page as an ordinary one. Each inode is copied
+    once and its other names under ``src`` are hard-linked to that private
+    copy, never to the live tree. A hard-linked file outside git directories
+    (whose link counts neither engine reads) that does not end up with its
+    live link count (a name outside ``src``, or a filesystem without hard
+    links) raises :class:`NotIsolatable`.
+    """
+    first: dict[tuple[int, int], str] = {}
+    live_links: dict[tuple[int, int], int] = {}
+    outside_git: dict[tuple[int, int], str] = {}
+
+    def copy(source: str, target: str) -> None:
+        info = os.lstat(source)
+        if info.st_nlink < 2 or not stat.S_ISREG(info.st_mode):
+            shutil.copy2(source, target)
+            return
+        rel = Path(target).relative_to(dst)
+        if not info.st_ino:
+            raise NotIsolatable(f"hard link {rel.as_posix()} cannot be identified")
+        key = (info.st_dev, info.st_ino)
+        if ".git" not in rel.parts:
+            outside_git.setdefault(key, rel.as_posix())
+        if key in first:
+            os.link(first[key], target)
+            return
+        shutil.copy2(source, target)
+        first[key] = target
+        live_links[key] = info.st_nlink
+
+    shutil.copytree(src, dst, symlinks=True, copy_function=copy)
+    for key, rel in outside_git.items():
+        if os.lstat(first[key]).st_nlink != live_links[key]:
+            raise NotIsolatable(f"hard link {rel} has links outside the copied tree")
+
+
 def _contain_links(sources: Sequence[Path], copy: Path) -> None:
     """Re-point absolute links into the copied tree at the copy; refuse links that still leave it.
 
@@ -895,7 +941,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                 raise NotIsolatable("tree too large to copy")
             source = root
             copy = workdir / "tree" / root.name
-            shutil.copytree(root, copy, symlinks=True)
+            _copy_tree(root, copy)
             gitdirs = _check_gitdirs(copy, env)
             _contain_links([source], copy)
             if env is not None:
@@ -965,7 +1011,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                 if py_path.is_dir():
                     if _tree_size(py_path) is None:
                         raise NotIsolatable(f"--{dest} too large to copy")
-                    shutil.copytree(py_path, rust_path, symlinks=True)
+                    _copy_tree(py_path, rust_path)
                     _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path)
                 else:
                     shutil.copy2(py_path, rust_path)
