@@ -63,7 +63,11 @@ classified:
   copy, Git LFS included: it is a program that git would run from the copy,
   and switching it off would change what Rust stages; a custom submodule
   update command (``submodule.<name>.update=!...``), for the same reason:
-  ``git submodule update`` (``mount``) would run it from the copy too; or
+  ``git submodule update`` (``mount``) would run it from the copy too; a
+  custom SSH command (``GIT_SSH_COMMAND``, ``GIT_SSH`` or
+  ``core.sshCommand``), for the same reason: git's SSH transport (``mount``,
+  ``evidence show --fetch``, a partial clone's lazy fetch) would run it from
+  the copy too; or
   ``log.showSignature``, for the same reason: ``git log`` and
   ``git show`` would run the signature verifier from the copy and print its
   output) run Python only and report
@@ -706,6 +710,39 @@ def _check_signature_display(copy: Path, start: Path, gitdirs: Sequence[Path], r
         raise NotIsolatable("log.showSignature would run the signature verifier from the copy")
 
 
+# For an SSH remote git runs ``GIT_SSH_COMMAND``, else ``core.sshCommand``, else
+# ``GIT_SSH``, else ``ssh``; Git LFS reads the same settings for its SSH transfers.
+_SSH_COMMAND_VARS = ("GIT_SSH_COMMAND", "GIT_SSH")
+_SSH_COMMAND_KEY = r"^core\.sshcommand$"
+
+
+def _check_ssh_command(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
+    """Refuse a copy from which the Rust run's git could start a custom SSH command.
+
+    ``mount`` lists, clones and fetches remotes (``--ssh``, a recorded SSH
+    host, an SSH URL in ``.gitmodules`` or a ``url.<base>.insteadOf``),
+    ``evidence show --fetch`` downloads through Git LFS, and in a partial clone
+    any git command fetches missing objects from its promisor remote. Over SSH
+    each runs the program named by ``GIT_SSH_COMMAND``, ``core.sshCommand`` or
+    ``GIT_SSH``, which may write absolute paths or call a service: run by
+    Python from the live tree and by Rust from the copy, its effects would
+    happen twice. Switching it off would change how Rust reaches the remote,
+    so, like a content filter, it is refused. The variables are read from the
+    Rust run's environment; ``core.sshCommand`` as :func:`_check_filters`
+    reads configuration, and also from the Rust run's working directory, where
+    ``mount`` runs ``ls-remote``. Plain ``ssh`` is not refused
+    (``GIT_SSH_VARIANT`` and ``ssh.variant`` only choose its arguments).
+    """
+    sources = [name for name in _SSH_COMMAND_VARS if rust_env.get(name)]
+    env = {k: v for k, v in rust_env.items() if k != "GIT_CONFIG"}
+    probes = [([], where, env) for where in dict.fromkeys((start, cwd))]
+    probes += [(["--git-dir", str(gitdir)], copy, _scrubbed_git_env(rust_env)) for gitdir in gitdirs]
+    if any(_effective_config(args, where, probe, _SSH_COMMAND_KEY, "ssh").get("core.sshcommand") for args, where, probe in probes):
+        sources.append("core.sshCommand")
+    if sources:
+        raise NotIsolatable(f"custom SSH command ({', '.join(sources)}) could run from the copy")
+
+
 def _copy_tree(src: Path, dst: Path) -> None:
     """``shutil.copytree(symlinks=True)`` that keeps hard-link groups, inside the copy only.
 
@@ -1046,6 +1083,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             _check_filters(copy, start, gitdirs, probe_env)
             _check_signature_display(copy, start, gitdirs, probe_env)
             _check_submodule_updaters(copy, start, gitdirs, probe_env)
+            _check_ssh_command(copy, start, rust_cwd, gitdirs, probe_env)
             for dest in in_tree:
                 raw = p.get(dest)
                 if not raw:

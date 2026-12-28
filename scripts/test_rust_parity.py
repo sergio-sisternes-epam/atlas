@@ -2437,6 +2437,142 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
         self.assertIn(f"custom submodule update command ({rel}) could run from the copy", rep["reason"])
 
+    def ssh_store(self, name: str) -> tuple[Path, Path, dict[str, str]]:
+        """A git store with a copied submodule git directory (``.git/modules/sub``)."""
+        user = self.store(name)
+        env = self.git_env()
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=env)
+        module = user / ".git" / "modules" / "sub"
+        subprocess.run(["git", "init", "-q", "--bare", str(module)], check=True, env=env)
+        return user, module, env
+
+    def test_isolation_refuses_custom_ssh_commands(self) -> None:
+        wrapper, key = str(self.tmp / "ssh-wrapper"), "core.sshCommand"
+
+        def isolate(user: Path, env: dict[str, str], cwd: Path | None = None, command: str = "mount") -> None:
+            if command == "mount":
+                argv = ["mount", "github.com/acme/alpha", "--ssh", "--cwd", str(user)]
+            else:
+                argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user)]
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, cwd or self.tmp, env).workdir)
+
+        def git_config(env: dict[str, str], *args: str) -> None:
+            subprocess.run(["git", *args], check=True, env=env)
+
+        # Plain ssh stays isolated: its variant only chooses the arguments.
+        user, _, env = self.ssh_store("store-plain")
+        git_config(env, "-C", str(user), "config", "ssh.variant", "ssh")
+        isolate(user, {**env, "GIT_SSH_VARIANT": "simple"})
+
+        def env_command(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_SSH_COMMAND": wrapper}, None
+
+        def env_program(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_SSH": wrapper}, None
+
+        def repository(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "-C", str(user), "config", key, wrapper)
+            return env, None
+
+        def worktree(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "-C", str(user), "config", "extensions.worktreeConfig", "true")
+            git_config(env, "-C", str(user), "config", "--worktree", key, wrapper)
+            return env, None
+
+        def included(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "config", "-f", str(user / ".git" / "ssh.inc"), key, wrapper)
+            git_config(env, "-C", str(user), "config", "include.path", "ssh.inc")
+            return env, None
+
+        def global_(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            path = self.tmp / f"{user.name}.gitconfig"
+            git_config(env, "config", "-f", str(path), key, wrapper)
+            return {**env, "GIT_CONFIG_GLOBAL": str(path)}, None
+
+        def system(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            path = self.tmp / f"{user.name}.gitconfig"
+            git_config(env, "config", "-f", str(path), key, wrapper)
+            return {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "GIT_CONFIG_SYSTEM": str(path)}, None
+
+        def config_count(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": wrapper}, None
+
+        def config_parameters(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_CONFIG_PARAMETERS": er._sq_quote(f"{key}={wrapper}")}, None
+
+        def submodule_repository(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "--git-dir", str(module), "config", key, wrapper)
+            return env, None
+
+        def working_directory(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            # ``mount`` runs ``ls-remote`` in the Rust run's working directory, here the live one.
+            elsewhere = self.tmp / f"{user.name}-cwd"
+            git_config(env, "init", "-q", str(elsewhere))
+            git_config(env, "-C", str(elsewhere), "config", key, wrapper)
+            return env, elsewhere
+
+        sources = {env_command: "GIT_SSH_COMMAND", env_program: "GIT_SSH"}
+        scopes = (
+            env_command, env_program, repository, worktree, included, global_, system,
+            config_count, config_parameters, submodule_repository, working_directory,
+        )
+        for scope in scopes:
+            with self.subTest(scope=scope.__name__):
+                user, module, env = self.ssh_store(f"store-{scope.__name__}")
+                probe_env, cwd = scope(user, module, env)
+                source = sources.get(scope, key)
+                with self.assertRaisesRegex(er.NotIsolatable, rf"custom SSH command \({source}\) could run from the copy"):
+                    isolate(user, probe_env, cwd)
+        # Not only mount: in a partial clone any git command may fetch missing objects over SSH.
+        user, _, env = self.ssh_store("store-mv")
+        with self.assertRaisesRegex(er.NotIsolatable, r"custom SSH command \(GIT_SSH_COMMAND\) could run from the copy"):
+            isolate(user, {**env, "GIT_SSH_COMMAND": wrapper}, command="mv")
+
+    def test_parallel_mount_runs_a_custom_ssh_command_from_the_live_tree_only(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        env = self.git_env()
+        served = self.tmp / "served"
+        bare = served / "example" / "store.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=env)
+        seed = self.tmp / "seed"
+        subprocess.run(["git", "clone", "-q", str(bare), str(seed)], check=True, env=env, capture_output=True)
+        self.assertEqual(self.atlas("init", "--root", str(seed)).returncode, 0)
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "seed store"], check=True, env=env)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD"], check=True, env=env)
+        # An SSH command that records where it runs and serves ``example/store.git`` locally (no network).
+        log, wrapper = self.tmp / "ssh.log", self.tmp / "wrapper" / "ssh"
+        wrapper.parent.mkdir()
+        wrapper.write_text(f"#!/bin/sh\npwd >> '{log}'\nfor last; do :; done\ncd '{served}' || exit 1\neval \"exec git ${{last#git-}}\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        user_config = self.tmp / "ssh.gitconfig"
+        subprocess.run(["git", "config", "-f", str(user_config), "core.sshCommand", str(wrapper)], check=True, env=env)
+        forms = (
+            ("GIT_SSH_COMMAND", {"GIT_SSH_COMMAND": str(wrapper)}),
+            ("GIT_SSH", {"GIT_SSH": str(wrapper)}),
+            ("core.sshCommand", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.sshCommand", "GIT_CONFIG_VALUE_0": str(wrapper)}),
+            ("core.sshCommand", {"GIT_CONFIG_GLOBAL": str(user_config)}),
+        )
+        for i, (source, extra) in enumerate(forms):
+            with self.subTest(source=source, env=sorted(extra)):
+                proj = self.tmp / "user" / f"proj{i}"
+                subprocess.run(["git", "init", "-q", str(proj)], check=True, env=env)
+                subprocess.run(["git", "-C", str(proj), "commit", "-q", "--allow-empty", "-m", "seed"], check=True, env=env)
+                log.unlink(missing_ok=True)
+                proc = self.atlas(
+                    "mount", "github.com/example/store", "--ssh", "--cwd", str(proj), "--json",
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **extra, **self.IDENTITY,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["status"], "mounted", proc.stdout)
+                # Once, for Python's clone in the live project; never from an isolated copy.
+                self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(proj)])
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                self.assertIn(f"custom SSH command ({source}) could run from the copy", rep["reason"])
+
     def contract_staging(self, user: Path, value: str) -> bytes:
         contract = user / "SCHEMA.json"
         text = contract.read_text(encoding="utf-8")
