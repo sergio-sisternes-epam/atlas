@@ -62,7 +62,9 @@ Local builds and explicit overrides are not version-checked.
   Commands that push, write credentials (`auth login`/`status`/`logout`) or
   call external services run Python only, and so do commands whose copy would
   keep a symbolic link, git variable, `core.worktree`, `--into` or
-  `ATLAS_INDEX_ROOT` leading out of it; the report says
+  `ATLAS_INDEX_ROOT` leading out of it, or a git content filter
+  (`clean`/`smudge`/`process`, Git LFS included) that git would run from it;
+  the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 
 The implementation and its full classification table are in

@@ -44,7 +44,10 @@ classified:
   services) or whose isolation cannot be established (for example a symbolic
   link, a repository-local git variable such as ``GIT_DIR``, a copied
   repository's ``core.worktree``, an ``ATLAS_INDEX_ROOT`` or a ``--into``
-  that leads out of the copy) run Python only and report
+  that leads out of the copy, or a git content filter driver with a ``clean``, ``smudge`` or ``process`` command in any
+  configuration git reads for the copy, Git LFS included: it is a program
+  that git would run from the copy, and switching it off would change what
+  Rust stages) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``.
 """
 
@@ -441,7 +444,6 @@ class Isolation:
         pairs += [(str(r), str(p)) for p, r in self.outs.values()]
         return sorted(pairs, key=lambda kv: len(kv[0]), reverse=True)
 
-
 class NotIsolatable(Exception):
     pass
 
@@ -463,7 +465,7 @@ def _scrubbed_git_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return {k: v for k, v in base.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"}
 
 
-def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> None:
+def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> list[Path]:
     """Every repository in the copy must keep its git directory and its work tree inside the copy.
 
     A ``.git`` file (linked worktree, submodule) must point inside the copy.
@@ -471,7 +473,8 @@ def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> None:
     directories in it) is asked for its effective ``core.worktree`` (on-disk,
     included and user-level configuration), which git resolves relative to that
     directory: a value leading out of the copy would let git-root discovery
-    return, and the Rust run write, the live project.
+    return, and the Rust run write, the live project. Returns the git
+    directories.
     """
     gitdirs: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(copy):
@@ -502,6 +505,66 @@ def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> None:
             worktree = Path(os.path.realpath(gitdir / os.path.expanduser(value)))
             if not _within(worktree, copy):
                 raise NotIsolatable(f"core.worktree of {label} points outside the isolation root")
+    return gitdirs
+
+
+# Content filter commands: ``clean`` runs when git stages or compares a path
+# (``add``, ``status``, ``commit``), ``smudge`` when it checks one out
+# (``checkout``, ``submodule update``, ``merge``, ``reset``), ``process`` for both.
+_FILTER_KEYS = r"^filter\..+\.(clean|smudge|process)$"
+
+
+def _filter_drivers(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> set[str]:
+    """Filter drivers with an effective non-empty command in every scope ``git config`` reads there.
+
+    Git keeps the last value of each key across system, global, repository,
+    worktree, included and ``GIT_CONFIG_*`` configuration, and runs nothing for
+    an empty command.
+    """
+    if shutil.which("git", path=env.get("PATH", os.defpath)) is None:
+        return set()  # the Rust run finds no git either
+    try:
+        proc = subprocess.run(
+            ["git", *args, "config", "-z", "--get-regexp", _FILTER_KEYS],
+            cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", env=dict(env), timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise NotIsolatable(f"cannot read the git filter configuration ({type(e).__name__})") from e
+    if proc.returncode == 1:
+        return set()
+    if proc.returncode != 0:
+        raise NotIsolatable("cannot read the git filter configuration")
+    effective: dict[str, str | None] = {}
+    for entry in proc.stdout.split("\0"):
+        if entry:
+            key, newline, value = entry.partition("\n")
+            effective[key] = value if newline else None
+    return {key[len("filter."):key.rindex(".")] for key, value in effective.items() if value != ""}
+
+
+def _check_filters(copy: Path, start: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
+    """Refuse a copy in which the Rust run's git could start a content filter.
+
+    Hooks and ``core.fsmonitor`` are switched off for the Rust run, but
+    filters transform the blobs it stages, so they cannot be: a filter command
+    is an arbitrary program that may write absolute paths or call a service.
+    Any driver with a non-empty ``clean``, ``smudge`` or ``process`` command
+    (Git LFS included) is refused, selected by attributes or not: attributes
+    also come from files the command writes, moves or clones, from
+    ``info/attributes``, ``core.attributesFile``, the system file and
+    ``attr.tree``. Configuration is read as git reads it in the copy: from the
+    Rust run's starting directory with its environment (system, global and
+    ``GIT_CONFIG_*`` scopes, and any repository git discovers or the
+    environment names), and for every copied git directory. ``GIT_CONFIG``
+    is left out of both: it redirects ``git config`` alone, not the commands
+    that run filters.
+    """
+    drivers = _filter_drivers([], start, {k: v for k, v in rust_env.items() if k != "GIT_CONFIG"})
+    scrubbed = _scrubbed_git_env(rust_env)
+    for gitdir in gitdirs:
+        drivers |= _filter_drivers(["--git-dir", str(gitdir)], copy, scrubbed)
+    if drivers:
+        raise NotIsolatable(f"git filter driver {', '.join(sorted(drivers))} could run outside the copy")
 
 
 def _contain_links(sources: Sequence[Path], copy: Path) -> None:
@@ -695,7 +758,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             source = root
             copy = workdir / "tree" / root.name
             shutil.copytree(root, copy, symlinks=True)
-            _check_gitdirs(copy, env)
+            gitdirs = _check_gitdirs(copy, env)
             _contain_links([source], copy)
             if env is not None:
                 rust_env = contain_user_env(contain_git_env(env, source, copy), source, copy, workdir)
@@ -717,6 +780,11 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                 rust_cwd = mapped(real_cwd)
             elif not raw_target:
                 raise NotIsolatable("working directory outside the isolation root")
+            start = mapped(live_root)
+            while not start.is_dir():
+                start = start.parent
+            probe_env = rust_env if rust_env is not None else {**_scrubbed_git_env(None), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
+            _check_filters(copy, start, gitdirs, probe_env)
             for dest in in_tree:
                 raw = p.get(dest)
                 if not raw:

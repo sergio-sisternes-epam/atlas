@@ -1291,6 +1291,27 @@ FAKE_ENGINE = textwrap.dedent(
 
 ENGINE_VARS = ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_RUST_BIN", "ATLAS_PARALLEL_DIFF_LOG")
 
+# Long-running git filter (``filter.<driver>.process``): appends its working
+# directory to argv[1], completes the handshake and offers no capability.
+PROCESS_FILTER = textwrap.dedent(
+    '''\
+    #!{python}
+    import os, sys
+    with open(sys.argv[1], "a", encoding="utf-8") as fh:
+        fh.write(os.getcwd() + "\\n")
+    def packets():
+        while (size := int(sys.stdin.buffer.read(4) or b"0", 16)) > 0:
+            sys.stdin.buffer.read(size - 4)
+    packets()
+    sys.stdout.buffer.write(b"0016git-filter-server\\n000eversion=2\\n0000")
+    sys.stdout.buffer.flush()
+    packets()
+    sys.stdout.buffer.write(b"0000")
+    sys.stdout.buffer.flush()
+    sys.stdin.buffer.read()
+    '''
+)
+
 
 class WindowsCacheResolution(unittest.TestCase):
     def test_selects_current_version_exe_from_localappdata(self) -> None:
@@ -1312,6 +1333,10 @@ class ExperimentalLauncher(unittest.TestCase):
         self.fake.write_text(FAKE_ENGINE.format(python=sys.executable), encoding="utf-8")
         self.fake.chmod(0o755)
         self.log = self.tmp / "engine.log"
+        # Isolation reads the caller's git configuration (filter drivers): keep the developer's out.
+        hermetic = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        hermetic.start()
+        self.addCleanup(hermetic.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1743,6 +1768,128 @@ class ExperimentalLauncher(unittest.TestCase):
             self.assertEqual(fires(iso.copy, iso.env), [])
         finally:
             shutil.rmtree(iso.workdir)
+
+    IDENTITY = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
+
+    def filter_store(self, name: str, repo: Path | None = None) -> tuple[Path, dict[str, str]]:
+        """A committed git store (or ``repo`` inside one) whose Markdown selects the ``probe`` filter, not yet configured."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", **self.IDENTITY)
+        if repo is None:
+            repo = self.store(name)
+        else:
+            repo.mkdir()
+            (repo / "page.md").write_text("# nested\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+        (repo / ".gitattributes").write_text("*.md filter=probe\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True, env=env)
+        return repo, env
+
+    def filter_commands(self) -> tuple[Path, dict[str, str]]:
+        """``clean`` and ``process`` commands that append their working directory to a log outside every store."""
+        outside = self.tmp / "outside"
+        outside.mkdir(exist_ok=True)
+        fired = outside / "fired.log"
+        process = outside / "probe-process"
+        process.write_text(PROCESS_FILTER.format(python=sys.executable), encoding="utf-8")
+        process.chmod(0o755)
+        return fired, {"clean": f"pwd >> '{fired}'; cat", "process": f"'{process}' '{fired}'"}
+
+    def test_isolation_refuses_git_filter_commands_from_every_config_scope(self) -> None:
+        fired, commands = self.filter_commands()
+
+        def fires(repo: Path, env: dict[str, str]) -> set[str]:
+            fired.unlink(missing_ok=True)
+            subprocess.run(["git", "add", "--renormalize", "."], cwd=repo, env=env, check=True, capture_output=True)
+            return set(fired.read_text(encoding="utf-8").split()) if fired.exists() else set()
+
+        def git_config(env: dict[str, str], *args: str) -> None:
+            subprocess.run(["git", *args], check=True, env=env)
+
+        def repository(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            git_config(env, "-C", str(user), "config", key, value)
+            return user, env
+
+        def worktree(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            git_config(env, "-C", str(user), "config", "extensions.worktreeConfig", "true")
+            git_config(env, "-C", str(user), "config", "--worktree", key, value)
+            return user, env
+
+        def included(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            git_config(env, "config", "-f", str(user / ".git" / "probe.inc"), key, value)
+            git_config(env, "-C", str(user), "config", "include.path", "probe.inc")
+            return user, env
+
+        def nested_repository(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            nested, env = self.filter_store("", user / "nested")
+            return repository(nested, env, key, value)
+
+        def user_file(user: Path, env: dict[str, str], key: str, value: str) -> Path:
+            path = self.tmp / f"{user.name}.gitconfig"
+            git_config(env, "config", "-f", str(path), key, value)
+            return path
+
+        def global_(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            return user, {**env, "GIT_CONFIG_GLOBAL": str(user_file(user, env, key, value))}
+
+        def system(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            path = user_file(user, env, key, value)
+            return user, {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "GIT_CONFIG_SYSTEM": str(path)}
+
+        def config_count(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            return user, {**env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}
+
+        def config_parameters(user: Path, env: dict[str, str], key: str, value: str) -> tuple[Path, dict[str, str]]:
+            return user, {**env, "GIT_CONFIG_PARAMETERS": er._sq_quote(f"{key}={value}")}
+
+        def isolate(user: Path, env: dict[str, str]) -> None:
+            argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user)]
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env).workdir)
+
+        refused = "git filter driver probe could run outside the copy"
+        user, env = self.filter_store("store-unset")
+        self.assertEqual(fires(user, env), set())
+        isolate(user, env)
+        scopes = (
+            (repository, "clean"), (worktree, "process"), (included, "clean"), (nested_repository, "process"),
+            (global_, "clean"), (system, "process"), (config_count, "clean"), (config_parameters, "process"),
+        )
+        for scope, kind in scopes:
+            with self.subTest(scope=scope.__name__, kind=kind):
+                user, env = self.filter_store(f"store-{scope.__name__}")
+                repo, env = scope(user, env, f"filter.probe.{kind}", commands[kind])
+                self.assertEqual(fires(repo, env), {str(repo)})
+                with self.assertRaisesRegex(er.NotIsolatable, refused):
+                    isolate(user, env)
+        user, env = self.filter_store("store-smudge")
+        repository(user, env, "filter.probe.smudge", commands["clean"])
+        with self.assertRaisesRegex(er.NotIsolatable, refused):
+            isolate(user, env)
+        # A later empty command switches the driver off for git, so nothing is refused.
+        user, env = self.filter_store("store-off")
+        repository(user, env, "filter.probe.clean", commands["clean"])
+        _, off = config_count(user, env, "filter.probe.clean", "")
+        self.assertEqual(fires(user, off), set())
+        isolate(user, off)
+
+    def test_parallel_skips_rust_when_a_git_filter_could_run_from_the_copy(self) -> None:
+        fired, commands = self.filter_commands()
+        for kind, command in commands.items():
+            with self.subTest(kind=kind):
+                user, env = self.filter_store(f"store-{kind}")
+                subprocess.run(["git", "-C", str(user), "config", f"filter.probe.{kind}", command], check=True, env=env)
+                fired.unlink(missing_ok=True)
+                proc = self.atlas(
+                    "mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user), "--json",
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), **self.IDENTITY,
+                )
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                self.assertIn("git filter driver probe could run outside the copy", rep["reason"])
+                # Python's mv staged in the live tree; no git ran the filter from a copy.
+                self.assertEqual(set(fired.read_text(encoding="utf-8").split()), {str(user)})
+        self.assertEqual(self.engine_calls(), [])
 
     def test_parallel_with_real_binary_matches_on_implemented_commands(self) -> None:
         found = binary()
