@@ -87,8 +87,8 @@ pub fn expanduser(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// `Path.resolve()` (non-strict): absolute, symlinks resolved for the
-/// existing prefix, the missing tail normalised lexically.
+/// `Path.resolve()` (non-strict), as `os.path.realpath` computes it: an
+/// existing path is canonicalised; otherwise see [`resolve_missing`].
 pub fn resolve(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -98,7 +98,87 @@ pub fn resolve(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(&abs) {
         return strip_verbatim(c);
     }
-    let mut existing = abs.clone();
+    resolve_missing(&abs)
+}
+
+/// `posixpath.realpath(strict=False)` for a path that does not fully exist.
+///
+/// Components are taken one at a time: `..` drops the last component of the
+/// path resolved so far, a symbolic link (dangling or not) is replaced by its
+/// target, and a component that cannot be read is kept as spelled. A missing
+/// component followed by `..` therefore never hides the links after it:
+/// `missing/../link/new.md` resolves `link`, which a lexically normalised
+/// tail would skip, and a dangling link resolves to the target it names.
+#[cfg(unix)]
+fn resolve_missing(abs: &Path) -> PathBuf {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    enum Part {
+        Name(Vec<u8>),
+        /// A link whose target has been resolved into the current path.
+        Resolved(Vec<u8>),
+    }
+    fn parts(path: &[u8]) -> impl Iterator<Item = Part> + '_ {
+        path.split(|b| *b == b'/').rev().map(|name| Part::Name(name.to_vec()))
+    }
+
+    let mut rest: Vec<Part> = parts(abs.as_os_str().as_bytes()).collect();
+    let mut path: Vec<u8> = b"/".to_vec();
+    // Link path -> its resolution; `None` while it is being resolved (a loop).
+    let mut seen: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
+    while let Some(part) = rest.pop() {
+        let name = match part {
+            Part::Resolved(link) => {
+                seen.insert(link, Some(path.clone()));
+                continue;
+            }
+            Part::Name(name) => name,
+        };
+        if name.is_empty() || name == b"." {
+            continue;
+        }
+        if name == b".." {
+            let cut = path.iter().rposition(|b| *b == b'/').unwrap_or(0);
+            path.truncate(cut.max(1));
+            continue;
+        }
+        let mut next = path.clone();
+        if next != b"/" {
+            next.push(b'/');
+        }
+        next.extend_from_slice(&name);
+        let spelled = Path::new(OsStr::from_bytes(&next));
+        if !std::fs::symlink_metadata(spelled).is_ok_and(|m| m.file_type().is_symlink()) {
+            path = next;
+            continue;
+        }
+        if let Some(known) = seen.get(&next) {
+            path = known.clone().unwrap_or(next);
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(spelled) else {
+            path = next;
+            continue;
+        };
+        let target = target.into_os_string().into_vec();
+        if target.starts_with(b"/") {
+            path = b"/".to_vec();
+        }
+        seen.insert(next.clone(), None);
+        rest.push(Part::Resolved(next));
+        rest.extend(parts(&target));
+    }
+    PathBuf::from(OsString::from_vec(path))
+}
+
+/// `ntpath.realpath` normalises `..` lexically before it resolves anything,
+/// as the Win32 path APIs behind `canonicalize` do, so the longest existing
+/// prefix is canonicalised and the missing tail appended.
+#[cfg(not(unix))]
+fn resolve_missing(abs: &Path) -> PathBuf {
+    let mut existing = abs.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
         if let Ok(c) = std::fs::canonicalize(&existing) {
@@ -123,7 +203,7 @@ pub fn resolve(p: &Path) -> PathBuf {
                     existing.pop();
                     continue;
                 }
-                return normpath(&abs);
+                return normpath(abs);
             }
         }
     }
@@ -584,6 +664,32 @@ mod tests {
         assert_eq!(join_under(b, &["a/b", "", "c"]), Some(PathBuf::from("/tmp/x/a/b/c")));
         assert_eq!(join_under(b, &["../a"]), None);
         assert_eq!(join_under(b, &["/etc"]), None);
+    }
+
+    /// Expected values are `os.path.realpath(..., strict=False)` on the same tree.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_follows_links_past_missing_components_as_realpath_does() {
+        let base = resolve(&crate::util::mkdtemp("atlas-rs-resolve-").unwrap());
+        let (store, outside) = (base.join("store"), base.join("outside"));
+        std::fs::create_dir_all(store.join("plain")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, store.join("link")).unwrap();
+        std::os::unix::fs::symlink("../outside/gone.md", store.join("dangling.md")).unwrap();
+        std::os::unix::fs::symlink("loop", store.join("loop")).unwrap();
+        let cases = [
+            ("missing/../link/new.md", outside.join("new.md")),
+            ("missing/deeper/../../link/sub/new.md", outside.join("sub/new.md")),
+            ("plain/missing/../../link/new.md", outside.join("new.md")),
+            ("dangling.md", outside.join("gone.md")),
+            ("missing/../plain/new.md", store.join("plain/new.md")),
+            ("link/missing/../../store/x.md", store.join("x.md")),
+            ("loop/x.md", store.join("loop/x.md")),
+        ];
+        for (rel, want) in cases {
+            assert_eq!(resolve(&store.join(rel)), want, "{rel}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

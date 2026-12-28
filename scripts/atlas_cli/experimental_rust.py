@@ -95,7 +95,15 @@ classified:
   ``"rust": "skipped (mutating command, store not isolatable)"``. Git
   repositories in a copied output directory (an existing ``--out`` or
   ``--staging``) get the same repository checks: the comparison's snapshots
-  run ``git status`` and ``git log`` in each of them.
+  run ``git status`` and ``git log`` in each of them. The snapshots also run
+  them in the live store and the live output directories, where git reads
+  configuration the copy never sees (``includeIf "gitdir:..."`` matches the
+  live path only), so before the first snapshot each live repository is
+  checked as the snapshot's git reads it: a filter driver with a non-empty
+  command, a custom SSH command or a custom Git proxy command there skips
+  Rust the same way. A repository either run created is checked right before
+  the post-run snapshots; when one fails, no tree is snapshotted, the report's
+  ``status`` is ``"error"`` and ``fs_diff.skipped`` says why.
 """
 
 from __future__ import annotations
@@ -993,12 +1001,17 @@ def _check_ssh_command(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Pat
     :func:`_transport_probes` reads it. Plain ``ssh`` is not refused
     (``GIT_SSH_VARIANT`` and ``ssh.variant`` only choose its arguments).
     """
-    sources = [name for name in _SSH_COMMAND_VARS if rust_env.get(name)]
-    probes = _transport_probes(copy, start, cwd, gitdirs, rust_env)
-    if any(_effective_config(args, where, probe, _SSH_COMMAND_KEY, "ssh").get("core.sshcommand") for args, where, probe in probes):
-        sources.append("core.sshCommand")
+    sources = _ssh_command_sources(_transport_probes(copy, start, cwd, gitdirs, rust_env), rust_env)
     if sources:
         raise NotIsolatable(f"custom SSH command ({', '.join(sources)}) could run from the copy")
+
+
+def _ssh_command_sources(probes: Sequence[tuple[Sequence[str], Path, Mapping[str, str]]], env: Mapping[str, str]) -> list[str]:
+    """Where a custom SSH command comes from: the variables set in ``env``, and ``core.sshCommand`` when ``probes`` read one."""
+    sources = [name for name in _SSH_COMMAND_VARS if env.get(name)]
+    if any(_effective_config(args, where, probe, _SSH_COMMAND_KEY, "ssh").get("core.sshcommand") for args, where, probe in probes):
+        sources.append("core.sshCommand")
+    return sources
 
 
 # For a ``git://`` remote git connects through ``GIT_PROXY_COMMAND``, else through
@@ -1027,12 +1040,17 @@ def _check_git_proxy(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path]
     ``none``) is refused, read where :func:`_transport_probes` reads
     configuration, and so is a non-empty ``GIT_PROXY_COMMAND``.
     """
-    sources = [_PROXY_COMMAND_VAR] if rust_env.get(_PROXY_COMMAND_VAR) else []
-    probes = _transport_probes(copy, start, cwd, gitdirs, rust_env)
-    if any(_proxy_program(value) for args, where, probe in probes for _, value in _config_entries(args, where, probe, _PROXY_KEY, "proxy")):
-        sources.append("core.gitProxy")
+    sources = _git_proxy_sources(_transport_probes(copy, start, cwd, gitdirs, rust_env), rust_env)
     if sources:
         raise NotIsolatable(f"custom Git proxy command ({', '.join(sources)}) could run from the copy")
+
+
+def _git_proxy_sources(probes: Sequence[tuple[Sequence[str], Path, Mapping[str, str]]], env: Mapping[str, str]) -> list[str]:
+    """Where a custom Git proxy command comes from: a non-empty variable in ``env``, and ``core.gitProxy`` when ``probes`` read a program entry."""
+    sources = [_PROXY_COMMAND_VAR] if env.get(_PROXY_COMMAND_VAR) else []
+    if any(_proxy_program(value) for args, where, probe in probes for _, value in _config_entries(args, where, probe, _PROXY_KEY, "proxy")):
+        sources.append("core.gitProxy")
+    return sources
 
 
 def _check_transport_programs(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
@@ -1049,7 +1067,7 @@ def _check_repository_programs(copy: Path, start: Path, cwd: Path, gitdirs: Sequ
     _check_transport_programs(copy, start, cwd, gitdirs, probe_env)
 
 
-def _check_output_repositories(dest: str, source: Path, copy: Path, env: Mapping[str, str] | None) -> None:
+def _check_output_repositories(dest: str, live: Path, source: Path, copy: Path, env: Mapping[str, str] | None) -> None:
     """Apply the store's repository checks to git repositories in a copied output directory (``--out``, ``--staging``).
 
     Rust runs no git there, but the comparison snapshots every repository in
@@ -1058,15 +1076,91 @@ def _check_output_repositories(dest: str, source: Path, copy: Path, env: Mapping
     directory, common directory and work tree must stay in the copy
     (:func:`_check_gitdirs`) and no program configured for it may run
     (:func:`_check_repository_programs`, read with the launcher's environment
-    and discovery stopped at the copy).
+    and discovery stopped at the copy), nor for the live output directory
+    ``live`` as the snapshots read it (:func:`_check_snapshot_repositories`).
     """
     try:
         gitdirs = _check_gitdirs(source, copy, env)
         if gitdirs:
             probe_env = {**_scrubbed_git_env(env), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
             _check_repository_programs(copy, copy, copy, gitdirs, probe_env)
+        _check_snapshot_repositories(live, "live", env)
     except NotIsolatable as e:
         raise NotIsolatable(f"--{dest}: {e}") from e
+
+
+# The launcher's snapshot git commands (:func:`snapshot_tree`) start no fsmonitor hook or signature verifier.
+_SNAPSHOT_GIT_OPTIONS = ("-c", "core.fsmonitor=false", "-c", "log.showSignature=false")
+
+
+def _snapshot_repositories(tree: Path) -> list[Path]:
+    """Every directory of ``tree`` that holds a ``.git`` entry: where :func:`snapshot_tree` starts git.
+
+    Walked as it walks, never through a symbolic link nor into a ``.git``
+    directory (it also skips a few volatile directories, so this may list more).
+    """
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(tree, followlinks=False):
+        if ".git" in dirnames or ".git" in filenames:
+            found.append(Path(dirpath))
+        dirnames[:] = [name for name in dirnames if name != ".git"]
+    return found
+
+
+def _check_snapshot_repositories(tree: Path, side: str, env: Mapping[str, str] | None = None) -> None:
+    """Refuse a tree in which the comparison's snapshots could start a program configured for one of its repositories.
+
+    :func:`snapshot_tree` runs ``git status``, ``git log`` and ``git rev-list``
+    in each repository of a live or copied tree, with the launcher's
+    environment. ``core.fsmonitor`` and ``log.showSignature`` are off on their
+    command line, but ``git status`` runs ``clean`` and ``process`` filters, and
+    in a partial clone a missing object is fetched through a custom SSH or Git
+    proxy command. The copy's checks (:func:`_check_repository_programs`) read
+    the copied git directories' configuration, which is not what git reads in
+    the live repository when configuration depends on the path:
+    ``includeIf "gitdir:..."`` (or ``gitdir/i:``) in user or system
+    configuration is matched against the git directory of the repository git
+    runs in, and a live repository and its copy have different paths. So
+    configuration is read again in every directory the snapshots start git in
+    (:func:`_snapshot_repositories`), as they start it (same directory,
+    repository discovery, options and environment), and a filter driver with a
+    non-empty command, a custom SSH command or a custom Git proxy command
+    refuses the tree before it is snapshotted. ``side`` (``live`` or
+    ``copied``) names the tree in the reason.
+    """
+    git_env = _scrubbed_git_env(env)
+    for repo in _snapshot_repositories(tree):
+        where = f"when the {side} repository {repo.relative_to(tree).as_posix()} is snapshotted"
+        drivers = _filter_drivers(_SNAPSHOT_GIT_OPTIONS, repo, git_env)
+        if drivers:
+            raise NotIsolatable(f"git filter driver {', '.join(sorted(drivers))} could run {where}")
+        probes = [(_SNAPSHOT_GIT_OPTIONS, repo, git_env)]
+        ssh = _ssh_command_sources(probes, git_env)
+        if ssh:
+            raise NotIsolatable(f"custom SSH command ({', '.join(ssh)}) could run {where}")
+        proxy = _git_proxy_sources(probes, git_env)
+        if proxy:
+            raise NotIsolatable(f"custom Git proxy command ({', '.join(proxy)}) could run {where}")
+
+
+def _snapshot_refusal(iso: Isolation, store: bool) -> str | None:
+    """Why a tree the comparison would snapshot after the runs could start a configured program; ``None`` when none could.
+
+    Either run may have added a repository or configuration since
+    :func:`prepare_isolation` checked the trees (``mount`` clones a submodule
+    into ``.git/modules``), so right before the post-run snapshots the live
+    store and its copy (``store``: they are compared), and both sides of each
+    output directory, are checked again (:func:`_check_snapshot_repositories`).
+    """
+    trees = [("", iso.source, "live"), ("", iso.copy, "copied")] if store else []
+    for dest, (py_path, rust_path) in iso.outs.items():
+        trees += [(f"--{dest}: ", py_path, "live"), (f"--{dest}: ", rust_path, "copied")]
+    for label, tree, side in trees:
+        try:
+            _check_snapshot_repositories(tree, side)
+        except NotIsolatable as e:
+            return f"{label}{e}"
+    return None
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
@@ -1417,6 +1511,8 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                 start = start.parent
             probe_env = rust_env if rust_env is not None else {**_scrubbed_git_env(None), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
             _check_repository_programs(copy, start, rust_cwd, gitdirs, probe_env)
+            # The live store is snapshotted before and after the runs, with its own (path-dependent) configuration.
+            _check_snapshot_repositories(source, "live", env)
             for dest in in_tree:
                 raw = p.get(dest)
                 if not raw:
@@ -1466,7 +1562,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                         raise NotIsolatable(f"--{dest} too large to copy")
                     _copy_tree(py_path, rust_path)
                     _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path, closed)
-                    _check_output_repositories(dest, Path(os.path.realpath(py_path)), rust_path, env)
+                    _check_output_repositories(dest, py_path, Path(os.path.realpath(py_path)), rust_path, env)
                 else:
                     shutil.copy2(py_path, rust_path)
             new_argv = _rewrite(new_argv, inv.options.get(dest, []), str(rust_path))
@@ -1588,13 +1684,14 @@ INDEX_DIRS = (".atlas/indexes/", ".atlas-index/")
 
 def _git(repo: Path, *args: str) -> str:
     # Snapshots also run in the copy: no repository-configured fsmonitor or
-    # signature verifier (``log.showSignature``) may start from there.
+    # signature verifier (``log.showSignature``) may start from there. Filters
+    # and transport programs are checked before (:func:`_check_snapshot_repositories`).
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-C", str(repo), *args],
+            ["git", *_SNAPSHOT_GIT_OPTIONS, "-C", str(repo), *args],
             capture_output=True,
             text=True,
-            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"},
+            env=_scrubbed_git_env(None),
             timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1977,7 +2074,8 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
             emit_report(report)
             return _exit_code(py.code)
         replacements = iso.replacements() if iso else []
-        after_py = snapshot_tree(iso.source, git_detail="tree") if iso is not None and before is not None else None
+        refusal = _snapshot_refusal(iso, before is not None) if iso is not None else None
+        after_py = snapshot_tree(iso.source, git_detail="tree") if iso is not None and before is not None and refusal is None else None
         if iso is not None and after_py is not None:
             repos = [k[: -len(".git#branch")] for k in after_py if k.endswith(".git#branch")]
             replacements += unsigned_commit_ids(iso.source, iso.copy, repos, _decode(py.out + py.err), _decode(rs.out + rs.err))
@@ -2005,7 +2103,10 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
         else:
             report["json_diff"] = None
         fs: dict[str, Any] | None = None
-        if iso is not None:
+        if refusal is not None:
+            # No tree is snapshotted, so the outputs are compared alone.
+            fs = {"equal": False, "skipped": f"trees not snapshotted after the runs: {refusal}"}
+        elif iso is not None:
             fs = {}
             path_norm: Callable[[str], str] = lambda s: normalise_paths(s, replacements)  # noqa: E731
             if before is not None and after_py is not None:
@@ -2018,7 +2119,7 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
             fs["equal"] = all(v["equal"] for k, v in fs.items() if isinstance(v, dict))
         report["fs_diff"] = fs
         equal = report["exit_code_equal"] and report["stdout_equal"] and report["stderr_equal"] and (fs is None or fs["equal"])
-        report["status"] = "match" if equal else "diverged"
+        report["status"] = "error" if refusal is not None else "match" if equal else "diverged"
         emit_report(report)
         return _exit_code(py.code)
     finally:

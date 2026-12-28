@@ -82,7 +82,10 @@ Local builds and explicit overrides are not version-checked.
   `GIT_SSH`, `core.sshCommand`), custom Git proxy command
   (`GIT_PROXY_COMMAND`, `core.gitProxy`) or `log.showSignature` (signature
   verification) that git would run from it (git repositories in an existing
-  `--out` or `--staging` directory get the same checks), and so do commands
+  `--out` or `--staging` directory get the same checks, and so do the live
+  store and output repositories that the comparison snapshots, read as git
+  reads them there: configuration included only for a live path, such as
+  `includeIf "gitdir:..."`, never applies to the copy), and so do commands
   whose copied tree (store, project or output directory) would hold the root
   of an excluded (`mesh_member: false`) or invalid mesh row, which mesh scope
   never reads, or a symbolic link into one;

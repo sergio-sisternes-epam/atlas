@@ -305,3 +305,46 @@ fn run_inner(m: &Matches) -> Result<i32, String> {
     }
     Ok(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn target_through_a_link_out_of_the_store_is_refused_before_anything_changes() {
+        let base = paths::resolve(&crate::util::mkdtemp("atlas-rs-promote-").unwrap());
+        let (store, outside) = (base.join("store"), base.join("outside"));
+        std::fs::create_dir_all(store.join("staging")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(store.join("SCHEMA.json"), "{\"schema_version\": \"1.0\"}\n").unwrap();
+        let staged = store.join("staging").join("note.md");
+        std::fs::write(&staged, "---\ntitle: note\n---\nbody\n").unwrap();
+        std::os::unix::fs::symlink(&outside, store.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("gone.md"), store.join("dangling.md")).unwrap();
+        for to in [
+            "missing/../link/new.md",
+            "missing/deeper/../../link/new.md",
+            "dangling.md",
+        ] {
+            let argv: Vec<String> = ["promote", "--root", &paths::s(&store), "staging/note.md", "--to", to]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let crate::cli::Outcome::Run(m) = crate::cli::parse("atlas", &argv) else {
+                panic!("promote {to} did not parse");
+            };
+            assert_eq!(run_inner(&m), Ok(2), "{to}");
+            assert!(
+                paths::sorted_listdir(&outside).is_empty(),
+                "{to} wrote outside the store"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&staged).unwrap(),
+                "---\ntitle: note\n---\nbody\n",
+                "{to}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

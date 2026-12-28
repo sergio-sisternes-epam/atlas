@@ -258,6 +258,15 @@ def setup_search_nav(ws: Path) -> dict[str, str]:
     return {}
 
 
+def setup_promote_links_out(ws: Path) -> dict[str, str]:
+    """search-nav with links that leave the store: ``link`` to a directory beside it (holding ``x.md``), ``dangling.md`` to a missing file there."""
+    setup_search_nav(ws)
+    _write(ws / "outside" / "x.md", "---\ntitle: outside\n---\n\nNot staged.\n")
+    (ws / "store" / "link").symlink_to("../outside", target_is_directory=True)
+    (ws / "store" / "dangling.md").symlink_to("../outside/gone.md")
+    return {}
+
+
 def setup_mesh(ws: Path) -> dict[str, str]:
     _copy_fixture("mesh", ws / "mesh")
     return {}
@@ -595,6 +604,7 @@ SETUPS: dict[str, Callable[[Path], dict[str, str]]] = {
     "empty": setup_empty,
     "mini": setup_mini,
     "search-nav": setup_search_nav,
+    "promote-links-out": setup_promote_links_out,
     "newlines": setup_newlines,
     "newlines-staged": setup_newlines_staged,
     "mesh": setup_mesh,
@@ -972,6 +982,11 @@ MIGRATE = [
     C("promote-decision", "promote", "secret.md", "--to", "decisions/secret.md", "--type", "decision", "--root", S, "--json", setup="search-nav"),
     C("promote-text", "promote", "staging/secret.md", "--to", "experiences/secret.md", "--root", S, setup="search-nav"),
     C("promote-missing", "promote", "nope.md", "--to", "decisions/x.md", "--root", S, "--json", setup="search-nav"),
+    # A missing component before ``..`` must not hide the link after it, nor a dangling link its target:
+    # both resolve outside the store, so nothing is written there and the staged file stays.
+    C("promote-to-missing-parent-then-link-out", "promote", "secret.md", "--to", "missing/../link/new.md", "--root", S, "--json", setup="promote-links-out"),
+    C("promote-to-dangling-link-out", "promote", "secret.md", "--to", "dangling.md", "--root", S, "--json", setup="promote-links-out"),
+    C("promote-from-missing-parent-then-link-out", "promote", "missing/../link/x.md", "--to", "decisions/x.md", "--root", S, "--json", setup="promote-links-out"),
     C("newlines-promote-cr-index", "promote", "crlf.md", "--to", "decisions/crlf.md", "--root", S, "--json", setup="newlines-staged"),
     C("memory-migrate-assess-mini", "memory-migrate", "--root", S, "--operation", "assess", "--json", setup="mini"),
     C("memory-migrate-assess-text", "memory-migrate", "--root", S, "--operation", "assess", setup="search-nav"),
@@ -1531,6 +1546,27 @@ PROCESS_FILTER = textwrap.dedent(
     sys.stdout.buffer.write(b"0000")
     sys.stdout.buffer.flush()
     sys.stdin.buffer.read()
+    '''
+)
+
+# Fake engine (both the Python CLI and the binary): creates a committed git repository
+# ``nested`` in ``--root`` whose Markdown selects the ``probe`` filter, without running
+# any configured filter, and leaves its page stat-dirty so ``git status`` re-reads it.
+NESTING_ENGINE = textwrap.dedent(
+    '''\
+    #!{python}
+    import os, subprocess, sys
+    args = sys.argv[1:]
+    nested = os.path.join(args[args.index("--root") + 1], "nested")
+    env = {{**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}}
+    os.makedirs(nested)
+    with open(os.path.join(nested, ".gitattributes"), "w", encoding="utf-8") as fh:
+        fh.write("*.md filter=probe\\n")
+    with open(os.path.join(nested, "page.md"), "w", encoding="utf-8") as fh:
+        fh.write("# nested\\n")
+    for command in (["init", "-q"], ["add", "-A"], ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "seed"]):
+        subprocess.run(["git", "-C", nested, *command], check=True, env=env)
+    os.utime(os.path.join(nested, "page.md"), (1, 1))
     '''
 )
 
@@ -3209,6 +3245,102 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual((out / "graph.json").read_bytes(), (reference / "graph.json").read_bytes())
                 self.assertEqual(git("-C", str(out), "rev-parse", "HEAD"), head)
                 self.assertEqual((out / ".git" / "index").read_bytes(), index)
+
+    def live_only_config(self, live: Path, key: str, value: str) -> Path:
+        """A user configuration that sets ``key`` only for git directories under ``live`` (``includeIf "gitdir:<live>/"``).
+
+        The pattern matches the live repositories, never their copies in the launcher's temporary directory.
+        """
+        include = self.tmp / f"{live.name}-{key}.inc"
+        user_config = self.tmp / f"{live.name}-{key}.gitconfig"
+        subprocess.run(["git", "config", "-f", str(include), key, value], check=True)
+        subprocess.run(["git", "config", "-f", str(user_config), f"includeIf.gitdir:{live}/.path", str(include)], check=True)
+        return user_config
+
+    def test_parallel_live_only_conditional_filter_skips_rust_before_any_snapshot(self) -> None:
+        """A filter enabled by ``includeIf "gitdir:<live path>"`` runs in the live repositories only, so the copy's checks
+        cannot see it; the launcher must skip Rust before its snapshots run ``git status`` there (store and ``--out``)."""
+        fired, commands = self.filter_commands()
+        temp = self.tmp / "launcher-tmp"
+        temp.mkdir()
+        parallel = {"ATLAS_CLI_ENGINE": "parallel", "ATLAS_RUST_BIN": str(self.fake), "TMPDIR": str(temp)}
+        for kind, command in commands.items():
+            with self.subTest(tree="store", kind=kind):
+                user, env = self.filter_store(f"store-{kind}")
+                config = str(self.live_only_config(self.tmp / "user", f"filter.probe.{kind}", command))
+                git = ["git", "-C", str(user), "config", f"filter.probe.{kind}"]
+                self.assertEqual(subprocess.run(git, env={**env, "GIT_CONFIG_GLOBAL": config}, capture_output=True, text=True).stdout.strip(), command)
+                argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user), "--dry-run", "--json"]
+
+                def run(**engine: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+                    # Stat-dirty pages: every git status re-reads them through the filter.
+                    for page in user.rglob("*.md"):
+                        os.utime(page, (1, 1))
+                    fired.unlink(missing_ok=True)
+                    proc = self.atlas(*argv, GIT_CONFIG_GLOBAL=config, **self.IDENTITY, **engine)
+                    return proc, sorted(fired.read_text(encoding="utf-8").splitlines()) if fired.exists() else []
+
+                alone, expected = run()
+                proc, lines = run(**parallel)
+                self.assertEqual((proc.returncode, proc.stdout), (alone.returncode, alone.stdout))
+                self.assertEqual(lines, expected, "a snapshot ran the live-only filter beyond Python's own git commands")
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_GIT_NOT_ISOLATABLE, rep)
+                self.assertIn("git filter driver probe could run when the live repository . is snapshotted", rep["reason"])
+                argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user)]
+                with self.assertRaisesRegex(er.NotIsolatable, r"^git filter driver probe could run when the live repository \. is snapshotted$"):
+                    er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, {**env, "GIT_CONFIG_GLOBAL": config})
+            with self.subTest(tree="--out", kind=kind):
+                store, env = self.store(f"plain-{kind}"), self.git_env()
+                out = self.tmp / "exports" / f"export-{kind}"
+                subprocess.run(["git", "init", "-q", str(out)], check=True, env=env)
+                (out / ".gitattributes").write_text("* filter=probe\n", encoding="utf-8")
+                (out / "graph.json").write_text("{}\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(out), "add", "-A"], check=True, env=env)
+                subprocess.run(["git", "-C", str(out), "commit", "-qm", "seed"], check=True, env=env)
+                config = str(self.live_only_config(self.tmp / "exports", f"filter.probe.{kind}", command))
+                fired.unlink(missing_ok=True)
+                proc = self.atlas(
+                    "graph", "export", "--root", str(store), "--format", "json", "--out", str(out), "--json",
+                    GIT_CONFIG_GLOBAL=config, **parallel,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                # Python's export runs no git in --out: any filter run would be a snapshot's.
+                self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                self.assertIn("--out: git filter driver probe could run when the live repository . is snapshotted", rep["reason"])
+        self.assertEqual(self.engine_calls(), [])
+
+    def test_parallel_does_not_snapshot_a_repository_a_run_created_with_path_conditional_filter(self) -> None:
+        """Each run creates a repository whose filter only path-conditional configuration enables: live for Python's,
+        under the launcher's temporary directory for Rust's copy. Neither is snapshotted after the runs."""
+        fired, commands = self.filter_commands()
+        temp = self.tmp / "launcher-tmp"
+        temp.mkdir()
+        engine = self.tmp / "bin" / "nesting-engine"
+        engine.write_text(NESTING_ENGINE.format(python=sys.executable), encoding="utf-8")
+        engine.chmod(0o755)
+        for side, where in (("live", "user"), ("copied", "launcher-tmp")):
+            with self.subTest(side=side):
+                user = self.store(f"store-{side}")
+                config = self.live_only_config(self.tmp / where, "filter.probe.clean", commands["clean"])
+                log = self.tmp / f"parity-{side}.jsonl"
+                argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user)]
+                stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.TextIOWrapper(io.BytesIO())
+                fired.unlink(missing_ok=True)
+                env = {"GIT_CONFIG_GLOBAL": str(config), er.DIFF_LOG_ENV: str(log)}
+                with patch.dict(os.environ, env), patch.object(tempfile, "tempdir", str(temp)), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = er.run_parallel(argv, binary=engine, prog=PROG, python_cmd=[sys.executable, str(engine)])
+                self.assertEqual(code, 0)
+                self.assertTrue((user / "nested" / ".git").is_dir())
+                self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
+                rep = json.loads(log.read_text(encoding="utf-8"))
+                self.assertEqual((rep["mode"], rep["status"], rep["exit_code_equal"]), ("isolated", "error", True), rep)
+                self.assertEqual(
+                    rep["fs_diff"],
+                    {"equal": False, "skipped": f"trees not snapshotted after the runs: git filter driver probe could run when the {side} repository nested is snapshotted"},
+                )
 
     def mesh_project(self, where: Path, edit: Callable[[list[dict[str, Any]]], None] | None = None) -> Path:
         """``fixtures/mesh`` at ``where`` (``stores/finance`` is excluded), its rows changed by ``edit``."""
