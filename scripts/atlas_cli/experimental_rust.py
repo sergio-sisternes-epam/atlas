@@ -38,7 +38,8 @@ classified:
   restored before the comparison) and ``ATLAS_INDEX_ROOT`` rebased into it,
   git discovery stopped at it, git hooks (``.git/hooks`` and any
   ``core.hooksPath``) and ``core.fsmonitor`` disabled for the Rust run (and
-  ``core.fsmonitor`` for the launcher's own snapshot git commands), and
+  ``core.fsmonitor`` and ``log.showSignature`` for the launcher's own
+  snapshot git commands), and
   output directories (``--out``, ``--staging``) and the fleet-policy
   freshness state redirected; the resulting file trees are compared as well
   as the outputs (a hook that changes what Python commits therefore shows up
@@ -1043,10 +1044,11 @@ INDEX_DIRS = (".atlas/indexes/", ".atlas-index/")
 
 
 def _git(repo: Path, *args: str) -> str:
-    # Snapshots also run in the copy: no repository-configured fsmonitor may start from there.
+    # Snapshots also run in the copy: no repository-configured fsmonitor or
+    # signature verifier (``log.showSignature``) may start from there.
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
+            ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-C", str(repo), *args],
             capture_output=True,
             text=True,
             env={k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"},
@@ -1097,7 +1099,7 @@ def snapshot_tree(root: Path, *, normalise: Callable[[str], str] | None = None, 
             out[key + "branch"] = _git(d, "symbolic-ref", "-q", "--short", "HEAD")
             out[key + "head-tree"] = _git(d, "rev-parse", "-q", "--verify", "HEAD^{tree}")
             out[key + "commit-count"] = _git(d, "rev-list", "--count", "HEAD")
-            out[key + "log"] = _git(d, "log", "-n", "20", "--format=%H %s" if git_detail == "full" else "%s")
+            out[key + "log"] = _git(d, "log", "-n", "20", "--format=%H %s" if git_detail == "full" else "--format=%s")
             out[key + "status"] = _git(d, "status", "--porcelain=v1", "--untracked-files=all")
             exclude = _git(d, "rev-parse", "--git-path", "info/exclude")
             exclude_path = Path(exclude) if Path(exclude).is_absolute() else d / exclude

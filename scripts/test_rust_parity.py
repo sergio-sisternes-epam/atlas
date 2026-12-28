@@ -1333,6 +1333,27 @@ PROCESS_FILTER = textwrap.dedent(
     '''
 )
 
+# Commit signers (``gpg.program``, ``gpg.ssh.program``): each appends its working
+# directory to {log} and answers like ``gpg -bsau`` or ``ssh-keygen -Y sign``.
+FAKE_GPG = textwrap.dedent(
+    """\
+    #!/bin/sh
+    pwd >> '{log}'
+    cat > /dev/null
+    printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n' >&2
+    printf '%s\\n' '-----BEGIN PGP SIGNATURE-----' '' fake '-----END PGP SIGNATURE-----'
+    """
+)
+FAKE_SSH_KEYGEN = textwrap.dedent(
+    """\
+    #!/bin/sh
+    pwd >> '{log}'
+    for last; do :; done
+    printf '%s\\n' '-----BEGIN SSH SIGNATURE-----' fake '-----END SSH SIGNATURE-----' > "$last.sig"
+    """
+)
+SIGNED_PAGE = "---\ntype: memory\ntitle: Alpha\ncreated: 2026-12-01\n---\n\n# Alpha\n\nThis memory page records a synthetic fact for deterministic tests of Atlas.\n"
+
 
 class WindowsCacheResolution(unittest.TestCase):
     def test_selects_current_version_exe_from_localappdata(self) -> None:
@@ -1831,6 +1852,58 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual(rep["mode"], "isolated", rep)
         ran_in = set(fired.read_text(encoding="utf-8").split()) if fired.exists() else set()
         self.assertLessEqual(ran_in, {str(user)})
+
+    def signers(self) -> tuple[Path, dict[str, dict[str, str]]]:
+        """Fake OpenPGP and SSH signers that append their working directory to a log outside every store."""
+        outside = self.tmp / "signers"
+        outside.mkdir(exist_ok=True)
+        fired = outside / "fired.log"
+        gpg, ssh, key = outside / "gpg", outside / "ssh-keygen", outside / "signing-key"
+        gpg.write_text(FAKE_GPG.format(log=fired), encoding="utf-8")
+        ssh.write_text(FAKE_SSH_KEYGEN.format(log=fired), encoding="utf-8")
+        key.write_text("not a key\n", encoding="utf-8")
+        gpg.chmod(0o755)
+        ssh.chmod(0o755)
+        return fired, {
+            "openpgp": {"gpg.program": str(gpg)},
+            "ssh": {"gpg.format": "ssh", "gpg.ssh.program": str(ssh), "user.signingKey": str(key)},
+        }
+
+    def signing_store(self, name: str, signer: dict[str, str]) -> tuple[Path, dict[str, str]]:
+        """A store whose repository signs every commit (``commit.gpgSign``) with ``signer``, and a hermetic git env."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", **self.IDENTITY)
+        user = self.tmp / "user" / name
+        user.parent.mkdir(parents=True, exist_ok=True)
+        init = self.atlas("init", "--root", str(user))
+        self.assertEqual(init.returncode, 0, init.stderr)
+        (user / "notes").mkdir(exist_ok=True)
+        (user / "notes" / "alpha.md").write_text(SIGNED_PAGE, encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=env)
+        for key, value in {"commit.gpgSign": "true", **signer}.items():
+            subprocess.run(["git", "-C", str(user), "config", key, value], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "commit", "-qm", "seed"], check=True, env=env)
+        return user, env
+
+    @staticmethod
+    def signed(repo: Path, env: dict[str, str], rev: str = "HEAD") -> bool:
+        raw = subprocess.run(["git", "-C", str(repo), "cat-file", "commit", rev], check=True, env=env, capture_output=True).stdout
+        return b"\ngpgsig " in raw.partition(b"\n\n")[0]
+
+    def test_snapshot_compares_commit_subjects_without_running_the_signature_verifier(self) -> None:
+        fired, signers = self.signers()
+        user, env = self.signing_store("signed-history", signers["openpgp"])
+        subprocess.run(["git", "-C", str(user), "commit", "-q", "--allow-empty", "-m", "signed"], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "config", "log.showSignature", "true"], check=True, env=env)
+        fired.unlink(missing_ok=True)
+        subprocess.run(["git", "-C", str(user), "log", "--format=%s"], check=True, env=env, capture_output=True)
+        self.assertEqual(fired.read_text(encoding="utf-8").split(), [str(user)] * 2)
+        fired.unlink()
+        with patch.dict(os.environ, env, clear=True):
+            snap = er.snapshot_tree(user)
+        self.assertEqual(snap[".git#log"], "signed\nseed")
+        self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
 
     IDENTITY = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
 
