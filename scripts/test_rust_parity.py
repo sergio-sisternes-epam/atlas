@@ -1534,6 +1534,49 @@ class ExperimentalLauncher(unittest.TestCase):
         self.assertEqual({r["command"] for r in rows}, {"id"})
         self.assertEqual({r["atlas_parity"] for r in rows}, {er.REPORT_VERSION})
 
+    def test_redact_argv_masks_uri_userinfo_query_and_fragment(self) -> None:
+        cases = [
+            (["ingest", "f", "--source-uri", "https://u:pw@example.invalid/a?access_token=S#t=F", "--root", "r"],
+             ["ingest", "f", "--source-uri", "https://***@example.invalid/a?***", "--root", "r"]),
+            (["ingest", "f", "--source-uri=https://example.invalid/a#access_token=F"], ["ingest", "f", "--source-uri=https://example.invalid/a#***"]),
+            (["ingest", "f", "--source-uri", "example.invalid/a?sig=S"], ["ingest", "f", "--source-uri", "example.invalid/a?***"]),
+            (["ingest", "f", "--source-uri=user:tok@example.invalid/a"], ["ingest", "f", "--source-uri=***@example.invalid/a"]),
+            (["mount", "https://tok@example.invalid/r.git?x=1", "--target", "a?b"], ["mount", "https://***@example.invalid/r.git?***", "--target", "a?b"]),
+            (["recall", "run", "why? see https://example.invalid/p?q=S now"], ["recall", "run", "why? see https://example.invalid/p?*** now"]),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv[2:]):
+                self.assertEqual(er.redact_argv(argv), expected)
+
+    def test_parallel_report_masks_source_uri_credentials_in_both_forms(self) -> None:
+        sentinel = "PARITYSENTINEL"
+        uri = f"https://user:{sentinel}0@example.invalid/a?access_token={sentinel}1#access_token={sentinel}2"
+        masked = "https://***@example.invalid/a?***"
+        user = self.store()
+        source = self.tmp / "capture.txt"
+        source.write_text("capture\n", encoding="utf-8")
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+        log = self.tmp / "logs" / "parity.jsonl"
+        forms = {"separate": (["--source-uri", uri], ["--source-uri", masked]), "equals": ([f"--source-uri={uri}"], [f"--source-uri={masked}"])}
+        # Without --bundle the admission service makes ingest not isolatable (Rust skipped); with it Rust runs on a copy.
+        for form, (given, recorded) in forms.items():
+            for rust, extra in (("skipped", []), ("isolated", ["--bundle", str(bundle)])):
+                for sink in ("stderr", "log"):
+                    with self.subTest(form=form, rust=rust, sink=sink):
+                        log.unlink(missing_ok=True)
+                        argv = ["ingest", str(source), *given, *extra, "--root", str(user)]
+                        env = {"ATLAS_PARALLEL_DIFF_LOG": str(log)} if sink == "log" else {}
+                        proc = self.atlas(*argv, ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake), **env)
+                        written = log.read_text(encoding="utf-8") if sink == "log" else ""
+                        self.assertNotIn(sentinel, proc.stdout + proc.stderr + written)
+                        rep = self.report(proc.stderr) if sink == "stderr" else json.loads(written)
+                        self.assertEqual(rep["argv"], ["ingest", str(source), *recorded, *extra, "--root", str(user)])
+                        if rust == "skipped":
+                            self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE)
+                        else:
+                            self.assertEqual(rep["mode"], "isolated", rep)
+
     def test_parallel_missing_binary_still_runs_python(self) -> None:
         plain = self.atlas("id", "github.com/acme/alpha", "--json")
         proc = self.atlas("id", "github.com/acme/alpha", "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.tmp / "nope"))

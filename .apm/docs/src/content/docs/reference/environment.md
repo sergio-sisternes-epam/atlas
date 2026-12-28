@@ -85,7 +85,7 @@ Each report is one JSON object:
 | Key | Meaning |
 |---|---|
 | `atlas_parity` | Report format version, currently `1`. |
-| `command`, `argv` | The command path (for example `recall run`) and the arguments, with any user information in URLs replaced by `***`. |
+| `command`, `argv` | The command path (for example `recall run`) and the arguments, with the user information, query and fragment of every `scheme://` URL, and of the `--source-uri` value in either form (`--source-uri VALUE`, `--source-uri=VALUE`), replaced by `***`. |
 | `classification`, `reason` | `read-only`, `mutating` or `not-isolatable`, and why. |
 | `mode` | `shared-tree` or `isolated`; present when the Rust run happened. |
 | `status` | `match`, `diverged`, `skipped` or `error` (the binary could not start). |

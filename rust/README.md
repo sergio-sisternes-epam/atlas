@@ -52,7 +52,9 @@ Local builds and explicit overrides are not version-checked.
   message that names the install and source-build commands.
 - **`parallel`** runs both engines. Python's stdout, stderr and exit code are
   the result; a one-line `atlas-parity: {...}` JSON report follows on stderr
-  (or goes to `ATLAS_PARALLEL_DIFF_LOG`). Read-only commands run both engines
+  (or goes to `ATLAS_PARALLEL_DIFF_LOG`); its `argv` masks the user
+  information, query and fragment of URLs and of the `--source-uri` value.
+  Read-only commands run both engines
   on the same tree. Mutating commands run Rust on a temporary copy of the
   store (or its project or git work tree) with `--root`/`--cwd` rewritten,
   and compare the resulting file trees as well; the Rust run's repository-local

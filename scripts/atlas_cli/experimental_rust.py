@@ -20,7 +20,8 @@ Engines:
     and exit code are the result. One JSON parity report goes to stderr as a
     single ``atlas-parity: {...}`` line, or is appended to
     ``ATLAS_PARALLEL_DIFF_LOG`` (JSON Lines) when that is set, leaving stderr
-    exactly Python's.
+    exactly Python's. Its ``argv`` masks the user information, query and
+    fragment of URLs and of the ``--source-uri`` value (:func:`redact_argv`).
     Click-version-specific usage-error punctuation is normalised in the
     comparison, but not in the forwarded output.
 
@@ -1274,10 +1275,46 @@ def unsigned_commit_ids(source: Path, copy: Path, repos: Sequence[str], python_t
 
 
 _URL_USERINFO = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
+_URL_PARAMS = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^?#\s]*)([?#])\S*")
+_PARAMS = re.compile(r"([?#]).*", re.S)
+_BARE_USERINFO = re.compile(r"^[^/@\s]+@")
+# Options whose value is a URI even without a scheme.
+_URI_OPTIONS = ("--source-uri",)
+
+
+def _redact_urls(text: str) -> str:
+    """Userinfo, query and fragment of every ``scheme://`` URL in ``text`` masked."""
+    return _URL_PARAMS.sub(r"\1\2***", _URL_USERINFO.sub(r"\1***@", text))
+
+
+def _redact_uri(value: str) -> str:
+    """A URI option value with its userinfo, query and fragment masked, scheme or not."""
+    value = _redact_urls(value)
+    if "://" not in value:
+        value = _BARE_USERINFO.sub("***@", value)
+    return _PARAMS.sub(r"\1***", value, count=1)
 
 
 def redact_argv(argv: Sequence[str]) -> list[str]:
-    return [_URL_USERINFO.sub(r"\1***@", a) for a in argv]
+    """argv for the parity report: credentials that URLs and URI options may carry are masked.
+
+    Userinfo, query strings (``?access_token=...``, signed-URL parameters) and
+    fragments (``#access_token=...``) are masked in every ``scheme://`` URL,
+    and in the value of a URI option (``--source-uri VALUE`` or
+    ``--source-uri=VALUE``) whatever its form.
+    """
+    out: list[str] = []
+    uri_value = False
+    for arg in argv:
+        option, eq, value = arg.partition("=")
+        if uri_value:
+            out.append(_redact_uri(arg))
+        elif eq and option in _URI_OPTIONS:
+            out.append(f"{option}={_redact_uri(value)}")
+        else:
+            out.append(_redact_urls(arg))
+        uri_value = arg in _URI_OPTIONS and not uri_value
+    return out
 
 
 # ---------------------------------------------------------------------------
