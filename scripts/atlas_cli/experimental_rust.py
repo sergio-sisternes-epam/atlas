@@ -71,7 +71,10 @@ classified:
   ``log.showSignature``, for the same reason: ``git log`` and
   ``git show`` would run the signature verifier from the copy and print its
   output) run Python only and report
-  ``"rust": "skipped (mutating command, store not isolatable)"``.
+  ``"rust": "skipped (mutating command, store not isolatable)"``. Git
+  repositories in a copied output directory (an existing ``--out`` or
+  ``--staging``) get the same repository checks: the comparison's snapshots
+  run ``git status`` and ``git log`` in each of them.
 """
 
 from __future__ import annotations
@@ -541,8 +544,9 @@ def _check_gitdirs(source: Path, copy: Path, env: Mapping[str, str] | None = Non
 
     A ``.git`` file (linked worktree, submodule) must point inside the copy.
     Each git directory (``.git`` and the ``modules/``/``worktrees/``
-    directories in it, and any other directory holding both ``HEAD`` and
-    ``commondir``) has its ``commondir`` pointer contained
+    directories in it, the directory a ``.git`` file names, and any other
+    directory holding both ``HEAD`` and ``commondir``) has its ``commondir``
+    pointer contained
     (:func:`_contain_commondir`) and is then asked for its effective
     ``core.worktree`` (on-disk, included and user-level configuration), which
     git resolves relative to that directory: a value leading out of the copy
@@ -564,6 +568,9 @@ def _check_gitdirs(source: Path, copy: Path, env: Mapping[str, str] | None = Non
         gitdir = Path(dirpath, line[len("gitdir:"):].strip()) if line.startswith("gitdir:") else None
         if gitdir is None or not _within(Path(os.path.abspath(gitdir)), copy):
             raise NotIsolatable("git directory outside the isolation root (linked worktree or external submodule)")
+        if os.path.isdir(gitdir):
+            gitdirs.append(Path(os.path.abspath(gitdir)))
+    gitdirs = list(dict.fromkeys(gitdirs))
     for gitdir in gitdirs:
         _contain_commondir(gitdir, source, copy)
     git_env = _scrubbed_git_env(env)
@@ -741,6 +748,34 @@ def _check_ssh_command(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Pat
         sources.append("core.sshCommand")
     if sources:
         raise NotIsolatable(f"custom SSH command ({', '.join(sources)}) could run from the copy")
+
+
+def _check_repository_programs(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], probe_env: Mapping[str, str]) -> None:
+    """Refuse a copy from which git could start a program configured for it (filter, verifier, updater, SSH command)."""
+    _check_filters(copy, start, gitdirs, probe_env)
+    _check_signature_display(copy, start, gitdirs, probe_env)
+    _check_submodule_updaters(copy, start, gitdirs, probe_env)
+    _check_ssh_command(copy, start, cwd, gitdirs, probe_env)
+
+
+def _check_output_repositories(dest: str, source: Path, copy: Path, env: Mapping[str, str] | None) -> None:
+    """Apply the store's repository checks to git repositories in a copied output directory (``--out``, ``--staging``).
+
+    Rust runs no git there, but the comparison snapshots every repository in
+    both output trees (``git status`` runs ``clean`` filters, a partial
+    clone's lazy fetch reaches its remote), so each copied repository's git
+    directory, common directory and work tree must stay in the copy
+    (:func:`_check_gitdirs`) and no program configured for it may run
+    (:func:`_check_repository_programs`, read with the launcher's environment
+    and discovery stopped at the copy).
+    """
+    try:
+        gitdirs = _check_gitdirs(source, copy, env)
+        if gitdirs:
+            probe_env = {**_scrubbed_git_env(env), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
+            _check_repository_programs(copy, copy, copy, gitdirs, probe_env)
+    except NotIsolatable as e:
+        raise NotIsolatable(f"--{dest}: {e}") from e
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
@@ -1080,10 +1115,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             while not start.is_dir():
                 start = start.parent
             probe_env = rust_env if rust_env is not None else {**_scrubbed_git_env(None), "GIT_CEILING_DIRECTORIES": str(copy.parent)}
-            _check_filters(copy, start, gitdirs, probe_env)
-            _check_signature_display(copy, start, gitdirs, probe_env)
-            _check_submodule_updaters(copy, start, gitdirs, probe_env)
-            _check_ssh_command(copy, start, rust_cwd, gitdirs, probe_env)
+            _check_repository_programs(copy, start, rust_cwd, gitdirs, probe_env)
             for dest in in_tree:
                 raw = p.get(dest)
                 if not raw:
@@ -1127,6 +1159,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                         raise NotIsolatable(f"--{dest} too large to copy")
                     _copy_tree(py_path, rust_path)
                     _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path)
+                    _check_output_repositories(dest, Path(os.path.realpath(py_path)), rust_path, env)
                 else:
                     shutil.copy2(py_path, rust_path)
             new_argv = _rewrite(new_argv, inv.options.get(dest, []), str(rust_path))

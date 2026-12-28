@@ -2573,6 +2573,105 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
                 self.assertIn(f"custom SSH command ({source}) could run from the copy", rep["reason"])
 
+    def test_isolation_checks_git_repositories_in_an_existing_output_directory(self) -> None:
+        fired, commands = self.filter_commands()
+        store, env = self.store(), self.git_env()
+        outputs = self.tmp / "outputs"
+
+        def isolate(out: Path, env: dict[str, str] = env) -> None:
+            argv = ["graph", "export", "--root", str(store), "--format", "json", "--out", str(out)]
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env).workdir)
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+        def repo(path: Path) -> Path:
+            git("init", "-q", str(path))
+            (path / ".gitattributes").write_text("* filter=probe\n", encoding="utf-8")
+            (path / "graph.json").write_text("{}\n", encoding="utf-8")
+            git("-C", str(path), "add", "-A")
+            git("-C", str(path), "commit", "-qm", "seed")
+            return path
+
+        plain = outputs / "plain"
+        plain.mkdir(parents=True)
+        (plain / "graph.json").write_text("{}\n", encoding="utf-8")
+        isolate(plain)
+        # A repository that configures no program for git to run is copied and compared as before.
+        isolate(repo(outputs / "repository"))
+
+        filtered = repo(outputs / "filtered")
+        git("-C", str(filtered), "config", "filter.probe.clean", commands["clean"])
+        nested = outputs / "nested"
+        git("-C", str(repo(nested / "sub")), "config", "filter.probe.process", commands["process"])
+        # A nested work tree whose ``.git`` file names a git directory elsewhere in the output.
+        separated = outputs / "separated"
+        sub = repo(separated / "sub")
+        shutil.move(str(sub / ".git"), str(separated / "sub.git"))
+        (sub / ".git").write_text("gitdir: ../sub.git\n", encoding="utf-8")
+        git("--git-dir", str(separated / "sub.git"), "config", "filter.probe.clean", commands["clean"])
+        self.assertEqual(git("-C", str(sub), "config", "filter.probe.clean"), commands["clean"])
+        user_level = repo(outputs / "user-level")
+        user_config = self.tmp / "filter.gitconfig"
+        git("config", "-f", str(user_config), "filter.probe.process", commands["process"])
+        linked = outputs / "linked"
+        git("-C", str(repo(self.tmp / "main")), "worktree", "add", "-q", str(linked))
+        relocated = outputs / "relocated"
+        relocated.mkdir()
+        (relocated / "graph.json").write_text("{}\n", encoding="utf-8")
+        self.relocated_git_dir(relocated, self.tmp / "common.git")
+
+        refused = "git filter driver probe could run outside the copy"
+        cases = (
+            (filtered, env, refused),
+            (nested, env, refused),
+            (separated, env, refused),
+            (user_level, {**env, "GIT_CONFIG_GLOBAL": str(user_config)}, refused),
+            (linked, env, "git directory outside the isolation root"),
+            (relocated, env, "commondir of .git points outside the isolation root"),
+        )
+        for out, probe_env, reason in cases:
+            with self.subTest(out=out.name):
+                with self.assertRaisesRegex(er.NotIsolatable, "^--out: " + re.escape(reason)):
+                    isolate(out, probe_env)
+        self.assertFalse(fired.exists(), "a probe ran the filter")
+
+    def test_parallel_graph_export_runs_no_git_filter_in_an_output_repository(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        fired, commands = self.filter_commands()
+        store, env = self.store(), self.git_env()
+        reference = self.tmp / "reference"
+        self.assertEqual(self.atlas("graph", "export", "--root", str(store), "--format", "json", "--out", str(reference)).returncode, 0)
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+        for kind, command in commands.items():
+            with self.subTest(kind=kind):
+                out = self.tmp / "user" / f"export-{kind}"
+                git("init", "-q", str(out))
+                (out / ".gitattributes").write_text("* filter=probe\n", encoding="utf-8")
+                (out / "graph.json").write_text("{}\n", encoding="utf-8")
+                git("-C", str(out), "add", "-A")
+                git("-C", str(out), "commit", "-qm", "seed")
+                git("-C", str(out), "config", f"filter.probe.{kind}", command)
+                head = git("-C", str(out), "rev-parse", "HEAD")
+                fired.unlink(missing_ok=True)
+                proc = self.atlas(
+                    "graph", "export", "--root", str(store), "--format", "json", "--out", str(out), "--json",
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                self.assertIn("--out: git filter driver probe could run outside the copy", rep["reason"])
+                # Python's export runs no git in --out, and no snapshot (of a copy or of the live output) ran.
+                self.assertFalse(fired.exists(), fired.read_text(encoding="utf-8") if fired.exists() else "")
+                self.assertEqual((out / "graph.json").read_bytes(), (reference / "graph.json").read_bytes())
+                self.assertEqual(git("-C", str(out), "rev-parse", "HEAD"), head)
+
     def contract_staging(self, user: Path, value: str) -> bytes:
         contract = user / "SCHEMA.json"
         text = contract.read_text(encoding="utf-8")

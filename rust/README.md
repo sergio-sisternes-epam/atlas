@@ -71,7 +71,8 @@ Local builds and explicit overrides are not version-checked.
   Git LFS included), custom submodule update command
   (`submodule.<name>.update=!...`), custom SSH command (`GIT_SSH_COMMAND`,
   `GIT_SSH`, `core.sshCommand`) or `log.showSignature` (signature
-  verification) that git would run from it;
+  verification) that git would run from it (git repositories in an existing
+  `--out` or `--staging` directory get the same checks);
   the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 
