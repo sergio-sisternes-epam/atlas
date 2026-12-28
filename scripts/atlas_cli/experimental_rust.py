@@ -73,7 +73,12 @@ classified:
   from the copy too; or
   ``log.showSignature``, for the same reason: ``git log`` and
   ``git show`` would run the signature verifier from the copy and print its
-  output) run Python only and report
+  output; or a tree to copy (the isolation root, an output directory) that
+  holds or lies in the root of an excluded (``mesh_member: false``) or
+  invalid row of an ``atlas-mesh.json`` at or above the target, or of one
+  met in the tree before the walk enters it: mesh scope never stats, opens
+  or lists anything in such a root, and the size check, copy and snapshots
+  would) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``. Git
   repositories in a copied output directory (an existing ``--out`` or
   ``--staging``) get the same repository checks: the comparison's snapshots
@@ -82,7 +87,9 @@ classified:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -114,6 +121,7 @@ BUILD_HINT = "cargo build --manifest-path rust/Cargo.toml --release"
 INSTALL_HINT = f"python3 scripts/install_rust_binary.py --version {__version__}"
 
 SKIPPED_NOT_ISOLATABLE = "skipped (mutating command, store not isolatable)"
+MESH_LISTING = "atlas-mesh.json"
 
 # Copy budget for isolating a mutating command (files and bytes, .git included).
 MAX_COPY_FILES = 20000
@@ -446,9 +454,16 @@ def isolation_root(target: Path) -> Path | None:
 
 
 def _tree_size(root: Path) -> tuple[int, int] | None:
+    """Entries and bytes under ``root`` (``None`` past the copy budget); the first walk of a tree to be copied.
+
+    A directory holding ``atlas-mesh.json`` is checked
+    (:func:`_check_closed_mesh_roots`) before the walk enters it.
+    """
     files = 0
     size = 0
     for dirpath, dirnames, filenames in os.walk(root):
+        if MESH_LISTING in filenames or MESH_LISTING in dirnames:
+            _check_closed_mesh_roots(Path(dirpath), (root,))
         files += len(filenames) + len(dirnames)
         for name in filenames:
             try:
@@ -462,6 +477,68 @@ def _tree_size(root: Path) -> tuple[int, int] | None:
 
 def _within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
+
+
+def _closed_mesh_roots(directory: Path) -> list[tuple[str, str, Path]]:
+    """``(atlas id, status, root)`` for each row of ``directory``'s ``atlas-mesh.json`` that mesh scope never reads.
+
+    Those are the ``excluded`` (``mesh_member: false``) and ``invalid`` rows,
+    classified by :func:`mesh_scope.members` as the Python run classifies
+    them: from the listing, with ``lstat`` per in-project root component and
+    nothing inside a root. Each root is given lexically and resolved
+    (resolving reads only the root's own path components). No listing: none.
+    A listing that is not a regular file or does not load raises
+    :class:`NotIsolatable`: its closed roots are unknown.
+    """
+    from .core import mesh_scope, meshfile
+
+    try:
+        mode = os.lstat(directory / MESH_LISTING).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as e:
+        raise NotIsolatable(f"cannot read {MESH_LISTING} ({type(e).__name__}), so its closed mesh members are unknown") from e
+    if not stat.S_ISREG(mode):
+        raise NotIsolatable(f"{MESH_LISTING} is not a regular file, so its closed mesh members are unknown")
+    try:
+        mesh = mesh_scope.Mesh(directory, meshfile.load(directory, required=True))
+        # Symlinked contract files are reported on stderr by the Python run, not by the launcher.
+        with contextlib.redirect_stderr(io.StringIO()):
+            members = mesh_scope.members(mesh)
+    except (ValueError, OSError, RecursionError, KeyError, TypeError) as e:
+        raise NotIsolatable(f"{MESH_LISTING} does not load ({type(e).__name__}), so its closed mesh members are unknown") from e
+    closed = (mesh_scope.STATUS_EXCLUDED, mesh_scope.STATUS_INVALID)
+    return [
+        (m.atlas_id, m.status, root)
+        for m in members
+        if m.status in closed
+        for root in dict.fromkeys((m.root, Path(os.path.realpath(m.root))))
+    ]
+
+
+def _check_closed_mesh_roots(directory: Path, trees: Sequence[Path]) -> None:
+    """Refuse when a closed root (:func:`_closed_mesh_roots`) of ``directory``'s listing holds, or lies in, one of ``trees``."""
+    for atlas_id, status, root in _closed_mesh_roots(directory):
+        if any(_within(root, tree) or _within(tree, root) for tree in trees):
+            raise NotIsolatable(f"{status} mesh member {atlas_id} is in the copied tree, and nothing in its root may be read")
+
+
+def _check_mesh_privacy(tree: Path, start: Path) -> None:
+    """Refuse to copy ``tree`` when it holds, or lies in, the root of an excluded or invalid mesh row.
+
+    Mesh scope never stats, opens or lists anything in such a root
+    (``core/mesh_scope.py``), but the launcher's size check, copy and
+    snapshots would. Before any of them, each ``atlas-mesh.json`` that
+    discovery could read for ``start`` (in ``start`` and each ancestor,
+    spelled as given and resolved) names its closed roots, outermost first,
+    so a closed root around ``start`` refuses before any listing inside it is
+    read. Listings inside ``tree`` are checked by :func:`_tree_size`, the
+    first walk, before it enters their directories.
+    """
+    trees = list(dict.fromkeys((tree, Path(os.path.realpath(tree)))))
+    spellings = (Path(os.path.abspath(start)), Path(os.path.realpath(start)))
+    for directory in dict.fromkeys(d for s in spellings for d in reversed((s, *s.parents))):
+        _check_closed_mesh_roots(directory, trees)
 
 
 @dataclass
@@ -1155,6 +1232,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             root = isolation_root(Path(os.path.abspath(target)))
             if root is None:
                 raise NotIsolatable("no isolation root")
+            _check_mesh_privacy(root, Path(os.path.abspath(target)))
             if _tree_size(root) is None:
                 raise NotIsolatable("tree too large to copy")
             source = root
@@ -1224,9 +1302,15 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             py_path = Path(os.path.abspath(cwd / raw))
             rust_path = workdir / "out" / dest / (py_path.name or dest)
             rust_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                # Even a new output is snapshotted once the Python run has written it.
+                _check_mesh_privacy(py_path, py_path)
+                size = _tree_size(py_path) if py_path.is_dir() else (0, 0)
+            except NotIsolatable as e:
+                raise NotIsolatable(f"--{dest}: {e}") from e
             if py_path.exists():
                 if py_path.is_dir():
-                    if _tree_size(py_path) is None:
+                    if size is None:
                         raise NotIsolatable(f"--{dest} too large to copy")
                     _copy_tree(py_path, rust_path)
                     _contain_links(list(dict.fromkeys([py_path, Path(os.path.realpath(py_path))])), rust_path)

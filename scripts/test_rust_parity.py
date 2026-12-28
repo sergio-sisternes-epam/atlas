@@ -87,7 +87,7 @@ import textwrap
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -1311,6 +1311,45 @@ FAKE_ENGINE = textwrap.dedent(
 )
 
 ENGINE_VARS = ("ATLAS_CLI_ENGINE", "ATLAS_EXPERIMENTAL_RUST", "ATLAS_RUST_BIN", "ATLAS_PARALLEL_DIFF_LOG")
+
+# ``sitecustomize``: logs every read in ATLAS_PRIVACY_PROBE_ROOTS to ATLAS_PRIVACY_PROBE_LOG.
+# Listing or opening a root, or stat-ing anything in it, is a read; a root's own
+# ``lstat`` (mesh scope classifies roots that way) is not.
+PRIVACY_PROBE = textwrap.dedent(
+    '''\
+    import builtins, io, os
+    roots = [r for r in os.environ.get("ATLAS_PRIVACY_PROBE_ROOTS", "").split(os.pathsep) if r]
+    log = os.environ.get("ATLAS_PRIVACY_PROBE_LOG")
+    if roots and log:
+        real_open = builtins.open
+
+        def read_in_root(path, own):
+            if isinstance(path, int):
+                return None
+            try:
+                full = os.path.normpath(os.path.join(os.getcwd(), os.fsdecode(os.fspath(path))))
+            except TypeError:
+                return None
+            return next((full for r in roots if full.startswith(r + os.sep) or (own and full == r)), None)
+
+        def watch(name, fn, own):
+            def probe(path=".", *args, **kwargs):
+                hit = None if kwargs.get("dir_fd") is not None else read_in_root(path, own)
+                if hit:
+                    with real_open(log, "a", encoding="utf-8") as fh:
+                        fh.write(f"{os.getpid()} {name} {hit}\\n")
+                return fn(path, *args, **kwargs)
+            # shutil and pathlib choose code paths by these capability sets.
+            for supported in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):
+                if fn in supported:
+                    supported.add(probe)
+            return probe
+
+        for name, own in (("stat", False), ("lstat", False), ("readlink", False), ("scandir", True), ("listdir", True), ("open", True)):
+            setattr(os, name, watch(name, getattr(os, name), own))
+        builtins.open = io.open = watch("open", builtins.open, True)
+    '''
+)
 
 # Long-running git filter (``filter.<driver>.process``): appends its working
 # directory to argv[1], completes the handshake and offers no capability.
@@ -2842,6 +2881,121 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual((out / "graph.json").read_bytes(), (reference / "graph.json").read_bytes())
                 self.assertEqual(git("-C", str(out), "rev-parse", "HEAD"), head)
                 self.assertEqual((out / ".git" / "index").read_bytes(), index)
+
+    def mesh_project(self, where: Path, edit: Callable[[list[dict[str, Any]]], None] | None = None) -> Path:
+        """``fixtures/mesh`` at ``where`` (``stores/finance`` is excluded), its rows changed by ``edit``."""
+        shutil.copytree(FIXTURES / "mesh", where)
+        if edit is not None:
+            listing = where / "atlas-mesh.json"
+            doc = json.loads(listing.read_text(encoding="utf-8"))
+            edit(doc["stores"])
+            listing.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        return where
+
+    def probed(self, roots: Sequence[Path], *args: str, **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the CLI with :data:`PRIVACY_PROBE` loaded in every Python process; returns the reads logged in ``roots``."""
+        probe, log = self.tmp / "probe", self.tmp / "probe.log"
+        probe.mkdir(exist_ok=True)
+        (probe / "sitecustomize.py").write_text(PRIVACY_PROBE, encoding="utf-8")
+        log.unlink(missing_ok=True)
+        path = os.pathsep.join(filter(None, (str(probe), os.environ.get("PYTHONPATH"))))
+        proc = self.atlas(*args, PYTHONPATH=path, ATLAS_PRIVACY_PROBE_ROOTS=os.pathsep.join(map(str, roots)), ATLAS_PRIVACY_PROBE_LOG=str(log), **env)
+        return proc, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def test_parallel_never_reads_excluded_or_invalid_mesh_roots(self) -> None:
+        parallel = {"ATLAS_CLI_ENGINE": "parallel", "ATLAS_RUST_BIN": str(self.fake)}
+        user, env = self.tmp / "user", self.git_env()
+        finance_id = "example.invalid/larkspur/finance-atlas"
+
+        def finance(stores: list[dict[str, Any]]) -> dict[str, Any]:
+            return next(row for row in stores if row["id"] == finance_id)
+
+        def included(stores: list[dict[str, Any]]) -> None:
+            finance(stores).pop("mesh_member")
+
+        def mesh_recall(proj: Path) -> tuple[str, ...]:
+            return ("recall", "run", "vendor budget", "--scope", "mesh", "--root", str(proj), "--json")
+
+        # The probe sees reads: store-scope recall of the excluded store itself lists and opens it.
+        control = self.mesh_project(user / "probe-control")
+        _, seen = self.probed([control / "stores" / "finance"], "recall", "run", "vendor", "--root", str(control / "stores" / "finance"), "--json")
+        self.assertTrue(seen, "the probe logged no read")
+
+        def excluded() -> tuple[tuple[str, ...], list[Path], str]:
+            proj = self.mesh_project(user / "excluded")
+            return mesh_recall(proj), [proj / "stores" / "finance"], f"excluded mesh member {finance_id}"
+
+        def store_scope() -> tuple[tuple[str, ...], list[Path], str]:
+            # Store-scope recall of a member also copies (and so would read) the whole project.
+            proj = self.mesh_project(user / "store-scope")
+            args = ("recall", "run", "vendor", "--root", str(proj / "stores" / "platform"), "--json")
+            return args, [proj / "stores" / "finance"], f"excluded mesh member {finance_id}"
+
+        def invalid_id() -> tuple[tuple[str, ...], list[Path], str]:
+            proj = self.mesh_project(user / "invalid-id", lambda stores: finance(stores).update(id="[::1]/acme/finance", mesh_member=True))
+            return mesh_recall(proj), [proj / "stores" / "finance"], "invalid mesh member [::1]/acme/finance"
+
+        def outside_project() -> tuple[tuple[str, ...], list[Path], str]:
+            # The enclosing git work tree is copied, and with it a row root outside the project.
+            repo = user / "outside"
+            proj = self.mesh_project(repo / "proj", lambda stores: (included(stores), finance(stores).update(path="../finance")))
+            (proj / "stores" / "finance").rename(repo / "finance")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+            return mesh_recall(proj), [repo / "finance"], f"invalid mesh member {finance_id}"
+
+        def symlinked_root() -> tuple[tuple[str, ...], list[Path], str]:
+            proj = self.mesh_project(user / "symlinked", included)
+            (proj / "stores" / "finance").rename(proj / "finance-data")
+            (proj / "stores" / "finance").symlink_to("../finance-data", target_is_directory=True)
+            return mesh_recall(proj), [proj / "stores" / "finance", proj / "finance-data"], f"invalid mesh member {finance_id}"
+
+        def nested_project() -> tuple[tuple[str, ...], list[Path], str]:
+            # Another mesh project in the same git work tree: its listing is checked before the walk enters it.
+            repo = user / "nested"
+            proj = self.mesh_project(repo / "a", lambda stores: stores.remove(finance(stores)))
+            other = self.mesh_project(repo / "b")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+            return mesh_recall(proj), [other / "stores" / "finance"], f"excluded mesh member {finance_id}"
+
+        def output_directory() -> tuple[tuple[str, ...], list[Path], str]:
+            proj = self.mesh_project(user / "output")
+            args = ("graph", "export", "--root", str(self.store()), "--format", "json", "--out", str(proj), "--json")
+            return args, [proj / "stores" / "finance"], f"--out: excluded mesh member {finance_id}"
+
+        for scenario in (excluded, store_scope, invalid_id, outside_project, symlinked_root, nested_project, output_directory):
+            with self.subTest(scenario=scenario.__name__):
+                args, roots, reason = scenario()
+                self.log.unlink(missing_ok=True)
+                proc, seen = self.probed(roots, *args, **parallel)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(seen, [])
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                self.assertIn(f"{reason} is in the copied tree, and nothing in its root may be read", rep["reason"])
+                self.assertEqual(self.engine_calls(), [])
+                if scenario is excluded:
+                    # Python's own result reports the closed member without reading it.
+                    members = {m["atlas_id"]: m["status"] for m in json.loads(proc.stdout)["members"]}
+                    self.assertEqual(members[finance_id], "excluded")
+
+        # A mesh whose rows are all readable is still isolated and compared.
+        self.log.unlink(missing_ok=True)
+        proj = self.mesh_project(user / "readable", lambda stores: stores.remove(finance(stores)))
+        shutil.rmtree(proj / "stores" / "finance")
+        rep = self.report(self.atlas(*mesh_recall(proj), **parallel).stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        self.assertEqual(len(self.engine_calls()), 1)
+        # A listing whose closed rows cannot be known is refused before any walk.
+        argv = list(mesh_recall(proj))
+        listing = proj / "atlas-mesh.json"
+        listing.rename(self.tmp / "listing.json")
+        listing.symlink_to(self.tmp / "listing.json")
+        with self.assertRaisesRegex(er.NotIsolatable, "atlas-mesh.json is not a regular file"):
+            er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+        listing.unlink()
+        listing.write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(er.NotIsolatable, r"atlas-mesh.json does not load \(MeshFileError\)"):
+            er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
 
     def contract_staging(self, user: Path, value: str) -> bytes:
         contract = user / "SCHEMA.json"

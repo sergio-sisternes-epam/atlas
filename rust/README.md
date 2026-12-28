@@ -73,7 +73,10 @@ Local builds and explicit overrides are not version-checked.
   `GIT_SSH`, `core.sshCommand`), custom Git proxy command
   (`GIT_PROXY_COMMAND`, `core.gitProxy`) or `log.showSignature` (signature
   verification) that git would run from it (git repositories in an existing
-  `--out` or `--staging` directory get the same checks);
+  `--out` or `--staging` directory get the same checks), and so do commands
+  whose copied tree (store, project or output directory) would hold the root
+  of an excluded (`mesh_member: false`) or invalid mesh row, which mesh scope
+  never reads;
   the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 
