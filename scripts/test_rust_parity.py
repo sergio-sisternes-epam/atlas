@@ -638,6 +638,25 @@ S = "{store}"
 
 BASIC = [
     C("version", "--version"),
+    # Eager --help/--version: no inline value, and they act only after the whole
+    # command line has parsed, the first one given first.
+    C("usage-help-inline-value", "--help=x"),
+    C("usage-help-inline-empty-value", "--help="),
+    C("usage-help-inline-value-group", "recall", "--help=x"),
+    C("usage-help-inline-value-command", "recall", "run", "--help=x"),
+    C("usage-help-inline-value-after-argument", "recall", "run", "q", "--help=x"),
+    C("usage-version-inline-value", "--version=x"),
+    C("usage-version-inline-empty-value", "--version="),
+    C("usage-version-then-unknown-option", "--version", "--bogus"),
+    C("usage-version-then-help-inline-value", "--version", "--help=x"),
+    C("usage-help-inline-value-then-version", "--help=x", "--version"),
+    C("usage-help-then-unknown-option", "--help", "--bogus"),
+    C("usage-unknown-option-then-help", "--bogus", "--help"),
+    C("usage-unknown-option-then-version", "--bogus", "--version"),
+    C("usage-version-on-subcommand", "recall", "--version"),
+    C("version-then-help", "--version", "--help"),
+    C("help-then-version", "--help", "--version"),
+    C("version-then-command", "--version", "recall", "--bogus"),
     C("usage-unknown-command", "bogus"),
     C("usage-unknown-subcommand", "recall", "bogus"),
     C("usage-unknown-option", "validate", "--bogus"),

@@ -567,10 +567,18 @@ pub fn parse(prog: &str, argv: &[String]) -> Outcome {
     parse_cmd(&root, &mut ctx, argv, true)
 }
 
+/// Click's eager flags. They take no value and run only once the whole command
+/// line has parsed, the first one given first.
+#[derive(Clone, Copy)]
+enum Eager {
+    Help,
+    Version,
+}
+
 fn parse_cmd<'a>(cmd: &'a Cmd, ctx: &mut Ctx<'a>, argv: &[String], is_root: bool) -> Outcome {
     let mut raw_vals: Vec<(&Opt, Option<String>, bool)> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
-    let mut help = false;
+    let mut eager: Option<Eager> = None;
     let mut i = 0usize;
     let mut only_pos = false;
     while i < argv.len() {
@@ -588,14 +596,20 @@ fn parse_cmd<'a>(cmd: &'a Cmd, ctx: &mut Ctx<'a>, argv: &[String], is_root: bool
                 Some(p) if tok.starts_with("--") => (&tok[..p], Some(tok[p + 1..].to_string())),
                 _ => (tok.as_str(), None),
             };
-            if name == "-h" || name == "--help" {
-                help = true;
+            let flag = if name == "-h" || name == "--help" {
+                Some(Eager::Help)
+            } else if is_root && name == "--version" {
+                Some(Eager::Version)
+            } else {
+                None
+            };
+            if let Some(flag) = flag {
+                if inline.is_some() {
+                    return bare_error(&format!("Option '{name}' does not take a value."));
+                }
+                eager.get_or_insert(flag);
                 i += 1;
                 continue;
-            }
-            if is_root && name == "--version" {
-                print_str(&format!("atlas, version {VERSION}\n"));
-                return Outcome::Exit(0);
             }
             let Some(o) = find_opt(cmd, name) else {
                 let mut longs: Vec<&str> = cmd
@@ -653,9 +667,16 @@ fn parse_cmd<'a>(cmd: &'a Cmd, ctx: &mut Ctx<'a>, argv: &[String], is_root: bool
     }
     let rest: Vec<String> = argv[i..].to_vec();
 
-    if help {
-        print_str(&format_help(cmd, ctx, is_root));
-        return Outcome::Exit(0);
+    match eager {
+        Some(Eager::Help) => {
+            print_str(&format_help(cmd, ctx, is_root));
+            return Outcome::Exit(0);
+        }
+        Some(Eager::Version) => {
+            print_str(&format!("atlas, version {VERSION}\n"));
+            return Outcome::Exit(0);
+        }
+        None => {}
     }
 
     let mut vals: HashMap<String, Val> = HashMap::new();
@@ -824,6 +845,40 @@ mod tests {
         assert!(run(&["id"]).is_none());
         assert!(run(&["graph", "neighbours", "x", "--hops", "9"]).is_none());
         assert!(run(&["nope"]).is_none());
+    }
+
+    fn exit_code(args: &[&str]) -> Option<i32> {
+        match parse("atlas-rs", &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
+            Outcome::Run(_) => None,
+            Outcome::Exit(code) => Some(code),
+        }
+    }
+
+    #[test]
+    fn eager_flags_take_no_value_and_wait_for_the_whole_command_line() {
+        for args in [
+            &["--help=x"][..],
+            &["--help="],
+            &["recall", "--help=x"],
+            &["recall", "run", "--help=x"],
+            &["--version=x"],
+            &["--version="],
+            &["--version", "--bogus"],
+            &["--version", "--help=x"],
+            &["--help", "--bogus"],
+            &["--bogus", "--version"],
+        ] {
+            assert_eq!(exit_code(args), Some(2), "{args:?}");
+        }
+        // A group stops parsing at its command, as click does.
+        for args in [
+            &["--version"][..],
+            &["--version", "--help"],
+            &["--help", "--version"],
+            &["--version", "recall", "--bogus"],
+        ] {
+            assert_eq!(exit_code(args), Some(0), "{args:?}");
+        }
     }
 
     #[test]
