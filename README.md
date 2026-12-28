@@ -6,13 +6,13 @@
 
 Atlas is a distributed Semantic Knowledge Network built from technologies LLMs already know, **Git** and **Markdown**, with a store contract and a deterministic CLI that keep agents inside pre-defined, extensible domains. Agents write the pages, `atlas compile` decides whether the store is green, and `atlas recall` finds what the store already knows. Every answer traces back to a file and a commit and, when raw evidence is enabled, to a hashed quote of the original source.
 
-[Install](.apm/docs/src/content/docs/getting-started/install.md) · [Quickstart](.apm/docs/src/content/docs/getting-started/quickstart.md) · [Why Atlas](.apm/docs/src/content/docs/concepts/why-atlas.md) · [How it works](.apm/docs/src/content/docs/concepts/how-atlas-works.md) · [CLI reference](.apm/docs/src/content/docs/reference/cli/index.md) · [Troubleshooting](.apm/docs/src/content/docs/troubleshooting/index.md)
+[Install](https://sergio-sisternes-epam.github.io/atlas/getting-started/install/) · [Quickstart](https://sergio-sisternes-epam.github.io/atlas/getting-started/quickstart/) · [Why Atlas](https://sergio-sisternes-epam.github.io/atlas/concepts/why-atlas/) · [How it works](https://sergio-sisternes-epam.github.io/atlas/concepts/how-atlas-works/) · [CLI reference](https://sergio-sisternes-epam.github.io/atlas/reference/cli/) · [Troubleshooting](https://sergio-sisternes-epam.github.io/atlas/troubleshooting/)
 
 ![Cartograph's galaxy view of an Atlas: pages drawn as stars joined by lines for their links, next to a Copilot chat that answers "What is atlas?"](docs/atlas-cartograph-galaxy.png)
 
 *[Cartograph](https://github.com/sergio-sisternes-epam/atlas-cartograph) is the Atlas knowledge-graph viewer. This is its galaxy view: each star is a page, each line a link.*
 
-Without Atlas, every agent session starts cold: it searches the tracker, the wiki and the pull requests again and re-derives how they connect. With Atlas, an agent spends inference **once** to write durable, linked memories, and later sessions follow those links straight to the answer ([before and after](.apm/docs/src/content/docs/getting-started/quickstart.md#before-and-after-atlas)).
+Without Atlas, every agent session starts cold: it searches the tracker, the wiki and the pull requests again and re-derives how they connect. With Atlas, an agent spends inference **once** to write durable, linked memories, and later sessions follow those links straight to the answer ([before and after](https://sergio-sisternes-epam.github.io/atlas/getting-started/quickstart/#before-and-after-atlas)).
 
 ## Why Atlas
 
@@ -56,7 +56,7 @@ atlas recall run "release gates" --root "${store:?}"   # grep by default; add --
 - `scripts/requirements.txt` is the authoritative dependency list (`jsonschema>=4.18`, `click>=8.0`, `PyYAML>=6.0.5`). `apm.yml` declares only part of it, and the CLI does not start without PyYAML.
 - `atlas store init` derives the store id from `origin`, creates and pushes an orphan `atlas` branch, mounts it at `.atlas/<id>/` and writes `CONTRACT.json`, `index.md`, `log.md` and templates. For a separate repository that already exists, use `atlas store init --strategy dedicated --remote <url>`; Atlas never creates the host repository.
 
-Next, write a memory, distil a gist, cue a schema and watch compile catch drift in the full [Quickstart](.apm/docs/src/content/docs/getting-started/quickstart.md). A fresh store has no pages yet, so its first compile is green and its first recall prints `no hits`.
+Next, write a memory, distil a gist, cue a schema and watch compile catch drift in the full [Quickstart](https://sergio-sisternes-epam.github.io/atlas/getting-started/quickstart/). A fresh store has no pages yet, so its first compile is green and its first recall prints `no hits`.
 
 ### Or just ask your agent
 
@@ -66,7 +66,7 @@ Next, write a memory, distil a gist, cue a schema and watch compile catch drift 
 /atlas Remember this decision and its source: <decision and source>.
 ```
 
-See [Use Atlas from an agent](.apm/docs/src/content/docs/getting-started/agent-sessions.md) for activation cards and worked scenarios.
+See [Use Atlas from an agent](https://sergio-sisternes-epam.github.io/atlas/getting-started/agent-sessions/) for activation cards and worked scenarios.
 
 ## Modules
 
@@ -102,19 +102,19 @@ release/
 └── YYYY-MM-DD-slug-hash8.raw.md   R  raw      optional, immutable source capture
 ```
 
-Compile enforces the links: every gist is listed by a schema in its folder, every schema is cued by its folder's `index.md`, and a gist's claim must still appear in its memory parent. Read [SGM(R) memory layers](.apm/docs/src/content/docs/concepts/memory-layers.mdx).
+Compile enforces the links: every gist is listed by a schema in its folder, every schema is cued by its folder's `index.md`, and a gist's claim must still appear in its memory parent. Read [SGM(R) memory layers](https://sergio-sisternes-epam.github.io/atlas/concepts/memory-layers/).
 
 ### The rest, in brief
 
 | Concept | What it is | Go deeper |
 | --- | --- | --- |
-| `CONTRACT.json` | The one file at a store's root that defines a valid store: structure, compile checks, templates per type, memory layers, query defaults and opt-in `capabilities`. Agents change it through `atlas schema`, never by hand-editing. | [Store contract](.apm/docs/src/content/docs/concepts/store-contract.md) |
-| Compile | `atlas compile` (an alias of `atlas validate`) runs the hard gate and refreshes derived recall data. The shipped GitHub Actions gate runs it on every pull request and push with a pinned CLI. | [Compile and recall](.apm/docs/src/content/docs/concepts/compile-and-recall.md), [CI gate](.apm/docs/src/content/docs/guides/ci-compile-gate.md) |
-| Recall | `atlas recall run` with filter tokens such as `type:`, `status:` and `work_id:`. Structural questions use `atlas graph nodes\|edges\|neighbours`. If eligibility cannot be established, recall exits `2` rather than searching unfiltered. | [atlas recall](.apm/docs/src/content/docs/reference/cli/recall.md) |
-| Mesh | `atlas-mesh.json` lists the stores a project mounts. `atlas recall run --scope mesh` searches each member with its own engine and index and fuses the results; no shared index is built. Mesh views withhold `sensitivity: restricted` pages (a surfacing rule, not access control). | [Mesh and privacy](.apm/docs/src/content/docs/concepts/mesh-and-privacy.md), [Recall across a mesh](.apm/docs/src/content/docs/guides/federated-recall.md) |
-| Raw evidence | Opt-in `capabilities.raw`: immutable `*.raw.md` envelopes, Git LFS payloads and signed admission receipts. Memories cite exact spans through hashed selectors computed by tooling, never by a model. `atlas ingest` prepares captures, `atlas evidence` reads them back, and raw never answers ordinary recall. | [Raw evidence](.apm/docs/src/content/docs/concepts/raw-evidence.md), [Capture evidence](.apm/docs/src/content/docs/guides/capture-evidence.md) |
-| JDex | Opt-in `capabilities.jdex`: Johnny.Decimal addresses such as `10 Projects/10.11 Payments API`, owned by a registry, with transactional `atlas mv` and redirects, and receipt-backed `atlas jdex migrate`. Fleet policy can require it for managed stores. | [JDex numbering](.apm/docs/src/content/docs/concepts/jdex.md), [Fleet policy](.apm/docs/src/content/docs/concepts/fleet-policy.md) |
-| Extensibility | Overlays under `schema.d/` add page types, templates and claimed folders without redefining core types. | [Extensibility](.apm/docs/src/content/docs/concepts/extensibility.md) |
+| `CONTRACT.json` | The one file at a store's root that defines a valid store: structure, compile checks, templates per type, memory layers, query defaults and opt-in `capabilities`. Agents change it through `atlas schema`, never by hand-editing. | [Store contract](https://sergio-sisternes-epam.github.io/atlas/concepts/store-contract/) |
+| Compile | `atlas compile` (an alias of `atlas validate`) runs the hard gate and refreshes derived recall data. The shipped GitHub Actions gate runs it on every pull request and push with a pinned CLI. | [Compile and recall](https://sergio-sisternes-epam.github.io/atlas/concepts/compile-and-recall/), [CI gate](https://sergio-sisternes-epam.github.io/atlas/guides/ci-compile-gate/) |
+| Recall | `atlas recall run` with filter tokens such as `type:`, `status:` and `work_id:`. Structural questions use `atlas graph nodes\|edges\|neighbours`. If eligibility cannot be established, recall exits `2` rather than searching unfiltered. | [atlas recall](https://sergio-sisternes-epam.github.io/atlas/reference/cli/recall/) |
+| Mesh | `atlas-mesh.json` lists the stores a project mounts. `atlas recall run --scope mesh` searches each member with its own engine and index and fuses the results; no shared index is built. Mesh views withhold `sensitivity: restricted` pages (a surfacing rule, not access control). | [Mesh and privacy](https://sergio-sisternes-epam.github.io/atlas/concepts/mesh-and-privacy/), [Recall across a mesh](https://sergio-sisternes-epam.github.io/atlas/guides/federated-recall/) |
+| Raw evidence | Opt-in `capabilities.raw`: immutable `*.raw.md` envelopes, Git LFS payloads and signed admission receipts. Memories cite exact spans through hashed selectors computed by tooling, never by a model. `atlas ingest` prepares captures, `atlas evidence` reads them back, and raw never answers ordinary recall. | [Raw evidence](https://sergio-sisternes-epam.github.io/atlas/concepts/raw-evidence/), [Capture evidence](https://sergio-sisternes-epam.github.io/atlas/guides/capture-evidence/) |
+| JDex | Opt-in `capabilities.jdex`: Johnny.Decimal addresses such as `10 Projects/10.11 Payments API`, owned by a registry, with transactional `atlas mv` and redirects, and receipt-backed `atlas jdex migrate`. Fleet policy can require it for managed stores. | [JDex numbering](https://sergio-sisternes-epam.github.io/atlas/concepts/jdex/), [Fleet policy](https://sergio-sisternes-epam.github.io/atlas/concepts/fleet-policy/) |
+| Extensibility | Overlays under `schema.d/` add page types, templates and claimed folders without redefining core types. | [Extensibility](https://sergio-sisternes-epam.github.io/atlas/concepts/extensibility/) |
 
 ## Experimental native CLI
 
@@ -127,17 +127,17 @@ python3 scripts/atlas.py --version
 unset ATLAS_CLI_ENGINE           # back to the Python CLI
 ```
 
-For an installed skill, point `ATLAS_RUST_BIN` at the binary or, for a release that carries native binaries, install one with `scripts/install_rust_binary.py`, which checks it against `SHA256SUMS`. See [the experimental native CLI](.apm/docs/src/content/docs/getting-started/install.md#optional-the-experimental-native-cli).
+For an installed skill, point `ATLAS_RUST_BIN` at the binary or, for a release that carries native binaries, install one with `scripts/install_rust_binary.py`, which checks it against `SHA256SUMS`. See [the experimental native CLI](https://sergio-sisternes-epam.github.io/atlas/getting-started/install/#optional-the-experimental-native-cli).
 
 ## Documentation
 
-The documentation is an Astro Starlight site whose source lives in [`.apm/docs/`](.apm/docs/), so it never ships to consumers. The links in this README open those Markdown sources on GitHub; to browse them as a site, [run it locally](.apm/docs/src/content/docs/project/contributing.md#run-it-locally).
+The documentation is an Astro Starlight site whose source lives in [`.apm/docs/`](.apm/docs/), so it never ships to consumers. The documentation links in this README open the published site; you can also [run it locally](https://sergio-sisternes-epam.github.io/atlas/project/contributing/#run-it-locally).
 
 | Section | Pages |
 | --- | --- |
-| Start | [Install](.apm/docs/src/content/docs/getting-started/install.md) · [Quickstart](.apm/docs/src/content/docs/getting-started/quickstart.md) · [Use Atlas from an agent](.apm/docs/src/content/docs/getting-started/agent-sessions.md) |
-| Guides | [Author knowledge](.apm/docs/src/content/docs/guides/author-knowledge.md) · [Organise stores](.apm/docs/src/content/docs/guides/organise-stores.md) · [Optimise a store](.apm/docs/src/content/docs/guides/optimise-a-store.md) · [Migrate to JDex](.apm/docs/src/content/docs/guides/jdex-migration.md) · [Upgrade a store](.apm/docs/src/content/docs/guides/upgrade-a-store.md) · [Agent integration](.apm/docs/src/content/docs/guides/agent-integration.md) |
-| Reference | [CLI](.apm/docs/src/content/docs/reference/cli/index.md) · [CONTRACT.json](.apm/docs/src/content/docs/reference/contract.md) · [atlas-mesh.json](.apm/docs/src/content/docs/reference/atlas-mesh-json.md) · [Diagnostics](.apm/docs/src/content/docs/reference/diagnostics.md) · [Exit codes](.apm/docs/src/content/docs/reference/exit-codes.md) |
+| Start | [Install](https://sergio-sisternes-epam.github.io/atlas/getting-started/install/) · [Quickstart](https://sergio-sisternes-epam.github.io/atlas/getting-started/quickstart/) · [Use Atlas from an agent](https://sergio-sisternes-epam.github.io/atlas/getting-started/agent-sessions/) |
+| Guides | [Author knowledge](https://sergio-sisternes-epam.github.io/atlas/guides/author-knowledge/) · [Organise stores](https://sergio-sisternes-epam.github.io/atlas/guides/organise-stores/) · [Optimise a store](https://sergio-sisternes-epam.github.io/atlas/guides/optimise-a-store/) · [Migrate to JDex](https://sergio-sisternes-epam.github.io/atlas/guides/jdex-migration/) · [Upgrade a store](https://sergio-sisternes-epam.github.io/atlas/guides/upgrade-a-store/) · [Agent integration](https://sergio-sisternes-epam.github.io/atlas/guides/agent-integration/) |
+| Reference | [CLI](https://sergio-sisternes-epam.github.io/atlas/reference/cli/) · [CONTRACT.json](https://sergio-sisternes-epam.github.io/atlas/reference/contract/) · [atlas-mesh.json](https://sergio-sisternes-epam.github.io/atlas/reference/atlas-mesh-json/) · [Diagnostics](https://sergio-sisternes-epam.github.io/atlas/reference/diagnostics/) · [Exit codes](https://sergio-sisternes-epam.github.io/atlas/reference/exit-codes/) |
 
 ## Related
 
@@ -161,4 +161,4 @@ Report vulnerabilities through a [private GitHub security advisory](https://gith
 
 ## Licence
 
-Atlas is licensed under the [Apache License 2.0](LICENSE), Copyright 2026 Sergio Sisternes; attributions are in [`NOTICE`](NOTICE). It builds on the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), Andrej Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern and [Johnny.Decimal](https://johnnydecimal.com/) — specifications and patterns, not copied code. The separately distributed `okf` skill keeps its own Apache-2.0 licence and notice. See [Licence and credits](.apm/docs/src/content/docs/project/licence-and-credits.mdx).
+Atlas is licensed under the [Apache License 2.0](LICENSE), Copyright 2026 Sergio Sisternes; attributions are in [`NOTICE`](NOTICE). It builds on the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), Andrej Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern and [Johnny.Decimal](https://johnnydecimal.com/) — specifications and patterns, not copied code. The separately distributed `okf` skill keeps its own Apache-2.0 licence and notice. See [Licence and credits](https://sergio-sisternes-epam.github.io/atlas/project/licence-and-credits/).
