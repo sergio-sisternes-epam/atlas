@@ -6,7 +6,7 @@ resolver = "3"
 name = "atlas-rs"
 # Kept aligned with apm.yml / SKILL.md / scripts/atlas_cli/__init__.py
 # (scripts/release_readiness.py checks this surface).
-version = "0.14.2"
+version = "0.15.0"
 edition = "2024"
 # The oldest toolchain that builds the locked dependencies (rusqlite 0.44 needs 1.89);
 # rust-ci.yml checks the crate with exactly this version.

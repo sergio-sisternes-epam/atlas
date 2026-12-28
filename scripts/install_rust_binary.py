@@ -22,7 +22,7 @@ It only uses the standard library. Nothing is executed from the download.
 Examples::
 
     python3 scripts/install_rust_binary.py
-    python3 scripts/install_rust_binary.py --tag v0.14.2 --dest ./bin --verify-attestation
+    python3 scripts/install_rust_binary.py --tag v0.15.0 --dest ./bin --verify-attestation
 """
 
 from __future__ import annotations

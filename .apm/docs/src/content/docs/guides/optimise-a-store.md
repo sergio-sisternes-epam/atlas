@@ -90,7 +90,7 @@ The task list for `retries/`, verbatim:
 ```markdown
 # atlas-optimise tasks: retries/
 
-Source: `/work/example-atlas` at `ee5fcc1a5547550c31280263a191142c6c21b781` (dirty: False); target `retries`; mode `path`; contract `CONTRACT.json` `0.13.0`; helper 0.14.2.
+Source: `/work/example-atlas` at `ee5fcc1a5547550c31280263a191142c6c21b781` (dirty: False); target `retries`; mode `path`; contract `CONTRACT.json` `0.13.0`; helper 0.15.0.
 
 Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs --confirm <id>; handoff = another path does it; report = information; blocked = a gate failed.
 
@@ -104,7 +104,7 @@ Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs 
   - create gist for retries/jitter.memory.md from the evidence pack (plain parent description)
 ```
 
-`helper 0.14.2` is the helper's package version. `0.13.0` is the contract's base stamp, written by `atlas init`.
+`helper 0.15.0` is the helper's package version. `0.13.0` is the contract's base stamp, written by `atlas init`.
 
 Plan exits 0 when there are no tasks (skip review and apply), 1 when tasks are listed, and 2 when refused.
 

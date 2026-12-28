@@ -253,11 +253,11 @@ older release is a **snapshot** served from `/atlas/<version>/` (for example
   links stay written as `/atlas/...`; snapshot builds rewrite them to their
   own base.
 - **A separate draft notice.** While the latest docs describe an untagged
-  release, `DOCS_DRAFT_RELEASE` (default in `src/lib/versioning.mjs`, currently
-  `v0.15.0`) makes the latest build show a small `v0.15.0 draft` notice
-  (`src/components/DraftNotice.astro`). It is independent of the older-version
-  banner: snapshot builds never show it, and an empty value turns it off. The
-  value must belong to `DOCS_VERSION`.
+  release, `DOCS_DRAFT_RELEASE` (default in `src/lib/versioning.mjs`; empty
+  since `v0.15.0` was tagged) makes the latest build show a small draft notice,
+  such as `v0.15.1 draft` (`src/components/DraftNotice.astro`). It is
+  independent of the older-version banner: snapshot builds never show it, and
+  an empty value turns it off. The value must belong to `DOCS_VERSION`.
 - **No copied Markdown.** `npm run build:snapshots` checks out each older
   entry's tag in a temporary Git worktree, builds its `.apm/docs` with that
   entry's base, and copies the result into `dist/<version>/`. The workflow

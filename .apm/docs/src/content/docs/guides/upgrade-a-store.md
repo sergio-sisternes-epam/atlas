@@ -1,6 +1,6 @@
 ---
 title: Upgrade a store
-description: Move older stores to the current contract, opt into SCHEMA 2.0 recall and the memory rung, and turn on v0.15.0 (draft) capabilities in the safe order.
+description: Move older stores to the current contract, opt into SCHEMA 2.0 recall and the memory rung, and turn on v0.15.0 capabilities in the safe order.
 ---
 
 A store records its shape in one contract file at its root: `CONTRACT.json` on current stores, and `SCHEMA.json` on stores created before the current contract shape. Upgrades are explicit, operator-chosen commands. Install, compile and `atlas schema upgrade` never migrate a store by themselves. This page walks through each upgrade in the order you would normally apply it. Every step was run on a scratch store, and the outputs are real.
@@ -35,7 +35,7 @@ Compile reads more contract shapes than current Atlas writes. The contract file 
 | `CONTRACT.json` | any other stamp, or other layers | any | Critical `stamp_shape`. | Nothing |
 | Both files present | — | — | Critical `schema_present`. | Nothing |
 
-`atlas_release` is a contract-format stamp, not the Atlas product version: the package that reads all of these reports `atlas, version 0.14.2`. Released Atlas v0.14.x packages, including the CI pin `v0.14.2`, do not understand `capabilities` or the `0.14.0` stamp.
+`atlas_release` is a contract-format stamp, not the Atlas product version: the package that reads all of these reports `atlas, version 0.15.0`. Released Atlas v0.14.x packages, such as a CI job still pinned to `v0.14.2`, do not understand `capabilities` or the `0.14.0` stamp.
 
 ## Step 1: Assess the store
 
@@ -237,9 +237,9 @@ wrote CONTRACT.json memory.rung=warn
 
 At `warn` these findings exit 1, and at `error` they exit 2. Before you raise the rung, clear `missing_gist` with path `remember` or [Optimise a store](/atlas/guides/optimise-a-store/).
 
-## Step 6: Turn on v0.15.0 (draft) capabilities
+## Step 6: Turn on v0.15.0 capabilities
 
-The two contract capabilities, raw evidence and JDex, need the contract stamp `0.14.0`. Like every `atlas_release` value, `0.14.0` names a contract format, not a product version: the package that understands it reports `atlas, version 0.14.2`.
+The two contract capabilities, raw evidence and JDex, need the contract stamp `0.14.0`. Like every `atlas_release` value, `0.14.0` names a contract format, not a product version: the package that understands it reports `atlas, version 0.15.0`.
 
 JDex has a CLI writer: `atlas jdex migrate --apply` writes `capabilities.jdex` and the stamp for you. See [Migrate to JDex](/atlas/guides/jdex-migration/).
 

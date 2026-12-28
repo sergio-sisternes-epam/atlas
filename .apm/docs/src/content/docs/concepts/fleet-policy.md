@@ -268,7 +268,7 @@ attestation with no paths or titles:
   "counts": { "JDEX-MIGRATION-PENDING": 1 },
   "plan_digest": null,
   "revision": "36ae6d8c476c11aae469b156cab59bfdb75336dd",
-  "tool_version": "atlas 0.14.2 / jdex 0.1.1",
+  "tool_version": "atlas 0.15.0 / jdex 0.1.1",
   "time": "2027-01-15T09:00:00Z"
 }
 ```

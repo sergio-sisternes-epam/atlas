@@ -232,7 +232,7 @@ Additional `--json` keys:
   "counts": {"JDEX-MIGRATION-PENDING": 1},
   "plan_digest": null,
   "revision": "861486cef944ba5a16a8150d1983ee8a6595b3e2",
-  "tool_version": "atlas 0.14.2 / jdex 0.1.1",
+  "tool_version": "atlas 0.15.0 / jdex 0.1.1",
   "time": "2027-01-15T09:00:00Z"
 }
 ```
