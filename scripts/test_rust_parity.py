@@ -1688,7 +1688,8 @@ class ExperimentalLauncher(unittest.TestCase):
     def test_isolated_rust_env_keeps_index_root_and_state_away_from_live_data(self) -> None:
         user = self.store()
         argv = ["recall", "index", "build", "--root", str(user)]
-        base = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home")}
+        # An explicit env is not covered by the class-level os.environ patch: keep host git config out here too.
+        base = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home"), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, {**base, "ATLAS_INDEX_ROOT": str(user / "idx")})
         try:
             assert iso.env is not None
