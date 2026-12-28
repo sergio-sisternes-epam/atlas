@@ -118,6 +118,11 @@ jobs:
           exe=""
           case "$TARGET" in *windows*) exe=".exe" ;; esac
           "rust/target/$TARGET/release/atlas-rs$exe" --version
+      - name: Windows link-count test
+        # The test job runs on Linux; this guard reads Windows link counts
+        # through fsx::stat (GetFileInformationByHandle), as CPython's os.stat does.
+        if: contains(matrix.target, 'windows')
+        run: cargo test --manifest-path rust/Cargo.toml --locked --target "$TARGET" --bin atlas-rs -- --exact core::fleet_policy::tests::policy_hard_linked_to_a_raw_payload_is_refused
 
   test:
     name: Rust tests
