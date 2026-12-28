@@ -70,7 +70,8 @@ Local builds and explicit overrides are not version-checked.
   leading out of it, or a git content filter (`clean`/`smudge`/`process`,
   Git LFS included), custom submodule update command
   (`submodule.<name>.update=!...`), custom SSH command (`GIT_SSH_COMMAND`,
-  `GIT_SSH`, `core.sshCommand`) or `log.showSignature` (signature
+  `GIT_SSH`, `core.sshCommand`), custom Git proxy command
+  (`GIT_PROXY_COMMAND`, `core.gitProxy`) or `log.showSignature` (signature
   verification) that git would run from it (git repositories in an existing
   `--out` or `--staging` directory get the same checks);
   the report says

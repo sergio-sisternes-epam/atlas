@@ -2578,6 +2578,157 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
                 self.assertIn(f"custom SSH command ({source}) could run from the copy", rep["reason"])
 
+    def test_isolation_refuses_custom_git_proxy_commands(self) -> None:
+        proxy, key = str(self.tmp / "git-proxy"), "core.gitProxy"
+
+        def isolate(user: Path, env: dict[str, str], cwd: Path | None = None, command: str = "mount") -> None:
+            if command == "mount":
+                argv = ["mount", "github.com/acme/alpha", "--cwd", str(user)]
+            else:
+                argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user)]
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, cwd or self.tmp, env).workdir)
+
+        def git_config(env: dict[str, str], *args: str) -> None:
+            subprocess.run(["git", *args], check=True, env=env)
+
+        def config_file(user: Path, env: dict[str, str], *values: str) -> str:
+            path = self.tmp / f"{user.name}.gitconfig"
+            for value in values:
+                git_config(env, "config", "-f", str(path), "--add", key, value)
+            return str(path)
+
+        # Direct connections stay isolated: ``none`` entries and an empty override start no program.
+        user, _, env = self.ssh_store("store-direct")
+        git_config(env, "-C", str(user), "config", "--add", key, "none for example.com")
+        git_config(env, "-C", str(user), "config", "--add", key, "none")
+        isolate(user, {**env, "GIT_PROXY_COMMAND": ""})
+
+        def environment(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_PROXY_COMMAND": proxy}, None
+
+        def repository(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "-C", str(user), "config", key, proxy)
+            return env, None
+
+        def domain(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "-C", str(user), "config", key, f"{proxy} for example.com")
+            return env, None
+
+        def multivalue(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            # First match wins: the proxy serves example.com although the last entry is ``none``.
+            git_config(env, "-C", str(user), "config", "--add", key, f"{proxy} for example.com")
+            git_config(env, "-C", str(user), "config", "--add", key, "none")
+            return env, None
+
+        def worktree(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "-C", str(user), "config", "extensions.worktreeConfig", "true")
+            git_config(env, "-C", str(user), "config", "--worktree", key, proxy)
+            return env, None
+
+        def included(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "config", "-f", str(user / ".git" / "proxy.inc"), key, proxy)
+            git_config(env, "-C", str(user), "config", "include.path", "proxy.inc")
+            return env, None
+
+        def global_(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_CONFIG_GLOBAL": config_file(user, env, "none for example.org", proxy)}, None
+
+        def system(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            path = config_file(user, env, proxy)
+            return {**{k: v for k, v in env.items() if k != "GIT_CONFIG_NOSYSTEM"}, "GIT_CONFIG_SYSTEM": path}, None
+
+        def config_count(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            entries = {"GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": f"{proxy} for example.com", "GIT_CONFIG_KEY_1": key, "GIT_CONFIG_VALUE_1": "none"}
+            return {**env, "GIT_CONFIG_COUNT": "2", **entries}, None
+
+        def config_parameters(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            return {**env, "GIT_CONFIG_PARAMETERS": er._sq_quote(f"{key}={proxy}")}, None
+
+        def submodule_repository(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            git_config(env, "--git-dir", str(module), "config", key, proxy)
+            return env, None
+
+        def working_directory(user: Path, module: Path, env: dict[str, str]) -> tuple[dict[str, str], Path | None]:
+            elsewhere = self.tmp / f"{user.name}-cwd"
+            git_config(env, "init", "-q", str(elsewhere))
+            git_config(env, "-C", str(elsewhere), "config", key, proxy)
+            return env, elsewhere
+
+        scopes = (
+            environment, repository, domain, multivalue, worktree, included, global_, system,
+            config_count, config_parameters, submodule_repository, working_directory,
+        )
+        for scope in scopes:
+            with self.subTest(scope=scope.__name__):
+                user, module, env = self.ssh_store(f"store-proxy-{scope.__name__}")
+                probe_env, cwd = scope(user, module, env)
+                source = "GIT_PROXY_COMMAND" if scope is environment else key
+                with self.assertRaisesRegex(er.NotIsolatable, rf"custom Git proxy command \({source}\) could run from the copy"):
+                    isolate(user, probe_env, cwd)
+        # Not only mount: in a partial clone any git command may fetch missing objects over git://.
+        user, _, env = self.ssh_store("store-proxy-mv")
+        with self.assertRaisesRegex(er.NotIsolatable, r"custom Git proxy command \(GIT_PROXY_COMMAND\) could run from the copy"):
+            isolate(user, {**env, "GIT_PROXY_COMMAND": proxy}, command="mv")
+        # A dry run redirects the plan, but reads Git objects from the original store.
+        git_config(env, "-C", str(user), "config", key, f"{proxy} for example.com")
+        argv = ["jdex", "migrate", "--dry-run", "--root", str(user), "--out", str(self.tmp / "plans")]
+        with self.assertRaisesRegex(er.NotIsolatable, r"custom Git proxy command \(core.gitProxy\)"):
+            shutil.rmtree(er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env).workdir)
+
+    def test_parallel_mount_runs_a_custom_git_proxy_from_the_live_tree_only(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        env = self.git_env()
+        exec_path = subprocess.run(["git", "--exec-path"], check=True, env=env, capture_output=True, text=True).stdout.strip()
+        if not (Path(exec_path) / "git-daemon").exists():
+            self.skipTest("git daemon is not installed")
+        served = self.tmp / "served"
+        bare = served / "example" / "store.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=env)
+        seed = self.tmp / "seed"
+        subprocess.run(["git", "clone", "-q", str(bare), str(seed)], check=True, env=env, capture_output=True)
+        self.assertEqual(self.atlas("init", "--root", str(seed)).returncode, 0)
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "seed store"], check=True, env=env)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD"], check=True, env=env)
+        # A proxy that records where it runs and serves the fixture over the git protocol (no network).
+        log, proxy = self.tmp / "proxy.log", self.tmp / "proxy" / "git-proxy"
+        proxy.parent.mkdir()
+        proxy.write_text(f"#!/bin/sh\npwd >> '{log}'\nexec git daemon --inetd --export-all --base-path='{served}'\n", encoding="utf-8")
+        proxy.chmod(0o755)
+        # https://github.com/<org>/<repo> becomes git://example.test/<org>/<repo>.
+        rewrite = ("url.git://example.test/.insteadOf", "https://github.com/")
+        user_config = self.tmp / "proxy.gitconfig"
+        for args in ((*rewrite,), ("--add", "core.gitProxy", f"{proxy} for example.test"), ("--add", "core.gitProxy", "none")):
+            subprocess.run(["git", "config", "-f", str(user_config), *args], check=True, env=env)
+        forms = (
+            ("GIT_PROXY_COMMAND", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": rewrite[0], "GIT_CONFIG_VALUE_0": rewrite[1], "GIT_PROXY_COMMAND": str(proxy)}),
+            ("core.gitProxy", {
+                "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": rewrite[0], "GIT_CONFIG_VALUE_0": rewrite[1],
+                "GIT_CONFIG_KEY_1": "core.gitProxy", "GIT_CONFIG_VALUE_1": str(proxy),
+            }),
+            # Multivalued: the domain entry serves example.test, the last entry is ``none``.
+            ("core.gitProxy", {"GIT_CONFIG_GLOBAL": str(user_config)}),
+        )
+        for i, (source, extra) in enumerate(forms):
+            with self.subTest(source=source, env=sorted(extra)):
+                proj = self.tmp / "user" / f"proj{i}"
+                subprocess.run(["git", "init", "-q", str(proj)], check=True, env=env)
+                subprocess.run(["git", "-C", str(proj), "commit", "-q", "--allow-empty", "-m", "seed"], check=True, env=env)
+                log.unlink(missing_ok=True)
+                proc = self.atlas(
+                    "mount", "github.com/example/store", "--cwd", str(proj), "--json",
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **extra, **self.IDENTITY,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["status"], "mounted", proc.stdout)
+                # Once, for Python's clone in the live project; never from an isolated copy.
+                self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(proj)])
+                rep = self.report(proc.stderr)
+                self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                self.assertIn(f"custom Git proxy command ({source}) could run from the copy", rep["reason"])
+
     def test_isolation_checks_git_repositories_in_an_existing_output_directory(self) -> None:
         fired, commands = self.filter_commands()
         store, env = self.store(), self.git_env()
@@ -2630,6 +2781,9 @@ class ExperimentalLauncher(unittest.TestCase):
         relocated.mkdir()
         (relocated / "graph.json").write_text("{}\n", encoding="utf-8")
         self.relocated_git_dir(relocated, self.tmp / "common.git")
+        proxied = repo(outputs / "proxied")
+        git("-C", str(proxied), "config", "--add", "core.gitProxy", f"{self.tmp / 'git-proxy'} for example.com")
+        git("-C", str(proxied), "config", "--add", "core.gitProxy", "none")
 
         refused = "git filter driver probe could run outside the copy"
         cases = (
@@ -2640,6 +2794,7 @@ class ExperimentalLauncher(unittest.TestCase):
             (user_level, {**env, "GIT_CONFIG_GLOBAL": str(user_config)}, refused),
             (linked, env, "git directory outside the isolation root"),
             (relocated, env, "commondir of .git points outside the isolation root"),
+            (proxied, env, "custom Git proxy command (core.gitProxy) could run from the copy"),
         )
         for out, probe_env, reason in cases:
             with self.subTest(out=out.name):

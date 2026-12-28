@@ -67,7 +67,10 @@ classified:
   custom SSH command (``GIT_SSH_COMMAND``, ``GIT_SSH`` or
   ``core.sshCommand``), for the same reason: git's SSH transport (``mount``,
   ``evidence show --fetch``, a partial clone's lazy fetch) would run it from
-  the copy too; or
+  the copy too; a custom Git proxy command (a non-empty
+  ``GIT_PROXY_COMMAND``, or any ``core.gitProxy`` entry other than
+  ``none``), for the same reason: git's ``git://`` transport would run it
+  from the copy too; or
   ``log.showSignature``, for the same reason: ``git log`` and
   ``git show`` would run the signature verifier from the copy and print its
   output) run Python only and report
@@ -607,14 +610,14 @@ def _check_gitdirs(source: Path, copy: Path, env: Mapping[str, str] | None = Non
 _FILTER_KEYS = r"^filter\..+\.(clean|smudge|process)$"
 
 
-def _effective_config(args: Sequence[str], cwd: Path, env: Mapping[str, str], pattern: str, what: str) -> dict[str, str | None]:
-    """The last value (``None``: none given) of each key matching ``pattern``, in every scope ``git config`` reads there.
+def _config_entries(args: Sequence[str], cwd: Path, env: Mapping[str, str], pattern: str, what: str) -> list[tuple[str, str | None]]:
+    """Every ``(key, value)`` entry (``None``: no value given) matching ``pattern``, in the order git reads them.
 
-    Git keeps the last value of each key across system, global, repository,
-    worktree, included and ``GIT_CONFIG_*`` configuration.
+    That is every scope ``git config`` reads there: system, global,
+    repository, worktree, included and ``GIT_CONFIG_*`` configuration.
     """
     if shutil.which("git", path=env.get("PATH", os.defpath)) is None:
-        return {}  # the Rust run finds no git either
+        return []  # the Rust run finds no git either
     try:
         proc = subprocess.run(
             ["git", *args, "config", "-z", "--get-regexp", pattern],
@@ -623,15 +626,20 @@ def _effective_config(args: Sequence[str], cwd: Path, env: Mapping[str, str], pa
     except (OSError, subprocess.SubprocessError) as e:
         raise NotIsolatable(f"cannot read the git {what} configuration ({type(e).__name__})") from e
     if proc.returncode == 1:
-        return {}
+        return []
     if proc.returncode != 0:
         raise NotIsolatable(f"cannot read the git {what} configuration")
-    effective: dict[str, str | None] = {}
+    entries: list[tuple[str, str | None]] = []
     for entry in proc.stdout.split("\0"):
         if entry:
             key, newline, value = entry.partition("\n")
-            effective[key] = value if newline else None
-    return effective
+            entries.append((key, value if newline else None))
+    return entries
+
+
+def _effective_config(args: Sequence[str], cwd: Path, env: Mapping[str, str], pattern: str, what: str) -> dict[str, str | None]:
+    """The last value of each key matching ``pattern``: git keeps the last one for a single-valued key."""
+    return dict(_config_entries(args, cwd, env, pattern, what))
 
 
 def _filter_drivers(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> set[str]:
@@ -732,6 +740,18 @@ _SSH_COMMAND_VARS = ("GIT_SSH_COMMAND", "GIT_SSH")
 _SSH_COMMAND_KEY = r"^core\.sshcommand$"
 
 
+def _transport_probes(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> list[tuple[list[str], Path, Mapping[str, str]]]:
+    """Where to read the Rust run's transport configuration: ``(git args, directory, environment)``.
+
+    As :func:`_check_filters` reads configuration, and also from the Rust
+    run's working directory, where ``mount`` runs ``ls-remote``.
+    """
+    env = {k: v for k, v in rust_env.items() if k != "GIT_CONFIG"}
+    probes: list[tuple[list[str], Path, Mapping[str, str]]] = [([], where, env) for where in dict.fromkeys((start, cwd))]
+    probes += [(["--git-dir", str(gitdir)], copy, _scrubbed_git_env(rust_env)) for gitdir in gitdirs]
+    return probes
+
+
 def _check_ssh_command(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
     """Refuse a copy from which the Rust run's git could start a custom SSH command.
 
@@ -744,27 +764,64 @@ def _check_ssh_command(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Pat
     Python from the live tree and by Rust from the copy, its effects would
     happen twice. Switching it off would change how Rust reaches the remote,
     so, like a content filter, it is refused. The variables are read from the
-    Rust run's environment; ``core.sshCommand`` as :func:`_check_filters`
-    reads configuration, and also from the Rust run's working directory, where
-    ``mount`` runs ``ls-remote``. Plain ``ssh`` is not refused
+    Rust run's environment, ``core.sshCommand`` where
+    :func:`_transport_probes` reads it. Plain ``ssh`` is not refused
     (``GIT_SSH_VARIANT`` and ``ssh.variant`` only choose its arguments).
     """
     sources = [name for name in _SSH_COMMAND_VARS if rust_env.get(name)]
-    env = {k: v for k, v in rust_env.items() if k != "GIT_CONFIG"}
-    probes = [([], where, env) for where in dict.fromkeys((start, cwd))]
-    probes += [(["--git-dir", str(gitdir)], copy, _scrubbed_git_env(rust_env)) for gitdir in gitdirs]
+    probes = _transport_probes(copy, start, cwd, gitdirs, rust_env)
     if any(_effective_config(args, where, probe, _SSH_COMMAND_KEY, "ssh").get("core.sshcommand") for args, where, probe in probes):
         sources.append("core.sshCommand")
     if sources:
         raise NotIsolatable(f"custom SSH command ({', '.join(sources)}) could run from the copy")
 
 
+# For a ``git://`` remote git connects through ``GIT_PROXY_COMMAND``, else through
+# the first ``core.gitProxy`` entry (``command`` or ``command for <domain>``) that
+# matches the host; the command ``none`` connects directly.
+_PROXY_COMMAND_VAR = "GIT_PROXY_COMMAND"
+_PROXY_KEY = r"^core\.gitproxy$"
+
+
+def _proxy_program(value: str | None) -> bool:
+    """Whether a ``core.gitProxy`` value names a program: its command (before git's first `` for ``) is neither empty nor ``none``."""
+    return value is not None and value.split(" for ", 1)[0] not in ("", "none")
+
+
+def _check_git_proxy(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
+    """Refuse a copy from which the Rust run's git could start a custom Git proxy command.
+
+    ``mount`` and a partial clone's lazy fetch reach a ``git://`` remote (a
+    recorded URL, a URL in ``.gitmodules`` or one a ``url.<base>.insteadOf``
+    rewrite produces) through the program named by ``GIT_PROXY_COMMAND`` or a
+    ``core.gitProxy`` entry, which may write absolute paths or call a service:
+    run by Python from the live tree and by Rust from the copy, its effects
+    would happen twice. Which entry applies depends on the host each remote
+    resolves to, and ``core.gitProxy`` is multivalued (first match wins), so
+    every entry counts, not only the last: any entry naming a program (not
+    ``none``) is refused, read where :func:`_transport_probes` reads
+    configuration, and so is a non-empty ``GIT_PROXY_COMMAND``.
+    """
+    sources = [_PROXY_COMMAND_VAR] if rust_env.get(_PROXY_COMMAND_VAR) else []
+    probes = _transport_probes(copy, start, cwd, gitdirs, rust_env)
+    if any(_proxy_program(value) for args, where, probe in probes for _, value in _config_entries(args, where, probe, _PROXY_KEY, "proxy")):
+        sources.append("core.gitProxy")
+    if sources:
+        raise NotIsolatable(f"custom Git proxy command ({', '.join(sources)}) could run from the copy")
+
+
+def _check_transport_programs(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], rust_env: Mapping[str, str]) -> None:
+    """Refuse a copy from which git could reach a remote through a custom program (SSH command or Git proxy)."""
+    _check_ssh_command(copy, start, cwd, gitdirs, rust_env)
+    _check_git_proxy(copy, start, cwd, gitdirs, rust_env)
+
+
 def _check_repository_programs(copy: Path, start: Path, cwd: Path, gitdirs: Sequence[Path], probe_env: Mapping[str, str]) -> None:
-    """Refuse a copy from which git could start a program configured for it (filter, verifier, updater, SSH command)."""
+    """Refuse a copy from which git could start a program configured for it (filter, verifier, updater, SSH or proxy command)."""
     _check_filters(copy, start, gitdirs, probe_env)
     _check_signature_display(copy, start, gitdirs, probe_env)
     _check_submodule_updaters(copy, start, gitdirs, probe_env)
-    _check_ssh_command(copy, start, cwd, gitdirs, probe_env)
+    _check_transport_programs(copy, start, cwd, gitdirs, probe_env)
 
 
 def _check_output_repositories(dest: str, source: Path, copy: Path, env: Mapping[str, str] | None) -> None:
@@ -1090,9 +1147,9 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
         raw_target = p.get(target_dest)
         if out_only:
             # Only the outputs move. Git reads in the shared store (notably
-            # HEAD:<path> in a JDex plan) can still lazy-fetch over SSH.
+            # HEAD:<path> in a JDex plan) can still lazy-fetch over SSH or git://.
             store = cwd / os.path.expanduser(raw_target) if raw_target else cwd
-            _check_ssh_command(copy, store if store.is_dir() else cwd, cwd, (), os.environ if env is None else env)
+            _check_transport_programs(copy, store if store.is_dir() else cwd, cwd, (), os.environ if env is None else env)
         else:
             target = (cwd / raw_target) if raw_target else cwd
             root = isolation_root(Path(os.path.abspath(target)))
