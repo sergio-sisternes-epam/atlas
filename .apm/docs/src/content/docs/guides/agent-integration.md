@@ -50,7 +50,7 @@ runtime list:
 | `okf@atlas` | Yes, as an APM dependency. | Not by the CLI. It is the Open Knowledge Format skill, the format authority: Atlas defers pure format questions to it and does not re-implement OKF rules. |
 | `jsonschema` | `>=4.0` | `>=4.18`, from `scripts/requirements.txt`. |
 | `click` | `>=8.0` | `>=8.0`. |
-| `PyYAML` | No. | `>=6.0`. The CLI imports it at start-up, so no command runs without it, not even `--version`. `scripts/requirements-ci.txt` pins it for CI. |
+| `PyYAML` | No. | `>=6.0.5` (earlier releases combine repeated YAML merge keys differently). The CLI imports it at start-up, so no command runs without it, not even `--version`. `scripts/requirements-ci.txt` pins it for CI. |
 
 Install the runtime requirements into the interpreter your agent uses. From
 the project root, with `ATLAS_SKILL` set as in

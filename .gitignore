@@ -17,3 +17,5 @@ apm_modules/
 /.apm/docs/node_modules/
 /.apm/docs/dist/
 /.apm/docs/.astro/
+# Rust build output (experimental native CLI under rust/).
+/rust/target/

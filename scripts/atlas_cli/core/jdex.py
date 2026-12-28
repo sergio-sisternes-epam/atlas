@@ -467,9 +467,22 @@ def run_rules(
         return [finding("JDEX-RULE", "critical", reg_rel, f"JD018: {e}", store_key, jd_code="JD018")], info
     findings: list[dict[str, Any]] = []
     info["checker"] = checker.name
-    with tempfile.TemporaryDirectory(prefix="atlas-jdex-") as tmp:
+
+    def unstaged(e: OSError) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        # Nothing can be checked without the listing: fail closed.
+        msg = f"JD018: cannot stage the checker listing: {e.strerror or e}"
+        return [finding("JDEX-RULE", "critical", reg_rel, msg, store_key, jd_code="JD018")], info
+
+    try:
+        staged = tempfile.TemporaryDirectory(prefix="atlas-jdex-")
+    except OSError as e:
+        return unstaged(e)
+    with staged as tmp:
         lst = Path(tmp) / "listing.jsonl"
-        lst.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        try:
+            lst.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        except OSError as e:
+            return unstaged(e)
         for args in (
             ["check-index", str(reg_path)],
             ["check-tree", str(lst), "--jdex", str(reg_path), "--mode", "live", "--now", now_s],

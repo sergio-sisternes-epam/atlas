@@ -19,7 +19,7 @@ python3 "$ATLAS_SKILL/scripts/atlas.py" compile --root .
 
 - Python 3.10 or newer.
 - `apm.yml` declares `jsonschema>=4.0` and `click>=8.0`.
-- `scripts/requirements.txt` pins `jsonschema>=4.18`, `click>=8.0` and `PyYAML>=6.0`. PyYAML is imported by ingest, evidence, mv and jdex.
+- `scripts/requirements.txt` pins `jsonschema>=4.18`, `click>=8.0` and `PyYAML>=6.0.5`. PyYAML is imported by ingest, evidence, mv and jdex.
 
 See [Install](/atlas/getting-started/install/).
 
@@ -64,6 +64,12 @@ Commands:
   Exit: 0 ok/non-blocking dependency warnings · 1 actionable warnings · 2
   critical
 ```
+
+### Experimental native engine
+
+The repository also contains `atlas-rs`, an experimental native port of this CLI under `rust/`. It accepts the same commands, options, output and exit codes, and reports the same version. The Python CLI stays the default; `scripts/atlas.py` hands over to the binary only when `ATLAS_CLI_ENGINE=rust` (or `ATLAS_EXPERIMENTAL_RUST=1`) is set, and `ATLAS_CLI_ENGINE=parallel` runs both engines and reports differences while returning the Python result. See [Install](/atlas/getting-started/install/#optional-the-experimental-native-cli) and [Environment variables](/atlas/reference/environment/#experimental-native-engine).
+
+Run `python3 "$ATLAS_SKILL/scripts/install_rust_binary.py"` with no arguments to install the package's version into the user cache: `$XDG_CACHE_HOME/atlas/bin/<version>/atlas-rs` (fallback `~/.cache`) on Unix or `%LOCALAPPDATA%\atlas\bin\<version>\atlas-rs.exe` (fallback `~/AppData/Local`) on Windows. The launcher checks `ATLAS_RUST_BIN`, local release and debug builds, the versioned cache, then `PATH`. Only the `PATH` binary is checked with `--version`; a mismatch exits `2`.
 
 ## Shared options
 
@@ -160,6 +166,8 @@ These commands contact a remote:
 
 - `scripts/atlas.py`
 - `scripts/atlas_cli/__init__.py`
+- `scripts/atlas_cli/experimental_rust.py`
+- `rust/PARITY.md`
 - `scripts/atlas_cli/cli.py`
 - `scripts/atlas_cli/core/paths.py`
 - `scripts/atlas_cli/core/schema_upgrade.py`

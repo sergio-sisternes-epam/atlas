@@ -63,7 +63,7 @@ Use the APM CLI to install the package, then install the CLI's Python requiremen
 python3 -m pip install -r .agents/skills/atlas/scripts/requirements.txt
 ```
 
-`scripts/requirements.txt` is authoritative: `jsonschema>=4.18`, `click>=8.0` and `PyYAML>=6.0`. The APM manifest (`apm.yml`) currently declares only `jsonschema>=4.0` and `click>=8.0`. The CLI imports PyYAML at start-up, so no command runs without it. Git is needed to create shared or dedicated stores, mount, publish and ingest; Git LFS only for stores that enable raw evidence with LFS payloads.
+`scripts/requirements.txt` is authoritative: `jsonschema>=4.18`, `click>=8.0` and `PyYAML>=6.0.5` (6.0.5 changed how repeated YAML merge keys combine; the Rust CLI follows it). The APM manifest (`apm.yml`) currently declares only `jsonschema>=4.0` and `click>=8.0`. The CLI imports PyYAML at start-up, so no command runs without it. Git is needed to create shared or dedicated stores, mount, publish and ingest; Git LFS only for stores that enable raw evidence with LFS payloads.
 
 ## Related
 
