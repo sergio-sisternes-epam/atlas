@@ -84,6 +84,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -168,6 +169,10 @@ DIRECT_READS = (
 
 class MeshScopeError(ValueError):
     """No mesh, an invalid mesh file or an unreadable member; callers map it to exit 2."""
+
+
+class NoMesh(MeshScopeError):
+    """Discovery completed without a listing for this store."""
 
 
 # --- node ids ----------------------------------------------------------------
@@ -348,14 +353,68 @@ def _refuse_listing_symlink(path: Path) -> None:
     raise MeshScopeError(f"{path} is a symlink; mesh scope does not follow it")
 
 
-def discover(root: Path | str) -> Mesh:
+def _strict_listing(path: Path) -> bool:
+    """Only a missing listing can be skipped during strict lexical discovery."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise MeshScopeError(f"{path}: {e}") from e
+    if stat.S_ISLNK(mode):
+        note_skipped_symlink(path, "atlas-mesh.json")
+        raise MeshScopeError(f"{path} is a symlink; mesh scope does not follow it")
+    if not stat.S_ISREG(mode):
+        raise MeshScopeError(f"{path} is not a regular mesh listing")
+    return True
+
+
+def _discover_lexically(root: Path) -> Mesh:
+    start = root.absolute()
+    for component in (*reversed(start.parents), start):
+        try:
+            mode = component.lstat().st_mode
+        except FileNotFoundError as e:
+            if ".." in start.parts:
+                raise MeshScopeError(f"cannot verify mesh discovery root: {start}") from e
+            break
+        except OSError as e:
+            raise MeshScopeError(f"cannot verify mesh discovery root: {start}: {e}") from e
+        if stat.S_ISLNK(mode):
+            raise MeshScopeError(f"{component} is a symlink; mesh scope does not follow it")
+    start = Path(os.path.normpath(start))
+    found_listing = False
+    for directory in (start, *start.parents):
+        listing = _listing(directory)
+        if not _strict_listing(listing):
+            continue
+        try:
+            doc = meshfile.load(directory, required=True)
+        except (ValueError, OSError, RecursionError) as e:
+            raise MeshScopeError(f"{listing}: {e}") from e
+        found_listing |= bool(doc["stores"])
+        if directory == start or any(
+            _lexically_at(_row_root(directory, row, i), start)
+            for i, row in enumerate(doc["stores"])
+        ):
+            return Mesh(directory, doc)
+    if found_listing:
+        raise MeshScopeError(f"cannot establish lexical mesh membership for {start}")
+    raise NoMesh(f"no atlas-mesh.json lists this store: {start}")
+
+
+def discover(root: Path | str, *, strict: bool = False, lexical_only: bool = False) -> Mesh:
     """The mesh for ``root``: a project directory with atlas-mesh.json, or a store one of its rows lists.
 
     A symlinked ``atlas-mesh.json`` is not followed (discovery fails closed).
     The file is project-level: it is read once here, and a pinned member does
-    not read it again.
+    not read it again. ``lexical_only`` never resolves the root or candidate
+    member rows and fails closed if nonempty ancestor listings have no lexical match.
     """
-    start = Path(root).expanduser().resolve()
+    root = Path(root).expanduser()
+    if lexical_only:
+        return _discover_lexically(root)
+    start = root.resolve()
     listing = _listing(start)
     _refuse_listing_symlink(listing)
     if listing.is_file():
@@ -364,7 +423,7 @@ def discover(root: Path | str) -> Mesh:
     # its root. mesh_match remains for a path row reached through a symlink,
     # and for the duplicate-id error. A symlink listing on that walk is not
     # followed.
-    project = _member_root_match(start)
+    project = _member_root_match(start, strict=strict)
     if project is not None:
         return _load_mesh(project)
     blocked = _symlink_listing_before_file(start)
@@ -376,7 +435,7 @@ def discover(root: Path | str) -> Mesh:
         raise MeshScopeError(str(e)) from e
     if match is not None:
         return _load_mesh(match.directory)
-    raise MeshScopeError(f"no atlas-mesh.json lists this store: {start}")
+    raise NoMesh(f"no atlas-mesh.json lists this store: {start}")
 
 
 def _symlink_listing_before_file(start: Path) -> Path | None:
@@ -410,7 +469,7 @@ def _lexically_at(candidate: Path, start: Path) -> bool:
     return os.path.normpath(candidate) == os.path.normpath(start)
 
 
-def _member_root_match(start: Path) -> Path | None:
+def _member_root_match(start: Path, *, strict: bool = False) -> Path | None:
     """Every listed row location, including ones ``mesh_match`` does not cover.
 
     A ``path`` row, a ``subpath`` root and a pathless row all count. Id
@@ -436,7 +495,9 @@ def _member_root_match(start: Path) -> Path | None:
             continue
         try:
             doc = meshfile.load_for_location(directory)
-        except (meshfile.MeshFileError, OSError, ValueError):
+        except (meshfile.MeshFileError, OSError, ValueError) as e:
+            if strict:
+                raise MeshScopeError(f"{listing}: {e}") from e
             continue
         for i, row in enumerate(doc.get("stores") or []):
             if not isinstance(row, dict):

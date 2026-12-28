@@ -31,13 +31,17 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from atlas_cli import __version__ as PACKAGE_VERSION  # noqa: E402
-from atlas_cli.commands.validate import GIST_PARENT_TYPES, MISSING_GIST_TYPES  # noqa: E402
+from atlas_cli.commands.validate import (  # noqa: E402
+    GIST_PARENT_TYPES,
+    MISSING_GIST_TYPES,
+)
 from atlas_cli.core.claimtext import (  # noqa: E402
     evidence_text,
     is_navigation_line,
@@ -47,11 +51,20 @@ from atlas_cli.core.claimtext import (  # noqa: E402
 )
 from atlas_cli.core.frontmatter import (  # noqa: E402
     FrontmatterError,
+    is_raw_type,
+    read_header,
     read_page,
     split_fm,
     split_fm_v2,
 )
-from atlas_cli.core.paths import CONTRACT_FILENAMES, CONTRACT_NAME, RESERVED  # noqa: E402
+from atlas_cli.core.paths import (  # noqa: E402
+    CONTRACT_FILENAMES,
+    CONTRACT_NAME,
+    RESERVED,
+    has_symlink_component,
+    raw_alias,
+    store_raw_captures,
+)
 from atlas_cli.core.recall_config import schema_version  # noqa: E402
 from atlas_cli.core.schema import (  # noqa: E402
     BETA3_LAYERS,
@@ -59,6 +72,7 @@ from atlas_cli.core.schema import (  # noqa: E402
     contract_filename,
     load_schema,
 )
+from atlas_cli.core.xref import IncompleteScan, RawCaptures, _mesh_roots  # noqa: E402
 
 MD_LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)((?:\s+[^)]*)?)\)")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
@@ -151,22 +165,96 @@ def _git(root: Path, *args: str) -> str | None:
     return out.stdout.strip()
 
 
-def _head(root: Path) -> tuple[str | None, bool | None]:
-    head = _git(root, "rev-parse", "HEAD")
+def _head(scope: _InventoryScope) -> tuple[str | None, bool | None]:
+    head = _git(scope.root, "rev-parse", "HEAD")
     if head is None:
         return None, None
-    status = _git(root, "status", "--porcelain")
-    return head, bool(status)
+    status = _status(scope)
+    if status and status.strip():
+        return head, True
+    return head, False if status is not None and scope.forbidden == [] else None
 
 
-def _all_md(root: Path) -> list[Path]:
+class _InventoryScope:
+    def __init__(self, root: Path):
+        self.root = root
+        self.forbidden: list[Path] | None
+        try:
+            _, self.forbidden = _mesh_roots(root)
+        except IncompleteScan as exc:
+            print(f"warning: {exc}; optimiser is skipping nested paths", file=sys.stderr)
+            self.forbidden = None
+
+    def blocks(self, path: Path) -> bool:
+        if self.forbidden is None:
+            absolute = Path(os.path.abspath(path))
+            root = Path(os.path.abspath(self.root))
+            return absolute != root and absolute.parent != root
+        if not self.forbidden:
+            return False
+        absolute = Path(os.path.abspath(path))
+        return any(absolute.is_relative_to(member) for member in self.forbidden)
+
+    def permits(self, path: Path) -> bool:
+        """Check a direct store path before following it outside the inventory walk."""
+        if self.blocks(path):
+            return False
+        candidate = path.absolute()
+        root = self.root.absolute()
+        if not candidate.is_relative_to(root):
+            return False
+        relative = candidate.relative_to(root)
+        return ".." not in relative.parts and not has_symlink_component(root, str(relative))
+
+    def markdown(self, folders: set[str] | None) -> Iterator[Path]:
+        pending = [] if self.blocks(self.root) else [self.root]
+        while pending:
+            folder = pending.pop()
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    path = folder / entry.name
+                    if (folder == self.root and entry.name == ".git") or self.blocks(path):
+                        continue
+                    markdown = entry.name.endswith(".md")
+                    if markdown and folders is not None and folder != self.root:
+                        top = folder.relative_to(self.root).parts[0]
+                        if top != "staging":
+                            folders.add(top)
+                    if self.forbidden is not None and entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif markdown and entry.is_file(follow_symlinks=False):
+                        yield path
+
+
+def _all_md(
+    root: Path, version: str = "1.0", unreadable: list[str] | None = None,
+    *, scope: _InventoryScope | None = None, folders: set[str] | None = None,
+) -> list[Path]:
+    """Markdown the optimiser may read. Raw evidence never enters this shared inventory.
+
+    Envelopes, hard links to an envelope or payload (by inode, across the
+    store and its permitted mesh members) and ``type: raw`` pages are
+    classified by metadata and a bounded header read before any body read.
+    A concept page whose header cannot be classified is left out and listed
+    in ``unreadable``.
+    """
+    scope = scope or _InventoryScope(root)
+    # Hard links cannot be verified without inspecting every member.
+    captures = store_raw_captures(root) if scope.forbidden == [] else RawCaptures(lambda: None)
     out = []
-    for path in sorted(root.rglob("*.md")):
-        parts = path.relative_to(root).parts
-        if parts and parts[0] == ".git":
+    for path in sorted(scope.markdown(folders)):
+        # The walker prunes member roots; enforce the same boundary here before
+        # raw-alias resolution or a header read, even for a supplied scope.
+        if scope.blocks(path) or path.name.endswith(".raw.md"):
             continue
-        if path.is_file() and not path.is_symlink():
-            out.append(path)
+        try:
+            if raw_alias(root, path, captures) or is_raw_type(read_header(path, version)):
+                continue
+        except (FrontmatterError, OSError):
+            if unreadable is not None and _is_concept(root, path):
+                unreadable.append(_rel(root, path))
+            continue
+        out.append(path)
     return out
 
 
@@ -175,13 +263,15 @@ def _is_concept(root: Path, path: Path) -> bool:
     return bool(parts) and parts[0] not in NON_CONCEPT_DIRS and path.name not in RESERVED
 
 
-def _claimed_folders(root: Path) -> list[str]:
+def _claimed_folders(root: Path, scope: _InventoryScope) -> list[str]:
     claimed: list[str] = []
     overlay_dir = root / "schema.d"
-    if not overlay_dir.is_dir():
+    if scope.forbidden is None or scope.blocks(overlay_dir):
+        return claimed
+    if (scope.forbidden and overlay_dir.is_symlink()) or not overlay_dir.is_dir():
         return claimed
     for f in sorted(overlay_dir.glob("*.json")):
-        if f.name.endswith(".receipt.json"):
+        if scope.blocks(f) or (scope.forbidden and f.is_symlink()) or f.name.endswith(".receipt.json"):
             continue
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
@@ -196,15 +286,20 @@ def _claimed_folders(root: Path) -> list[str]:
 class Store:
     def __init__(self, root: Path):
         self.root = root
+        self.inventory = scope = _InventoryScope(root)
+        if scope.blocks(root) or any(scope.blocks(root / name) for name in CONTRACT_FILENAMES):
+            raise Refusal("store root is not a permitted mesh member")
         schema, err = load_schema(root)
         self.contract_error = err
         self.schema = schema or {}
         self.contract_file = contract_filename(root)
         self.version = schema_version(schema) if schema else "1.0"
-        self.claimed = _claimed_folders(root)
+        self.claimed = _claimed_folders(root, scope)
         self.pages: dict[str, tuple[Path, dict, str]] = {}
         self.unreadable: list[str] = []
-        self.md_files = _all_md(root)
+        self.top_folders: set[str] = set()
+        self.md_files = _all_md(root, self.version, self.unreadable, scope=scope, folders=self.top_folders)
+        self._md_paths = set(self.md_files)
         for path in self.md_files:
             if not _is_concept(root, path):
                 continue
@@ -215,6 +310,10 @@ class Store:
                 continue
             if meta:
                 self.pages[_rel(root, path)] = (path, meta, body)
+
+    def index_available(self, path: Path) -> bool:
+        """An inventoried navigation file, or a safe location for a new one."""
+        return self.inventory.permits(path) and (path in self._md_paths or not path.exists())
 
     def ptype(self, key: str) -> str:
         return str(self.pages[key][1].get("type") or "").strip()
@@ -353,7 +452,7 @@ def _task(kind, cls, paths, action, evidence, store: Store, extra_hash: list[str
         "class": cls,
         "folder": paths[0].split("/", 1)[0] if "/" in paths[0] else ".",
         "paths": paths,
-        "hashes": {p: _sha(store.root / p) for p in hashed},
+        "hashes": {p: _sha(store.root / p) for p in hashed if store.inventory.permits(store.root / p)},
         "action": action,
         "evidence": evidence,
     }
@@ -405,9 +504,11 @@ def _move_gates(store: Store, key: str, new_key: str) -> list[str]:
     reasons = []
     if store.in_claimed(key) or store.in_claimed(new_key):
         reasons.append("overlay-claimed folder")
-    if (store.root / new_key).exists():
+    if not store.inventory.permits(store.root / new_key):
+        reasons.append("destination is outside the permitted optimiser inventory")
+    elif (store.root / new_key).exists():
         reasons.append(f"{new_key} already exists")
-    if not (store.root / new_key).parent.is_dir():
+    elif not (store.root / new_key).parent.is_dir():
         reasons.append(f"target folder {store.folder(new_key)} does not exist")
     mentions = _atlas_mentions(store, key)
     if mentions:
@@ -437,21 +538,40 @@ def _repo_root(root: Path) -> Path | None:
     return Path(top) if top else None
 
 
-def _store_rel_paths(root: Path, repo_paths: set[str]) -> set[str]:
-    repo = _repo_root(root)
+def _status(scope: _InventoryScope) -> str | None:
+    args = ("status", "--porcelain")
+    if scope.forbidden == []:
+        return _git_text(scope.root, *args)
+    # Do not ask Git to inspect the worktree when we do not know its boundaries.
+    if scope.forbidden is None:
+        return None
+    root = Path(os.path.abspath(scope.root))
+    excluded = [
+        f":(exclude,literal){member.relative_to(root)}"
+        for member in scope.forbidden if member.is_relative_to(root)
+    ]
+    # Git's untracked scan can inspect ignore files while descending directories.
+    return _git_text(scope.root, *args, "--untracked-files=no", "--", ".", *excluded)
+
+
+def _store_rel_paths(scope: _InventoryScope, repo_paths: set[str]) -> set[str]:
+    repo = _repo_root(scope.root)
     if repo is None:
         return set()
     out: set[str] = set()
     for rel_repo in repo_paths:
+        path = repo / rel_repo
+        if scope.forbidden != [] and not scope.permits(path):
+            continue
         try:
-            out.add(_rel(root, (repo / rel_repo).resolve()))
+            out.add(_rel(scope.root, path))
         except ValueError:
             continue
     return out
 
 
-def _dirty_paths(root: Path) -> set[str]:
-    text = _git_text(root, "status", "--porcelain")
+def _dirty_paths(scope: _InventoryScope) -> set[str]:
+    text = _status(scope)
     if text is None:
         return set()
     repo_paths: set[str] = set()
@@ -464,10 +584,10 @@ def _dirty_paths(root: Path) -> set[str]:
         path = path.strip().strip('"')
         if path:
             repo_paths.add(path)
-    return _store_rel_paths(root, repo_paths)
+    return _store_rel_paths(scope, repo_paths)
 
 
-def _committed_paths(root: Path, since_hours: int) -> set[str] | None:
+def _committed_paths(scope: _InventoryScope, since_hours: int) -> set[str] | None:
     """Paths touched by commits whose committer timestamp is inside the window.
 
     Committer timestamps are read from ``git log`` and compared here. A date
@@ -476,7 +596,7 @@ def _committed_paths(root: Path, since_hours: int) -> set[str] | None:
     history cannot be read.
     """
     text = _git_text(
-        root,
+        scope.root,
         "log",
         "--pretty=format:COMMIT %cI",
         "--name-only",
@@ -501,7 +621,7 @@ def _committed_paths(root: Path, since_hours: int) -> set[str] | None:
             continue
         if include and line.strip():
             repo_paths.add(line.strip())
-    return _store_rel_paths(root, repo_paths)
+    return _store_rel_paths(scope, repo_paths)
 
 
 def _under_prefixes(key: str, prefixes: list[str]) -> bool:
@@ -555,14 +675,14 @@ def _build_scope(
     committed: set[str] = set()
     dirty: set[str] = set()
     if use_git:
-        committed_paths = _committed_paths(store.root, since_hours or DEFAULT_SINCE_HOURS)
+        committed_paths = _committed_paths(store.inventory, since_hours or DEFAULT_SINCE_HOURS)
         if committed_paths is None:
             raise Refusal(
                 "incremental window reads git commit history (committer clock); "
                 "this store has no usable git history"
             )
         committed = committed_paths
-        dirty = _dirty_paths(store.root)
+        dirty = _dirty_paths(store.inventory)
 
     def selected(key: str) -> bool:
         if not _in_target(key, target) or not _under_prefixes(key, prefixes):
@@ -591,7 +711,7 @@ def _build_scope(
                 elif store.ptype(key) == "gist" and parent in (_gist_parent_keys(store, key) or []):
                     page_keys.add(key)
             index_key = "index.md" if folder == "." else f"{folder}/index.md"
-            if index_key in indexes or (store.root / index_key).is_file():
+            if index_key in indexes:
                 index_keys.add(index_key)
     projected = len(page_keys) + len(index_keys)
     return Scope(
@@ -1026,7 +1146,10 @@ def _new_gist_key(store: Store, parent_key: str) -> str | None:
             stem = stem[: -len(suffix)]
     name = f"{stem}.gist.md"
     rel = name if folder == "." else f"{folder}/{name}"
-    if rel == parent_key or rel in store.pages or (store.root / rel).exists():
+    if (
+        rel == parent_key or rel in store.pages or not store.inventory.permits(store.root / rel)
+        or (store.root / rel).exists()
+    ):
         return None
     return rel
 
@@ -1619,7 +1742,7 @@ def _new_schema_key(store: Store, folder: str) -> str | None:
     candidates.append(f"{stem}.schema.md")
     for name in candidates:
         rel = name if folder == "." else f"{folder}/{name}"
-        if rel not in store.pages and not (store.root / rel).exists():
+        if store.inventory.permits(store.root / rel) and rel not in store.pages and not (store.root / rel).exists():
             return rel
     return None
 
@@ -1631,7 +1754,8 @@ def _plan_schema_fill(store: Store, folder: str, members: list[dict], tasks: lis
     label = next((member["title"] for member in members if member.get("title")), "")
     description = next((member["description"] for member in members if member.get("description")), "")
     findings = _scan_findings(f"{prose or ''}\n{description}")
-    if schema_key and prose and members and not findings:
+    index_available = store.index_available(store.root / index_key)
+    if schema_key and index_available and prose and members and not findings:
         title = f"{label} schema" if label else "Schema"
         if _yaml_scalar(title, store.version) is None or (
             description and _yaml_scalar(description, store.version) is None
@@ -1658,6 +1782,8 @@ def _plan_schema_fill(store: Store, folder: str, members: list[dict], tasks: lis
             reason = "no gist title or description to cite"
         elif prose is None:
             reason = "gist titles and descriptions are too thin for minimal schema prose"
+        elif not index_available:
+            reason = "index is outside the permitted optimiser inventory"
         else:
             reason = "schema filename is already taken"
         proposed = None
@@ -1828,17 +1954,18 @@ def plan_store(
         path, meta, _ = store.pages[k]
         idx = path.parent / "index.md"
         cued = False
-        if idx.is_file():
-            for link in _local_links(idx.read_text(encoding="utf-8", errors="replace")):
-                if store.resolve_local(idx, link) == path.resolve():
-                    cued = True
-                    break
-        if not cued:
-            title = str(meta.get("title") or "").strip() or path.name
-            tasks.append(_task(
-                "schema-index-cue", "auto", [k, _rel(root, idx) if idx.exists() else store.folder(k) + "/index.md"],
-                f"cue {path.name} at the top of {store.folder(k)}/index.md with its title and page kinds",
-                {"title": title}, store))
+        if store.index_available(idx):
+            if idx.is_file():
+                for link in _local_links(idx.read_text(encoding="utf-8", errors="replace")):
+                    if store.resolve_local(idx, link) == path.resolve():
+                        cued = True
+                        break
+            if not cued:
+                title = str(meta.get("title") or "").strip() or path.name
+                tasks.append(_task(
+                    "schema-index-cue", "auto", [k, _rel(root, idx)],
+                    f"cue {path.name} at the top of {store.folder(k)}/index.md with its title and page kinds",
+                    {"title": title}, store))
         for item in _relates(meta):
             if _kind(item) != "related":
                 continue
@@ -2014,8 +2141,8 @@ def plan_store(
                 t.setdefault("evidence", {})["blocked_by_precondition"] = True
 
     # --- per top-level folder grouping
-    head, dirty = _head(root)
-    folders = _top_folders(root, target)
+    head, dirty = _head(store.inventory)
+    folders = [".", *sorted(store.top_folders)] if target == "." else [target.split("/", 1)[0]]
     grouped: dict[str, list[dict]] = {f: [] for f in folders}
     for t in tasks:
         grouped.setdefault(t["folder"], []).append(t)
@@ -2070,16 +2197,6 @@ def plan_store(
 def _is_index_scope(root: Path, path: Path) -> bool:
     parts = path.relative_to(root).parts
     return not parts or parts[0] not in NON_CONCEPT_DIRS
-
-
-def _top_folders(root: Path, target: str) -> list[str]:
-    if target != ".":
-        return [target.split("/", 1)[0]]
-    out = ["."]
-    for d in sorted(root.iterdir()):
-        if d.is_dir() and d.name not in (".git", "staging") and any(d.rglob("*.md")):
-            out.append(d.name)
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2628,6 +2745,8 @@ def _cue_schema(store: Store, schema_key: str, title: str) -> None:
     store = Store(store.root)
     spath = store.root / schema_key
     idx = spath.parent / "index.md"
+    if not store.index_available(idx):
+        raise Refusal("index is outside the permitted optimiser inventory")
     folder = store.folder(schema_key)
     kinds = sorted({
         store.ptype(key) for key in store.pages
@@ -2772,10 +2891,11 @@ def apply_plan(root: Path, target: str, plan: dict, include_opt_in: bool, confir
         raise Refusal(f"plan target {src.get('target')!r} differs from --target {target!r}")
     if plan.get("precondition"):
         raise Refusal("contract precondition open: run path memory-migrate (operator-chosen) and re-plan")
-    head, _ = _head(root)
+    head = _git(root, "rev-parse", "HEAD")
     if src.get("head") and head != src.get("head"):
         raise Refusal(f"stale plan: HEAD {head} != planned {src.get('head')}; re-run plan")
-    contract_before = {n: _sha(root / n) for n in CONTRACT_FILENAMES}
+    store = Store(root)
+    contract_before = {n: _sha(root / n) for n in CONTRACT_FILENAMES if store.inventory.permits(root / n)}
 
     all_tasks = [t for ts in plan["folders"].values() for t in ts]
     known = {t["id"] for t in all_tasks}
@@ -2792,13 +2912,21 @@ def apply_plan(root: Path, target: str, plan: dict, include_opt_in: bool, confir
     if bad_confirm:
         raise Refusal("--confirm only accepts confirm-class tasks: " + ", ".join(bad_confirm))
     for t in selected:
+        evidence = t.get("evidence") or {}
+        proposed = evidence.get("proposed") or {}
+        paths = [
+            *t["paths"], *t["hashes"], *_task_parents(t),
+            *(member["path"] for member in evidence.get("members") or []),
+        ]
+        paths.extend(p for p in (evidence.get("new_path"), proposed.get("path")) if p)
+        if any(not store.inventory.permits(root / p) for p in paths):
+            raise Refusal("plan uses a path outside the permitted optimiser inventory")
         for p, h in t["hashes"].items():
             if _sha(root / p) != h:
                 raise Refusal(f"stale plan: {p} changed since plan; re-run plan")
     selected.sort(key=lambda t: (APPLY_ORDER.index(t["kind"]), t["id"]))
 
     applied = []
-    store = Store(root)
     _preflight_apply(root, store, selected)
     parents_before = _parent_snapshot(root, store, selected)
     journal = _ApplyJournal(root)
@@ -2840,7 +2968,7 @@ def apply_plan(root: Path, target: str, plan: dict, include_opt_in: bool, confir
                 parent_edits += 1
         if parent_edits:
             raise Refusal("optimise edited parent claim text")
-        if {n: _sha(root / n) for n in CONTRACT_FILENAMES} != contract_before:
+        if {n: _sha(root / n) for n in contract_before} != contract_before:
             raise Refusal("contract file changed during apply; this helper never writes contracts")
         options = _invocation(plan)
         residual = plan_store(
@@ -2982,11 +3110,19 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 1 if plan["counts"]["tasks"] else 0
-        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        plan_path = Path(args.plan).absolute()
+        inventory = _InventoryScope(root)
+        resolved_plan = plan_path.resolve()
+        if any(
+            inventory.blocks(path)
+            for path in (plan_path, resolved_plan)
+            if inventory.forbidden is not None or path.is_relative_to(root)
+        ):
+            raise Refusal("plan file is outside the permitted optimiser inventory")
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
         result = apply_plan(root, target, plan, args.include_opt_in, args.confirm)
-        plan_path = Path(args.plan).expanduser().resolve()
-        if plan_path.parent != root and root not in plan_path.parents:
-            receipt_path = plan_path.parent / "receipt-apply.json"
+        if not resolved_plan.is_relative_to(root):
+            receipt_path = resolved_plan.parent / "receipt-apply.json"
             receipt_path.write_text(
                 json.dumps(result["receipt"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
             )

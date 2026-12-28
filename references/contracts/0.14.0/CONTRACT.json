@@ -1,0 +1,1115 @@
+{
+  "contract": "atlas-store-contract",
+  "version": "0.14.0",
+  "status": "locked",
+  "revision": "ws1-r2",
+  "supersedes_revision": "ws1-r1",
+  "drafted_at": "2026-12-19T16:00:00+01:00",
+  "locked_on": "2026-12-19",
+  "work_id": "2026-12-19-atlas-sgmr-raw-jdex",
+  "target_release": "Atlas v0.15.0",
+  "owner": "grand-maester",
+  "baseline": {
+    "contract": "0.13.0",
+    "atlas_skill": "0.14.1",
+    "jdex_profile": "0.1.1",
+    "atlas_sleep": "0.3.0"
+  },
+  "ratification": {
+    "decision_authority": "Sergio",
+    "ratified_at": "2026-12-19T15:18:00+01:00",
+    "decision_vector": [
+      "Q1-B",
+      "Q2-C",
+      "Q3-B",
+      "Q4-B"
+    ],
+    "proceed_at": "2026-12-19T15:44:00+01:00",
+    "authoritative_design": "atlas://atlas.example.net/warden-of-the-atlas/atlas/designs/atlas-sgmr-raw-jdex.md",
+    "round_6_amendment_wins_on_conflict": true
+  },
+  "lock": {
+    "locked": true,
+    "scope": "interface-locked for Workstream #2 (King's Guard) and Workstream #3 (Warden of the Atlas) at version 0.14.0",
+    "lock_preconditions_met": [
+      "King's Guard KG-1..KG-6 and Delta 1-3 resolved in ws1-r2 (receipt-and-storage-contract.md section 11)",
+      "Warden of the Atlas WA-1..WA-7 resolved in ws1-r2 (receipt-and-storage-contract.md section 11)"
+    ],
+    "open_contract_items": [],
+    "release_gates_remaining": [
+      "agent-spec specify output accepted at gate G-BDD (specs/specify-brief.md) before the Atlas v0.15.0 release"
+    ],
+    "release_gates_satisfied": [
+      {
+        "gate": "Sergio approves the Wave 3 enforcement date (wave3-deadline-proposal.md)",
+        "approved_by": "Sergio Sisternes Pla",
+        "approved_on": "2026-12-20",
+        "wave3_enforcement": "2027-06-01T00:00:00+02:00",
+        "b18_new_store_jdex": "2027-02-12",
+        "milestone_schedule": "approved as escalation baseline"
+      }
+    ],
+    "wave_1_gates": [
+      "Backup policy declared in infrastructure code: read-only cloud check plus IaC adoption PR under Sergio's apply gate (WA-5)",
+      "Roster gaps from the 30 Nov 2026 backup verification closed (WA-5)"
+    ],
+    "change_rule": "After lock, any change to a numeric limit, diagnostic code, field name or exit code requires a new contract version and Grand Maester sign-off."
+  },
+  "companion_documents": {
+    "receipt_and_storage": "receipt-and-storage-contract.md (ws1-r2, locked)",
+    "cli": "cli-contracts.md",
+    "fleet_inventory": "fleet-inventory.yaml",
+    "rollout_schedule": "wave3-deadline-proposal.md",
+    "behavioural_contract_input": "specs/specify-brief.md"
+  },
+  "normative_keywords": "MUST, MUST NOT, SHOULD and MAY carry RFC 2119 meaning in every companion document.",
+  "compatibility": {
+    "store_contract_file": "CONTRACT.json",
+    "existing_keys_unchanged": true,
+    "absent_capability_block_means": "disabled",
+    "absent_capabilities_key_means": "raw disabled and jdex disabled",
+    "stamp": {
+      "field": "atlas_release",
+      "new_shape_value": "0.14.0",
+      "accepted_by_v0_15_0_readers": [
+        "0.13.0",
+        "0.14.0"
+      ],
+      "restamp_required_only_when": "a store writes a capabilities block"
+    },
+    "verified_v0_14_1_behaviour": {
+      "verified_on": "2026-12-19",
+      "method": "Atlas skill 0.14.1 compile --dry-run against a disposable copy of a 0.13.0 contract",
+      "findings": [
+        "0.13.0 contract without capabilities: exit 0, no findings",
+        "0.13.0 contract plus a capabilities key: exit 2, critical schema_v2 (capabilities is an unevaluated property)",
+        "atlas_release 0.14.0: exit 2, critical stamp_shape"
+      ]
+    },
+    "readers_first_rule": "A store MUST NOT add a capabilities block or restamp to 0.14.0 until every reader and writer of that store runs Atlas >= 0.15.0. Master of Packages deploys v0.15.0 readers fleet-wide before Wave 0. A v0.15.0 reader MUST accept every valid 0.13.0 contract unchanged (AC01).",
+    "zero_breaking_changes_scope": "No existing 0.13.0 store needs to change to stay valid under v0.15.0. Forward compatibility of v0.14.1 readers with 0.14.0 contracts is explicitly NOT provided.",
+    "downgrade_rule": "A store MUST NOT disable a capability while it retains dependent content (raw envelopes, JDex registry, redirects) unless an explicit validated migration removes or converts that content."
+  },
+  "store_contract_additions": {
+    "capabilities": {
+      "type": "object",
+      "required": false,
+      "additional_properties": false,
+      "properties": {
+        "raw": {
+          "type": "object",
+          "additional_properties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "inline_max_bytes": {
+              "type": "integer",
+              "default": 262144,
+              "maximum": 262144,
+              "minimum": 1
+            },
+            "frontmatter_max_bytes": {
+              "type": "integer",
+              "default": 16384,
+              "maximum": 16384,
+              "minimum": 1
+            },
+            "approval_threshold_bytes": {
+              "type": "integer",
+              "default": 104857600,
+              "maximum": 104857600,
+              "minimum": 1
+            },
+            "security_domain": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{1,62}$",
+              "required_when_enabled": true,
+              "trust_note": "Informational for clients. The server enforces the security_domain (and store_key) from the trusted /etc/atlas-server/raw-admission-policy.json; a pushed edit here cannot change what is enforced."
+            },
+            "activated_at": {
+              "type": "string",
+              "format": "date",
+              "required_when_enabled": true
+            }
+          },
+          "stricter_only": "Store values MAY be lower than the defaults (stricter infrastructure policy). Values above the defaults are invalid."
+        },
+        "jdex": {
+          "type": "object",
+          "additional_properties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "profile": {
+              "type": "string",
+              "const": "0.1.1"
+            },
+            "registry": {
+              "type": "string",
+              "default": "00 System/00.00 JDex/jdex.md"
+            },
+            "inbox_stale_days": {
+              "type": "integer",
+              "default": 7,
+              "minimum": 1
+            },
+            "redirects": {
+              "type": "string",
+              "const": ".atlas/redirects.yaml"
+            },
+            "migrated_at": {
+              "type": "string",
+              "format": "date",
+              "required_when": "the store reached JDex through atlas jdex migrate"
+            },
+            "migration_receipt": {
+              "type": "string",
+              "pattern": "^\\.atlas/jdex-migration/[0-9A-HJKMNP-TV-Z]{26}\\.json$",
+              "required_when": "migrated_at is set"
+            }
+          }
+        }
+      }
+    }
+  },
+  "capabilities": {
+    "raw": {
+      "enabled": false,
+      "inline_max_bytes": 262144,
+      "frontmatter_max_bytes": 16384,
+      "approval_threshold_bytes": 104857600,
+      "activation_prerequisites": [
+        "King's Guard admission policy and signed receipts live for the store's security_domain",
+        "Warden SSH/LFS trusted-publisher upload guard active with a store-keyed allowlist in raw-admission-policy.json",
+        "Store entry (store_key, security_domain, raw enabled) present in /etc/atlas-server/raw-admission-policy.json",
+        "Warden pre-receive receipt verifier active on the store's bare repository",
+        "Store .gitattributes contains the two raw lines exactly (raw_primitive.gitattributes)",
+        "Coordinated Git and LFS backup covers the store"
+      ],
+      "independent_of_jdex": true
+    },
+    "jdex": {
+      "enabled": false,
+      "profile": "0.1.1",
+      "registry": "00 System/00.00 JDex/jdex.md",
+      "inbox_stale_days": 7,
+      "redirects": ".atlas/redirects.yaml",
+      "independent_of_raw": true
+    }
+  },
+  "capability_matrix": [
+    {
+      "raw": false,
+      "jdex": false,
+      "model": "free-layout SGM",
+      "technically_valid": true,
+      "managed_store_end_state": false
+    },
+    {
+      "raw": true,
+      "jdex": false,
+      "model": "free-layout SGM(R)",
+      "technically_valid": true,
+      "managed_store_end_state": false
+    },
+    {
+      "raw": false,
+      "jdex": true,
+      "model": "JDex-organised SGM",
+      "technically_valid": true,
+      "managed_store_end_state": true
+    },
+    {
+      "raw": true,
+      "jdex": true,
+      "model": "JDex-organised SGM(R)",
+      "technically_valid": true,
+      "managed_store_end_state": true
+    }
+  ],
+  "capability_vs_policy": "Format compatibility (capability_matrix.technically_valid) is decided by the contract. Fleet compliance (managed_store_end_state) is decided by managed_store_policy. A contract parser MUST NOT fail a store because JDex is absent; only the policy layer emits JDEX-* diagnostics.",
+  "raw_primitive": {
+    "type": "raw",
+    "type_is_authoritative": true,
+    "suffixes_are_discovery_handles": true,
+    "envelope_suffix": ".raw.md",
+    "payload_suffix": ".raw.blob",
+    "envelope_filename_pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]{0,79}-[0-9a-f]{8}\\.raw\\.md$",
+    "original_payload_filename": "<envelope stem>.raw.blob",
+    "extraction_payload_filename": "<envelope stem>.extracted.raw.blob",
+    "hash8_rule": "The 8 hex characters before .raw.md equal the first 8 hex digits of content_hash.",
+    "gitattributes": [
+      "*.raw.md   -filter -text",
+      "*.raw.blob filter=lfs diff=lfs merge=lfs -text"
+    ],
+    "storage": {
+      "raw_md": "always plain Git, never LFS, no end-of-line conversion",
+      "raw_blob": "always Git LFS (SSH transfer); the committed file is an LFS pointer"
+    },
+    "limits": {
+      "body_max_bytes": 262144,
+      "frontmatter_max_bytes": 16384,
+      "frontmatter_measure": "bytes from the first byte of the opening --- line through the newline that terminates the closing --- line",
+      "approval_threshold_bytes": 104857600,
+      "approval_rule": "Any admitted object larger than approval_threshold_bytes requires a pre-registered, unexpired entry in /etc/atlas-server/raw-quota-approvals.json and the receipt field large_object_approval.ref_id naming it (receipt-and-storage-contract.md sections 4.1, 5.2 check 13, 6)."
+    },
+    "encoding": {
+      "raw_md": "UTF-8 without BOM insertion or removal; bytes stored exactly as admitted",
+      "hash_format": "sha256:<64 lowercase hex>"
+    },
+    "representation": {
+      "enum": [
+        "verbatim",
+        "extracted",
+        "none"
+      ],
+      "rules": [
+        {
+          "input": "UTF-8 text <= inline_max_bytes",
+          "representation": "verbatim",
+          "body": "admitted bytes",
+          "payloads": []
+        },
+        {
+          "input": "UTF-8 text > inline_max_bytes",
+          "representation": "none",
+          "body": "empty",
+          "payloads": [
+            "original"
+          ]
+        },
+        {
+          "input": "binary with extraction <= inline_max_bytes",
+          "representation": "extracted",
+          "body": "extraction bytes",
+          "payloads": [
+            "original"
+          ]
+        },
+        {
+          "input": "binary with extraction > inline_max_bytes",
+          "representation": "none",
+          "body": "empty",
+          "payloads": [
+            "original",
+            "extraction"
+          ]
+        },
+        {
+          "input": "binary without extraction",
+          "representation": "none",
+          "body": "empty",
+          "payloads": [
+            "original"
+          ]
+        }
+      ],
+      "boundary_test": "262144-byte UTF-8 body is verbatim inline; 262145 bytes takes the representation none branch"
+    },
+    "envelope_frontmatter": {
+      "required": [
+        "type",
+        "title",
+        "origin",
+        "sensitivity",
+        "captured_at",
+        "representation",
+        "content_hash",
+        "content_bytes",
+        "redaction",
+        "admission"
+      ],
+      "conditional": {
+        "payload": "required when representation is extracted or none",
+        "extraction": "required when representation is extracted, or when an extraction payload exists",
+        "extraction.payload": "required when the extraction is stored as a .extracted.raw.blob",
+        "extraction.page_map": "required when any selector combines page and line ranges",
+        "supersedes": "required on a correction capture; lists the prior envelope path and its content_hash"
+      },
+      "optional": [
+        "source",
+        "description",
+        "tags"
+      ],
+      "fields": {
+        "origin": {
+          "enum": [
+            "internal",
+            "third-party",
+            "user",
+            "derived"
+          ]
+        },
+        "sensitivity": {
+          "enum": [
+            "public",
+            "internal",
+            "restricted"
+          ]
+        },
+        "captured_at": {
+          "format": "RFC 3339 UTC"
+        },
+        "content_hash": {
+          "covers": "admitted source bytes only, never the envelope"
+        },
+        "content_bytes": {
+          "type": "integer",
+          "equals": "byte length of the admitted source"
+        },
+        "redaction": {
+          "enum": [
+            "none",
+            "transformed"
+          ],
+          "rule": "transformed requires redaction_policy and MUST NOT be represented as an untouched original"
+        },
+        "redaction_policy": {
+          "required_when": "redaction is transformed",
+          "value": "King's Guard policy_version that produced the transformation"
+        },
+        "admission": {
+          "receipt_id": "26-char Crockford ULID of the signed admission receipt",
+          "security_domain": "admission domain; part of the deduplication key",
+          "policy_version": "King's Guard admission policy version"
+        },
+        "source": {
+          "uri": "MUST NOT contain credentials, tokens or signed query parameters",
+          "filename": "string",
+          "media_type": "IANA media type"
+        },
+        "payload": "relative path to the original .raw.blob in the same folder",
+        "extraction": {
+          "method": "string",
+          "version": "string",
+          "content_hash": "sha256 of the extraction bytes; independent of content_hash",
+          "extracted_at": "RFC 3339 UTC",
+          "payload": "relative path to the .extracted.raw.blob when the extraction is not inline",
+          "page_map": "list of {page, line_start, line_end}; 1-based inclusive; validated by compile"
+        }
+      }
+    },
+    "invariants": [
+      "Inline bodies begin immediately after the newline that terminates the closing frontmatter delimiter.",
+      "verbatim: sha256(body) == content_hash and len(body) == content_bytes.",
+      "extracted: sha256(body) == extraction.content_hash.",
+      "Original payload: LFS pointer oid == hex part of content_hash and pointer size == content_bytes.",
+      "Extraction payload: LFS pointer oid == hex part of extraction.content_hash.",
+      "No content normalisation after admission (no EOL, whitespace or Unicode normalisation).",
+      "Published raw envelope and payload bytes are immutable; corrections create a new capture with supersedes.",
+      "A rename that keeps the identical Git blob (archival relocation) is not a mutation.",
+      "Redaction precedes admission; rejected material is never stored.",
+      "Regular lifecycle operations never purge evidence; legal purge follows the audited King's Guard exception path.",
+      "Raw envelopes are never gists, schemas or index cues and never answer ordinary recall."
+    ],
+    "placement": {
+      "default": "co-located in the folder of the primary consuming memory",
+      "exception": "a dedicated JDex evidence ID when evidence is shared across IDs",
+      "forbidden": "a mandatory store-root raw/ folder"
+    },
+    "orphans": {
+      "orphan_raw": "warning RAW-ORPHAN when no memory derives from the capture and it is outside the declared staging area",
+      "staged_raw": "info RAW-STAGED inside the private ingestion workspace manifest; never published"
+    }
+  },
+  "deduplication": {
+    "key": "(store_key, security_domain, sha256(admitted source bytes))",
+    "cross_domain_merge": "forbidden",
+    "security_domain_rule": "one security domain per store, named after the owner slug; shared only by explicit King's Guard decision",
+    "repeat_acquisition": "appends provenance to the canonical capture's consumers; never mutates the capture"
+  },
+  "admission": {
+    "description": "Mirror of receipt-and-storage-contract.md ws1-r2 sections 4-9. The Markdown document carries rationale; on conflict this block wins.",
+    "receipt": {
+      "receipt_version": 1,
+      "schema_id": "atlas-admission-receipt-v1",
+      "path": ".atlas/receipts/YYYY/<receipt_id>.receipt.json",
+      "path_year": "UTC year of issued_at",
+      "max_bytes": 8192,
+      "required_fields": [
+        "receipt_version",
+        "receipt_id",
+        "store_key",
+        "security_domain",
+        "artifact_path",
+        "content_hash",
+        "byte_size",
+        "sensitivity",
+        "verdict",
+        "policy_version",
+        "scanner_id",
+        "ruleset_hash",
+        "issued_at",
+        "signer",
+        "signature"
+      ],
+      "conditional_fields": {
+        "transformation": "required when verdict is transformed",
+        "large_object_approval.ref_id": "required when any admitted object exceeds 104857600 bytes"
+      },
+      "verdict_enum": [
+        "approved",
+        "transformed"
+      ],
+      "deny_receipts": "never committed to any store; recorded only in King's Guard's local audit log",
+      "sensitivity_enum": [
+        "public",
+        "internal",
+        "restricted"
+      ],
+      "ruleset_hash_format": "sha256:<64 lowercase hex>",
+      "transformation": {
+        "fields": [
+          "policy",
+          "classes"
+        ],
+        "never_recorded": [
+          "counts",
+          "locations",
+          "values"
+        ],
+        "class_enum_v1": [
+          "pii-email",
+          "pii-phone",
+          "pii-address",
+          "pii-name",
+          "pii-id-number",
+          "financial-account",
+          "health",
+          "employer-confidential"
+        ],
+        "unknown_class": "ADM-RECEIPT-INVALID",
+        "secrets": "live secrets are always a non-waivable DENY and are never transformed"
+      },
+      "supersedes": "King's Guard's earlier receipt field names, path and namespace"
+    },
+    "signature": {
+      "scheme": "OpenSSH SSHSIG",
+      "algorithm": "ssh-ed25519",
+      "namespace": "atlas-admission-receipt-v1",
+      "principal": "kings-guard-admission",
+      "allowed_signers": "/etc/atlas-server/admission-allowed-signers",
+      "verify": "ssh-keygen -Y verify -f /etc/atlas-server/admission-allowed-signers -I kings-guard-admission -n atlas-admission-receipt-v1 -s <sig>",
+      "modes_v1": [
+        "embedded"
+      ],
+      "detached": "reserved for a future receipt_version; signature.mode detached or any *.receipt.json.sig sidecar is ADM-RECEIPT-INVALID",
+      "signed_bytes": "RFC 8785 JCS of the receipt without signature.value"
+    },
+    "trusted_server_files": {
+      "policy": "/etc/atlas-server/raw-admission-policy.json",
+      "allowed_signers": "/etc/atlas-server/admission-allowed-signers",
+      "quota_approvals": "/etc/atlas-server/raw-quota-approvals.json",
+      "missing_or_unparseable": "fail closed (ADM-INTERNAL)"
+    },
+    "policy_windows": {
+      "policy_version_format": "YYYY.N",
+      "accepted_list_entry_fields": [
+        "policy_version",
+        "not_before",
+        "not_after"
+      ],
+      "minimum_version": "max(server_min_policy_version, contract_min_policy_version)",
+      "stale_after_seconds": 604800,
+      "future_skew_max_seconds": 300,
+      "measured_against": "push time",
+      "applies_to": "newly pushed commits only; already-published history is never re-evaluated"
+    },
+    "security_domains": {
+      "per_store": "one, named after the owner slug",
+      "sharing": "only by explicit King's Guard decision",
+      "dedup_crosses_domains": false,
+      "trusted_source": "store_key and security_domain are read from raw-admission-policy.json; a pushed CONTRACT.json edit cannot alter either"
+    },
+    "large_object_approvals": {
+      "file": "/etc/atlas-server/raw-quota-approvals.json",
+      "keyed_by": "ref_id",
+      "entry_fields": [
+        "store_id",
+        "object_sha256",
+        "max_bytes",
+        "approved_by",
+        "approved_at",
+        "expires_at"
+      ],
+      "threshold_bytes": 104857600,
+      "check_13_matches": [
+        "store",
+        "object_sha256 (LFS OID)",
+        "max_bytes",
+        "expires_at"
+      ]
+    },
+    "pre_receive": {
+      "bounds": {
+        "max_new_commits": 1024,
+        "max_new_envelopes": 256,
+        "max_hashed_bytes": 67108864,
+        "wall_clock_seconds": 20,
+        "max_rss_bytes": 268435456
+      },
+      "on_bound_breach": "ADM-BUDGET-EXCEEDED",
+      "on_internal_error": "ADM-INTERNAL (fail closed, refs unchanged)",
+      "mode": "single mode, embedded signatures only",
+      "path_enumeration": "NUL-delimited (-z) Git plumbing; tracked .atlas/ files and paths with spaces accepted",
+      "codes": [
+        "ADM-ATTRIBUTES",
+        "ADM-RAW-DISABLED",
+        "ADM-RAW-MUTATION",
+        "ADM-FRONTMATTER-OVERSIZE",
+        "ADM-INLINE-OVERSIZE",
+        "ADM-RECEIPT-MISMATCH",
+        "ADM-NOT-LFS-POINTER",
+        "ADM-LFS-OBJECT-MISSING",
+        "ADM-LFS-SIZE",
+        "ADM-RECEIPT-MISSING",
+        "ADM-RECEIPT-INVALID",
+        "ADM-UNSIGNED",
+        "ADM-SIGNATURE-INVALID",
+        "ADM-SIGNER-UNTRUSTED",
+        "ADM-POLICY-UNKNOWN",
+        "ADM-POLICY-EXPIRED",
+        "ADM-RECEIPT-STALE",
+        "ADM-RECEIPT-FUTURE",
+        "ADM-VERDICT",
+        "ADM-REDACTION-UNDISCLOSED",
+        "ADM-OVER-THRESHOLD-UNAPPROVED",
+        "ADM-LOCKED",
+        "ADM-BUDGET-EXCEEDED",
+        "ADM-INTERNAL"
+      ]
+    },
+    "lfs_upload": {
+      "allowlist": "trusted-publisher allowlist keyed by canonical store_key in raw-admission-policy.json; default empty",
+      "identity": "sshd ExposeAuthInfo authenticated account plus key fingerprint",
+      "owner_or_writer_bypass": false,
+      "oid_verification": "SHA-256 of received bytes must equal the declared oid before the object is visible",
+      "max_object_bytes": 2147483648,
+      "approval_required_above_bytes": 104857600,
+      "max_bytes_per_session": 1073741824,
+      "store_quota": {
+        "soft_bytes": 5368709120,
+        "hard_bytes": 10737418240,
+        "counts": "reachable plus quarantined objects"
+      },
+      "confidential_local_only_raw": "not available in v0.15.0"
+    },
+    "gc": {
+      "invariants": 10,
+      "grace_days": 14,
+      "quarantine_days": 30,
+      "dry_run_manifest": true,
+      "abort_on_ref_change": true
+    },
+    "backup": {
+      "coordinated_git_and_lfs": true,
+      "retention": {
+        "daily": 30,
+        "monthly": 12
+      },
+      "restore_exercise": "quarterly into an isolated clean destination",
+      "pre_wave_1": [
+        "close the 30 Nov 2026 roster gaps",
+        "backup policy declared in infrastructure code via read-only cloud check plus IaC adoption PR under Sergio's apply gate"
+      ]
+    },
+    "migration_refs": {
+      "tags": {
+        "pattern": "refs/tags/atlas-migration/*",
+        "creators": [
+          "store owner",
+          "grand-maester"
+        ],
+        "immutable": true
+      },
+      "lock": {
+        "ref": "refs/atlas-lock/migration",
+        "blob_format": {
+          "holder": "identity slug",
+          "expires_at": "RFC 3339",
+          "reason": "string"
+        },
+        "max_ttl_hours": 24,
+        "holder_matched_against": "sshd-authenticated identity, never the Git committer",
+        "managers": [
+          "store owner",
+          "grand-maester"
+        ],
+        "reject_code": "ADM-LOCKED"
+      }
+    },
+    "alignment_ws1_r2": {
+      "open_items": 0,
+      "resolved": {
+        "KG-1": "confirmed",
+        "KG-2": "amended",
+        "KG-3": "amended",
+        "KG-4": "amended",
+        "KG-5": "amended",
+        "KG-6": "confirmed",
+        "Delta-1": "amended",
+        "Delta-2": "amended",
+        "Delta-3": "amended",
+        "WA-1": "confirmed",
+        "WA-2": "amended",
+        "WA-3": "confirmed",
+        "WA-4": "confirmed",
+        "WA-5": "confirmed",
+        "WA-6": "amended",
+        "WA-7": "confirmed"
+      },
+      "note": "WA-5 infrastructure prerequisite is tracked as a Wave-1 gate (lock.wave_1_gates), not a contract open item."
+    }
+  },
+  "provenance": {
+    "edge": "relates_to entry with kind derived_from on a memory page pointing at a .raw.md envelope",
+    "scope": "same store only in v0.15.0; a cross-store raw edge is invalid (SELECTOR-INVALID)",
+    "cardinality": {
+      "schema_to_gist": "1..N for populated coverage",
+      "gist_to_memory": "1..N same-folder parents",
+      "memory_to_raw": "0..N; cross-folder within the store permitted",
+      "raw_backlinks": "computed, never stored"
+    },
+    "edge_fields": {
+      "kind": {
+        "const": "derived_from"
+      },
+      "path": "store-relative or page-relative path to the .raw.md envelope",
+      "target_hash": "content_hash of the target envelope; MUST match",
+      "selector": {
+        "representation": {
+          "enum": [
+            "verbatim",
+            "extracted"
+          ],
+          "required_when": "any range is given"
+        },
+        "line_start": {
+          "type": "integer",
+          "minimum": 1,
+          "base": "1-based inclusive"
+        },
+        "line_end": {
+          "type": "integer",
+          "minimum": 1,
+          "constraint": "line_start <= line_end <= line count of the declared representation"
+        },
+        "page_start": {
+          "type": "integer",
+          "minimum": 1,
+          "base": "1-based inclusive physical page"
+        },
+        "page_end": {
+          "type": "integer",
+          "minimum": 1,
+          "constraint": "page_start <= page_end <= page count"
+        },
+        "heading": {
+          "type": "string",
+          "rule": "when present, MUST occur within the selected range"
+        },
+        "quote_hash": {
+          "format": "sha256:<64 lowercase hex>",
+          "rule": "tooling-computed by atlas evidence selector over the exact selected line bytes; never model-computed"
+        }
+      }
+    },
+    "rules": [
+      "Line ranges address the declared representation (inline body or extraction payload), never YAML frontmatter.",
+      "Combined page and line selectors require extraction.page_map and the line range MUST lie inside the page range.",
+      "Repeated edges to the same envelope represent disjoint selections; overlap is warning SELECTOR-OVERLAP.",
+      "An invalid selector is critical SELECTOR-INVALID; it never silently resolves to other evidence (F06).",
+      "Models MUST NOT be asked to compute byte offsets or hashes."
+    ],
+    "lossless_criterion": "Every retained admitted source is reconstructable byte-for-byte and verifiable against content_hash. Gists, schemas and memories remain deliberately lossy."
+  },
+  "eligibility": {
+    "producer": "atlas compile",
+    "manifest_location": "<project>/.atlas/indexes/eligibility/<atlas_id>/eligibility.json (derived, never committed)",
+    "binding": "manifest records store_revision (Git tree oid), contract_digest and policy_digest; a mismatch makes it stale",
+    "consumers": [
+      "fts5 (bm25 engine / atlas:ranked)",
+      "tgrep (atlas:tgrep)",
+      "scan (grep engine)",
+      "nanograph"
+    ],
+    "default_excludes": [
+      "type raw and every *.raw.md / *.raw.blob",
+      "the staging directory",
+      "every path under a JDex ID whose registry status is closed",
+      "every path under an XX.09 Archive/ folder",
+      "kva or status terminated, superseded or deprecated (existing --include-exits semantics)",
+      "log.md"
+    ],
+    "include_archived_adds": [
+      "closed JDex IDs",
+      "XX.09 Archive/ subtrees"
+    ],
+    "never_eligible": [
+      "raw envelopes and payloads",
+      "staging",
+      "private ingestion workspaces"
+    ],
+    "fail_closed": "If eligibility cannot be computed for the current revision, recall exits 2; it never searches unfiltered."
+  },
+  "jdex_overlay": {
+    "authority": "JDex v0.1.1 rules R1-R11 are consumed, never redefined",
+    "registry": "00 System/00.00 JDex/jdex.md owns systems, addresses, allocation, status, closure and archive triggers",
+    "root_index": "index.md owns semantic navigation and schema cues",
+    "local_index": "per-ID index.md covers same-folder schema and gist cues",
+    "identity": "path-first; no mandatory UUID registry in v0.15.0",
+    "placement": "consult the registry first; uncertain placement goes to the category .01 inbox (R9)",
+    "inbox_publication": "a .01 Inbox path is never a publishable mesh address; new cross-store links into .01 are rejected (LINK-INTO-INBOX)",
+    "legacy_units": "R6 legacy subtrees keep their internal structure and are marked legacy: true; never cosmetically renumbered",
+    "archival": {
+      "whole_id_closure": "registry status: closed with closed: YYYY-MM-DD; zero path churn; inherited cold state",
+      "partial_archival": "move aged memories and exclusive raw into XX.09 Archive/YYYY/, prefixed with the originating ID, with redirects, regenerated mixed gists and schema coverage",
+      "shared_raw": "stays at its canonical home while any active consumer remains",
+      "restoration": "validated inverse mapping with conflict checks (atlas mv --restore)",
+      "authority": "atlas-sleep proposes; execution requires steward approval (Q3-B)"
+    }
+  },
+  "redirects": {
+    "file": ".atlas/redirects.yaml",
+    "tracked_in_git": true,
+    "store_local": true,
+    "format": {
+      "version": {
+        "const": 1
+      },
+      "entries": {
+        "type": "list",
+        "item_required": [
+          "from",
+          "to",
+          "moved_at",
+          "reason"
+        ],
+        "item_optional": [
+          "migration_id",
+          "moved_by",
+          "restored_at"
+        ],
+        "from": "store-relative POSIX path, Unicode NFC, no leading ./, no .., no absolute path",
+        "to": "store-relative POSIX path in the same store",
+        "moved_at": "YYYY-MM-DD",
+        "reason": {
+          "enum": [
+            "archived",
+            "jdex-migration",
+            "renamed",
+            "restored",
+            "migration-rollback"
+          ]
+        },
+        "migration_id": "ULID of the jdex migration when reason is jdex-migration or migration-rollback",
+        "restored_at": "YYYY-MM-DD; set on the original entry when atlas mv --restore returns the same artifact to its historical address"
+      }
+    },
+    "invariants": [
+      "Append-only: from, moved_at and reason are immutable once committed.",
+      "The only permitted mutation is flattening: when a target moves again, earlier entries' to fields are rewritten in the same transaction so every from resolves in one hop.",
+      "Each from appears at most once among entries without restored_at.",
+      "A from address is reserved forever and MUST NOT be reused by a different artifact (REDIRECT-ADDRESS-REUSE).",
+      "No cycles (REDIRECT-CYCLE), no dangling to (REDIRECT-DANGLING), no store-root escape (REDIRECT-ESCAPE).",
+      "Resolution enforces destination visibility, eligibility and authorisation; a redirect never widens access (F09)."
+    ],
+    "resolution": "If the path exists live, return it. Otherwise follow the matching from entry. Resolvers MUST detect cycles and refuse chains longer than 8 hops (compile flattens to 1).",
+    "cross_store": "Remote stores resolve historical addresses through the target store's manifest; no simultaneous multi-store update is required."
+  },
+  "managed_store_policy": {
+    "authority": "grand-maester",
+    "source_of_truth": "fleet-inventory.yaml, published as fleet-policy.json in the Grand Maester Atlas",
+    "managed_definition": "A store is managed if and only if it is enrolled in the authoritative inventory with management_classification managed. Repository names are never used to infer status.",
+    "local_exemption": "forbidden; store-local configuration can make a store stricter, never exempt it",
+    "classifications": [
+      "managed",
+      "unmanaged",
+      "retired",
+      "archived"
+    ],
+    "confidentiality_boundaries": [
+      "standard",
+      "internal",
+      "epam",
+      "confidential_local_only"
+    ],
+    "compliance_states": [
+      "inventoried",
+      "planned",
+      "backed-up",
+      "migrated",
+      "validated",
+      "steward-approved",
+      "enforced"
+    ],
+    "policy_document": {
+      "fields_required": [
+        "policy_version",
+        "issued_at",
+        "issuer",
+        "namespaces",
+        "enforcement",
+        "new_store_rule",
+        "stores"
+      ],
+      "namespaces": "list of {prefix, complete}; complete true means an unlisted store under the prefix is JDEX-POLICY-UNKNOWN, never unmanaged",
+      "enforcement": {
+        "enforcement_at": "RFC 3339 instant; proposed 2027-06-01T00:00:00+02:00",
+        "status": {
+          "enum": [
+            "proposed",
+            "published"
+          ]
+        }
+      },
+      "new_store_rule": "a managed store provisioned on or after new_store_rule.effective_from requires JDex immediately (B18)",
+      "store_entry_required": [
+        "store_key",
+        "steward",
+        "management_classification",
+        "confidentiality_boundary",
+        "migration_wave",
+        "compliance_state"
+      ]
+    },
+    "binding_resolution_order": [
+      "--fleet-policy <file|atlas-uri>",
+      "ATLAS_FLEET_POLICY environment variable",
+      "host binding file $XDG_CONFIG_HOME/atlas/fleet-policy.binding.json (outside every store; installed by provisioning)",
+      "none: product default, no fleet policy applies"
+    ],
+    "cache": {
+      "location": "<project>/.atlas/policy/<issuer>/fleet-policy.json (derived, never committed)",
+      "max_age_days": 14,
+      "rule": "the last-known-good policy is used during outages up to max_age_days; beyond that the store is JDEX-POLICY-UNKNOWN"
+    },
+    "provisioning_profile": {
+      "description": "Applied to every newly provisioned managed store",
+      "atlas_release": "0.14.0",
+      "capabilities": {
+        "jdex": {
+          "enabled": true,
+          "profile": "0.1.1",
+          "registry": "00 System/00.00 JDex/jdex.md",
+          "inbox_stale_days": 7,
+          "redirects": ".atlas/redirects.yaml"
+        },
+        "raw": {
+          "enabled": false
+        }
+      }
+    },
+    "migration_evidence": "A store is treated as previously migrated when policy compliance_state is migrated or later, or the store carries capabilities.jdex.migrated_at, a .atlas/jdex-migration/<ULID>.json receipt, or redirect entries with reason jdex-migration."
+  },
+  "diagnostics": {
+    "finding_shape": {
+      "id": "<code>",
+      "code": "<code>",
+      "severity": "critical|warning|info",
+      "blocking": "boolean",
+      "path": "store-relative path or CONTRACT.json",
+      "msg": "string",
+      "store_key": "atlas_id"
+    },
+    "exit_code_mapping": {
+      "compile": {
+        "0": "no critical and no blocking warning",
+        "1": "blocking warning present",
+        "2": "critical present"
+      },
+      "note": "Unchanged from Atlas 0.14.1; new non-blocking warnings join NON_BLOCKING_WARNING_IDS."
+    },
+    "jdex_policy": [
+      {
+        "code": "JDEX-MIGRATION-PENDING",
+        "severity": "warning",
+        "blocking": false,
+        "ordinary_compile_exit": 0,
+        "fleet_compliance": "pending (not an error before enforcement_at)",
+        "condition": "managed store, jdex absent or disabled, no migration evidence, not a new store under new_store_rule, and now < enforcement_at"
+      },
+      {
+        "code": "JDEX-REQUIRED",
+        "severity": "critical",
+        "blocking": true,
+        "ordinary_compile_exit": 2,
+        "fleet_compliance": "error",
+        "condition": "managed store, jdex absent or disabled, and (now >= enforcement_at or the store is a new managed store under new_store_rule)"
+      },
+      {
+        "code": "JDEX-REGRESSION",
+        "severity": "critical",
+        "blocking": true,
+        "ordinary_compile_exit": 2,
+        "fleet_compliance": "error",
+        "condition": "migration evidence exists and jdex is absent or disabled; independent of enforcement_at and of policy availability"
+      },
+      {
+        "code": "JDEX-POLICY-UNKNOWN",
+        "severity": "warning in ordinary compile; critical in --fleet-compliance and atlas jdex compliance",
+        "blocking": "false in ordinary compile; true in fleet compliance",
+        "ordinary_compile_exit": 0,
+        "fleet_compliance": "error",
+        "condition": "a policy binding exists or the atlas_id lies under a complete namespace, but managed status cannot be established (policy unreadable, digest mismatch, cache older than max_age_days, store missing from a complete namespace, or contradictory entries)",
+        "never": "silently classify the store as unmanaged"
+      },
+      {
+        "code": "JDEX-LINK-UNRESOLVED",
+        "severity": "critical",
+        "blocking": true,
+        "scope": "migration blocker: atlas jdex migrate --apply/--publish, atlas mv, atlas compile --migration-check",
+        "ordinary_compile_exit": "not emitted; atlas_uri_unmounted keeps its 0.14.1 behaviour",
+        "migrate_exit": 3,
+        "condition": "a required inbound or outbound atlas:// reference to an affected path cannot be verified after the planned moves (consumer unavailable, target unresolvable, or redirect missing)"
+      }
+    ],
+    "jdex_rules": {
+      "code": "JDEX-RULE",
+      "mapping": "jdex checker codes JD001-JD020 surface with jd_code; JD errors are critical, JD warnings are non-blocking warnings",
+      "applies_when": "capabilities.jdex.enabled is true"
+    },
+    "raw": [
+      {
+        "code": "RAW-HASH-MISMATCH",
+        "severity": "critical",
+        "condition": "inline body, extraction or LFS pointer does not match the declared hash or size"
+      },
+      {
+        "code": "RAW-OVERSIZE",
+        "severity": "critical",
+        "condition": "body > inline_max_bytes"
+      },
+      {
+        "code": "RAW-FRONTMATTER-OVERSIZE",
+        "severity": "critical",
+        "condition": "frontmatter > frontmatter_max_bytes"
+      },
+      {
+        "code": "RAW-MUTATED",
+        "severity": "critical",
+        "condition": "a published envelope or payload blob changed or was deleted outside an approved identical-blob relocation"
+      },
+      {
+        "code": "RAW-PAYLOAD-MISSING",
+        "severity": "critical",
+        "condition": "declared payload absent, not an LFS pointer, or (with --verify-payloads) object missing or corrupt"
+      },
+      {
+        "code": "RAW-ATTRIBUTES",
+        "severity": "critical",
+        "condition": "git check-attr shows a .raw.md with a filter or text conversion, or a .raw.blob without filter=lfs"
+      },
+      {
+        "code": "RAW-RECEIPT-MISSING",
+        "severity": "critical",
+        "condition": "envelope admission.receipt_id has no matching receipt under .atlas/receipts/"
+      },
+      {
+        "code": "RAW-CAPABILITY-DISABLED",
+        "severity": "critical",
+        "condition": "raw content present while capabilities.raw.enabled is false"
+      },
+      {
+        "code": "RAW-SOURCE-CREDENTIAL",
+        "severity": "critical",
+        "condition": "source.uri carries userinfo, a token-like query parameter or a signed URL"
+      },
+      {
+        "code": "RAW-REDACTION-UNDISCLOSED",
+        "severity": "critical",
+        "condition": "receipt verdict transformed but envelope redaction is none (F14)"
+      },
+      {
+        "code": "RAW-ORPHAN",
+        "severity": "warning",
+        "blocking": false,
+        "condition": "no memory derives from a published capture"
+      },
+      {
+        "code": "RAW-STAGED",
+        "severity": "info",
+        "blocking": false,
+        "condition": "capture declared in a private ingestion workspace manifest; informational, never published"
+      },
+      {
+        "code": "SELECTOR-INVALID",
+        "severity": "critical",
+        "condition": "range out of bounds, inverted, wrong representation, target_hash mismatch, missing page_map for combined selectors, heading absent from range, quote_hash mismatch, or cross-store raw edge"
+      },
+      {
+        "code": "SELECTOR-OVERLAP",
+        "severity": "warning",
+        "blocking": false,
+        "condition": "repeated edges to one envelope overlap"
+      }
+    ],
+    "redirects": [
+      {
+        "code": "REDIRECT-CYCLE",
+        "severity": "critical"
+      },
+      {
+        "code": "REDIRECT-DANGLING",
+        "severity": "critical"
+      },
+      {
+        "code": "REDIRECT-ESCAPE",
+        "severity": "critical"
+      },
+      {
+        "code": "REDIRECT-ADDRESS-REUSE",
+        "severity": "critical"
+      },
+      {
+        "code": "REDIRECT-MALFORMED",
+        "severity": "critical"
+      },
+      {
+        "code": "REDIRECT-CHAIN",
+        "severity": "warning",
+        "blocking": false,
+        "condition": "an entry needs more than one hop (flatten on next move)"
+      },
+      {
+        "code": "LINK-INTO-INBOX",
+        "severity": "critical",
+        "condition": "an atlas:// reference from another store, or a redirect carrying inbound references, targets a .01 Inbox path"
+      }
+    ]
+  },
+  "reference_store_contract": {
+    "description": "Illustrative managed-store CONTRACT.json after Wave 0 for the Grand Maester Atlas: the 0.13.0 keys unchanged, restamped, plus the capabilities block from the provisioning profile.",
+    "schema_version": "2.0",
+    "atlas_id": "atlas.example.net/grand-maester/atlas",
+    "title": "Grand Maester Atlas",
+    "atlas_release": "0.14.0",
+    "unchanged_0_13_0_keys": [
+      "structure",
+      "compile",
+      "templates",
+      "types",
+      "query",
+      "memory",
+      "recall"
+    ],
+    "capabilities": {
+      "jdex": {
+        "enabled": true,
+        "profile": "0.1.1",
+        "registry": "00 System/00.00 JDex/jdex.md",
+        "inbox_stale_days": 7,
+        "redirects": ".atlas/redirects.yaml",
+        "migrated_at": "2027-02-26",
+        "migration_receipt": ".atlas/jdex-migration/<ULID>.json"
+      },
+      "raw": {
+        "enabled": false
+      }
+    }
+  }
+}

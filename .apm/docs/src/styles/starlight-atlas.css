@@ -1,0 +1,287 @@
+/*
+ * Starlight -> atlas-style mapping. Only var(--token) references from
+ * atlas-tokens.css (a verbatim copy of the atlas-style tokens) live here:
+ * no raw colours. Unlayered on purpose so these win over Starlight's
+ * cascade-layered defaults without extra specificity.
+ * Thesis: quiet void, clear signal. Accent marks links, focus and the
+ * active nav item only.
+ */
+
+:root,
+:root[data-theme='dark'],
+:root[data-theme='light'] {
+	--sl-color-accent-low: var(--color-accent-muted);
+	--sl-color-accent: var(--color-accent);
+	--sl-color-accent-high: var(--color-accent-hover);
+
+	--sl-color-white: var(--color-text);
+	--sl-color-gray-1: var(--color-text);
+	--sl-color-gray-2: var(--color-text);
+	--sl-color-gray-3: var(--color-text-muted);
+	--sl-color-gray-4: var(--color-border);
+	--sl-color-gray-5: var(--color-border);
+	--sl-color-gray-6: var(--color-surface-raised);
+	--sl-color-black: var(--color-bg);
+
+	--sl-color-text: var(--color-text);
+	--sl-color-text-accent: var(--color-accent);
+	--sl-color-text-invert: var(--color-bg);
+	--sl-color-bg: var(--color-bg);
+	--sl-color-bg-nav: var(--color-surface);
+	--sl-color-bg-sidebar: var(--color-surface);
+	--sl-color-bg-inline-code: var(--color-surface-raised);
+	--sl-color-bg-accent: var(--color-accent);
+	--sl-color-hairline-light: var(--color-border);
+	--sl-color-hairline: var(--color-border);
+	--sl-color-hairline-shade: var(--color-border);
+
+	--sl-font: var(--font-sans);
+	--sl-font-mono: var(--font-mono);
+
+	--sl-text-h1: var(--text-h1);
+	--sl-text-h2: var(--text-h2);
+	--sl-text-h3: var(--text-h3);
+	--sl-text-h4: var(--text-body);
+	--sl-text-h5: var(--text-body);
+	--sl-text-body: var(--text-body);
+	--sl-text-body-sm: var(--text-small);
+	--sl-text-code: var(--text-mono);
+	--sl-text-code-sm: var(--text-mono);
+	--sl-line-height: var(--leading-body);
+	--sl-line-height-headings: var(--leading-tight);
+
+	--sl-nav-height: var(--chrome-height);
+	--sl-nav-pad-y: var(--space-1);
+
+	--sl-shadow-sm: var(--shadow-sm);
+	--sl-shadow-md: var(--shadow-md);
+	--sl-shadow-lg: var(--shadow-lg);
+}
+
+/* gray-7 exists only in Starlight's light palette. */
+:root[data-theme='light'] {
+	--sl-color-gray-7: var(--color-surface);
+}
+
+/* Splash pages use the wide layout token for hero and card grids. */
+:root[data-theme]:not([data-has-sidebar]) {
+	--sl-content-width: var(--content-wide);
+}
+
+/* Asides: note -> info, tip -> success, caution and danger -> danger. */
+.starlight-aside--note {
+	--sl-color-asides-text-accent: var(--color-text);
+	--sl-color-asides-border: var(--color-info);
+	background-color: var(--color-info-muted);
+}
+
+.starlight-aside--tip {
+	--sl-color-asides-text-accent: var(--color-text);
+	--sl-color-asides-border: var(--color-success);
+	background-color: var(--color-success-muted);
+}
+
+.starlight-aside--caution,
+.starlight-aside--danger {
+	--sl-color-asides-text-accent: var(--color-text);
+	--sl-color-asides-border: var(--color-danger);
+	background-color: var(--color-danger-muted);
+}
+
+.starlight-aside--note .starlight-aside__icon {
+	color: var(--color-info);
+}
+
+.starlight-aside--tip .starlight-aside__icon {
+	color: var(--color-success);
+}
+
+.starlight-aside--caution .starlight-aside__icon,
+.starlight-aside--danger .starlight-aside__icon {
+	color: var(--color-danger);
+}
+
+.starlight-aside .starlight-aside__content a {
+	color: var(--color-accent);
+}
+
+:focus-visible {
+	outline-color: var(--color-focus-ring);
+}
+
+h1#_top,
+.hero h1 {
+	font-weight: var(--weight-bold);
+}
+
+.sl-markdown-content :is(h2, h3) {
+	line-height: var(--leading-snug);
+}
+
+/* Links read as accent; underline on hover for clarity in Read mode. */
+.sl-markdown-content a:not(:where(.not-content *)) {
+	color: var(--color-accent);
+	text-decoration-thickness: var(--border-width);
+	text-underline-offset: var(--space-1);
+}
+
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+	color: var(--color-accent-hover);
+}
+
+/* Header: the wordmark is text, not accent. */
+.site-title {
+	color: var(--color-text);
+	font-weight: var(--weight-semibold);
+}
+
+.social-icons a {
+	color: var(--color-text);
+}
+
+.social-icons a:hover,
+.social-icons a:focus-visible {
+	color: var(--color-accent);
+}
+
+/* Active sidebar item: accent text on the accent-muted selection fill. */
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover,
+.sidebar-content a[aria-current='page']:focus {
+	color: var(--color-accent);
+	background-color: var(--color-accent-muted);
+}
+
+.sidebar-content ul ul summary .large {
+	font-size: var(--text-body);
+}
+
+/* Inline code in light: the white chip needs an edge on the light canvas. */
+:root[data-theme='light'] .sl-markdown-content code:not(:where(.not-content *)) {
+	border: var(--border);
+	border-radius: var(--radius-sm);
+}
+
+/* Tables: quiet surfaces, borders, and readable wrapping. */
+.sl-markdown-content table {
+	font-size: var(--text-small);
+	line-height: var(--leading-small);
+	background-color: var(--color-surface);
+	border: var(--border);
+	border-collapse: collapse;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+	padding: var(--space-2) var(--space-3);
+	border: var(--border);
+}
+
+.sl-markdown-content th {
+	background-color: var(--color-surface-raised);
+}
+
+.sl-markdown-content tbody tr:nth-child(even) {
+	background-color: var(--color-surface-raised);
+}
+
+@media (min-width: 40rem) {
+	.sl-markdown-content table {
+		display: table;
+		width: 100%;
+		table-layout: auto;
+	}
+
+	.sl-markdown-content th,
+	.sl-markdown-content td {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+}
+
+/* Search matches get a soft selection fill; text stays in the text colour. */
+#starlight__search mark {
+	color: var(--color-text);
+	background-color: var(--color-accent-muted);
+}
+
+/* Cards: surface with a hairline border, no neon. */
+.card {
+	border: var(--border);
+	border-radius: var(--radius-lg);
+	background-color: var(--color-surface);
+	box-shadow: var(--shadow-sm);
+}
+
+.hero > img {
+	width: calc(var(--space-8) * 2);
+}
+
+/* ---- Atlas components ---- */
+
+.atlas-layers {
+	display: grid;
+	gap: var(--space-2);
+	margin-block: var(--space-5);
+}
+
+.atlas-layer {
+	display: grid;
+	grid-template-columns: minmax(0, calc(var(--space-8) * 2)) minmax(0, 1fr);
+	gap: var(--space-4);
+	align-items: baseline;
+	padding: var(--space-3) var(--space-4);
+	border: var(--border);
+	border-radius: var(--radius-md);
+	background-color: var(--color-surface);
+}
+
+.atlas-layer__name {
+	font-family: var(--font-mono);
+	font-size: var(--text-mono);
+	font-weight: var(--weight-semibold);
+	color: var(--color-text);
+}
+
+.atlas-layer__body {
+	color: var(--color-text);
+	font-size: var(--text-small);
+	line-height: var(--leading-small);
+}
+
+.atlas-layer__body small {
+	display: block;
+	color: var(--color-text-muted);
+	font-size: var(--text-small);
+}
+
+.atlas-layer--signal {
+	border-color: var(--color-accent);
+	background-color: var(--color-accent-muted);
+}
+
+.atlas-layers__axis {
+	display: flex;
+	justify-content: space-between;
+	gap: var(--space-4);
+	color: var(--color-text-muted);
+	font-size: var(--text-small);
+}
+
+.atlas-badge {
+	display: inline-block;
+	padding: 0 var(--space-2);
+	border: var(--border);
+	border-radius: var(--radius-pill);
+	font-size: var(--text-small);
+	font-weight: var(--weight-medium);
+	color: var(--color-text);
+	background-color: var(--color-surface-raised);
+}
+
+@media (max-width: 40rem) {
+	.atlas-layer {
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--space-1);
+	}
+}

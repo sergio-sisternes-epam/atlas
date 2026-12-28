@@ -399,6 +399,11 @@ def main() -> int:
         nlegacy = gstore / ".atlas-index" / "nanograph"
         nlegacy.mkdir(parents=True)
         shutil.move(str(new_base / gen), str(nlegacy / gen))
+        # Neighbours needs the full graph, not recall's eligible subset.
+        code, p, out = ncli("graph", "neighbours", "work/hub.md", "--driver", "nanograph")
+        graph_gen = json.loads((new_base / "current.json").read_text(encoding="utf-8"))["generation"]
+        check("nano-graph-seed", code == 0 and p.get("driver_used") == "nanograph" and graph_gen != gen, out)
+        shutil.move(str(new_base / graph_gen), str(nlegacy / graph_gen))
         shutil.rmtree(gstore / ".atlas")
         nbefore = tree_snapshot(nlegacy)
         inits = len([e for e in read_log(log) if e["argv"][:1] == ["init"]])

@@ -16,6 +16,9 @@ from ..core import index_location
 from ..core.ignore_guard import ensure_index_ignored, ensure_indexes_ignored
 from ..core.recall_index import IndexError_, publish_generation
 from ..core.engine_preference import refresh_preferred
+from ..core.capabilities import NON_BLOCKING_CODES
+from ..core import compile_v015, eligibility, markdown_links
+from ..core.fleet_policy import PolicyError, parse_now
 from ..core.schema import (
     by_type_map,
     compute_stamp_shape,
@@ -45,7 +48,7 @@ NON_BLOCKING_WARNING_IDS = {
     # A failed ignore guard is reported, never fatal: the index is still built.
     "atlas_indexes_ignore_failed",
     "atlas_index_ignore_failed",
-}
+} | set(NON_BLOCKING_CODES)
 
 # Memory layers (frame / gist / page, original shipped 0.13.0-beta;
 # frame / gist / memory, 0.13.0-beta.2; schema / gist / memory, beta.3) are
@@ -206,27 +209,37 @@ def _ignores_in(text: str) -> set[str]:
     return {m.group(1).lower() for m in IGNORE_RE.finditer(text)}
 
 
+def _inline_destinations(text: str) -> list[str]:
+    return [
+        markdown_links.decode_reference_destination(destination)
+        for _, _, destination in markdown_links.inline_destinations(text)
+    ]
+
+
 def _check_internal_links(root: Path, path: Path, body: str) -> list[dict]:
     issues: list[dict] = []
     parent = path.parent
-    for m in MD_LINK.finditer(body):
-        target = m.group(2).strip()
-        if target.startswith(("http://", "https://", "mailto:", "atlas://", "#")):
+    targets = _inline_destinations(body)
+    targets.extend(
+        markdown_links.decode_reference_destination(destination)
+        for _, _, destination in markdown_links.reference_destinations(body)
+    )
+    for destination in targets:
+        if destination.startswith(("http://", "https://", "mailto:", "atlas://")):
             continue
-        # strip optional title
-        target = target.split()[0].strip("\"'")
-        cand = (parent / target).resolve()
-        if not cand.exists():
-            # try as root-relative
-            cand2 = (root / target.lstrip("/")).resolve()
-            if not cand2.exists():
-                issues.append(
-                    {
-                        "id": "internal_links",
-                        "path": rel(root, path),
-                        "msg": f"broken link: {target}",
-                    }
-                )
+        target, _ = markdown_links.split_local_destination(destination)
+        if not target:
+            continue
+        invalid = "\0" in target
+        if not invalid and (
+            (parent / target).resolve().exists() or (root / target.lstrip("/")).resolve().exists()
+        ):
+            continue
+        issues.append({
+            "id": "internal_links",
+            "path": rel(root, path),
+            "msg": f"broken link: {destination if invalid else target}",
+        })
     return issues
 
 
@@ -248,7 +261,7 @@ def _folders_needing_index(root: Path, staging_dir: str) -> list[Path]:
         leaves = [
             f
             for f in d.iterdir()
-            if f.is_file() and f.suffix == ".md" and f.name not in RESERVED
+            if f.is_file() and f.suffix == ".md" and f.name not in RESERVED and not f.name.endswith(".raw.md")
         ]
         if leaves and not (d / "index.md").is_file():
             need.append(d)
@@ -286,6 +299,11 @@ def _check_relates_to(root: Path, path: Path, meta: dict) -> list[dict]:
             continue
         if target.startswith(("http://", "https://", "atlas://")):
             continue
+        if str(item.get("kind") or item.get("role") or "").strip() == "derived_from" and target.endswith(".raw.md"):
+            from ..core.provenance import raw_edges
+
+            if raw_edges(root, rel(root, path), {"relates_to": [item]})[0].resolved is not None:
+                continue
         cand = (root / target).resolve()
         if not cand.exists():
             issues.append(
@@ -515,14 +533,39 @@ def _finding_in_focus(
     return True
 
 
+def _raw_evidence_page(root: Path, path: Path, version: str, captures) -> bool:
+    """True when ``path`` is raw evidence or an alias of it. Reads at most a bounded header.
+
+    A symlink or hard link to an envelope or payload is evidence by name or
+    inode; a ``type: raw`` header is evidence under any name. A header that
+    cannot be classified is not read further.
+    """
+    from ..core.frontmatter import is_raw_type, read_header
+    from ..core.paths import raw_alias
+
+    try:
+        if not path.is_file() or raw_alias(root, path, captures):
+            return True
+        return is_raw_type(read_header(path, version))
+    except (FrontmatterError, OSError, RuntimeError, UnicodeError, ValueError):
+        return True
+
+
 def _unknown_atlas_uri_warnings(root: Path) -> list[dict]:
+    from ..core.paths import store_raw_captures
+
     issues: list[dict] = []
     try:
         ids = known_ids(find_project_root(root))
     except MeshFileError:
         ids = set()
     seen: set[str] = set()
+    schema, _ = load_schema(root)
+    version = schema_version(schema) if schema else "1.0"
+    captures = store_raw_captures(root)
     for path in root.rglob("*.md"):
+        if path.name.endswith(".raw.md") or _raw_evidence_page(root, path, version, captures):
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
@@ -925,10 +968,7 @@ def _schema_folder_findings(root: Path, schema: dict | None, staging_name: str) 
             index_body = index_path.read_text(encoding="utf-8")
         except OSError:
             index_body = ""
-        index_targets = [
-            match.group(2).strip().split()[0].strip("\"'")
-            for match in MD_LINK.finditer(index_body)
-        ]
+        index_targets = _inline_destinations(index_body)
         index_targets.extend(match.group(1).strip() for match in WIKILINK.finditer(index_body))
         for target in index_targets:
             if target.startswith(("http://", "https://", "atlas://", "#")):
@@ -1058,8 +1098,7 @@ def _schema_cue_findings(root: Path, schema: dict | None, staging_name: str) -> 
     for index in indexes:
         for number, line in _visible_cue_items(index.read_text(encoding="utf-8", errors="replace")):
             targets = [
-                m.group(2).strip().split()[0].strip("\"'")
-                for m in MD_LINK.finditer(line) if m.group(2).strip()
+                target for target in _inline_destinations(line) if target.strip()
             ]
             targets.extend(m.group(1).strip() for m in WIKILINK.finditer(line))
             for target in targets:
@@ -1087,8 +1126,22 @@ def run(
     type_name: str | None = None,
     path_prefix: str | None = None,
     dry_run: bool = False,
+    *,
+    verify_payloads: bool = False,
+    fleet_policy: str | None = None,
+    fleet_compliance: bool = False,
+    migration_check: bool = False,
+    now: str | None = None,
 ) -> int:
     r = store_root(root)
+    try:
+        now_dt = parse_now(now)
+    except PolicyError as e:
+        if as_json:
+            print(json.dumps({"root": str(r), "ok": False, "error": str(e)}, indent=2))
+        else:
+            print(f"atlas validate — FAIL: {e}")
+        return 2
     critical: list[dict] = []
     warnings: list[dict] = []
     info: list[dict] = []
@@ -1101,11 +1154,13 @@ def run(
     schema, schema_err = load_schema(r)
     contract_name = contract_filename(r) or "SCHEMA.json"
     stamp_shape: str | None = None
+    raw_contract: dict | None = None
     if schema_err:
         critical.append({"id": "schema_present", "path": contract_name, "msg": schema_err})
         schema = None
     else:
         assert schema is not None
+        raw_contract = schema
         stamp_shape, stamp_err = compute_stamp_shape(contract_name, schema)
         if stamp_err:
             critical.append({"id": "stamp_shape", "path": contract_name, "msg": stamp_err})
@@ -1342,6 +1397,35 @@ def run(
             {"id": "index_md_present", "path": "index.md", "msg": "root index.md missing"}
         )
 
+    # Contract 0.14.0 checks: capabilities, raw, selectors, redirects, JDex, fleet policy.
+    v015 = compile_v015.run(
+        r,
+        schema,
+        raw_contract,
+        contract_name,
+        verify_payloads=verify_payloads,
+        fleet_policy_src=fleet_policy,
+        fleet_compliance=fleet_compliance,
+        migration_check=migration_check,
+        now=now_dt,
+        write_cache=not dry_run and now is None,
+        schema_v2_validated=bool(raw_contract is not None and schema_version(raw_contract) == "2.0"),
+    )
+    critical.extend(v015.critical)
+    warnings.extend(v015.warnings)
+    info.extend(v015.info)
+
+    eligibility_info = None
+    if not dry_run and not critical:
+        try:
+            eligibility.guard_publication(r)
+            eligibility_info = compile_v015.write_eligibility(r, schema, v015.extras.get("_policy_digest"))
+        except Exception as e:
+            critical.append({
+                "id": "recall_index", "path": ".atlas/indexes/eligibility",
+                "msg": f"failed to publish eligibility manifest: {e}",
+            })
+
     index_info = None
     if not focused and not critical and recall_enabled(schema):
         if dry_run:
@@ -1392,6 +1476,11 @@ def run(
         "recall_index": index_info,
         "dry_run": dry_run,
         "memory_rung": memory_rung,
+        "capabilities": v015.extras.get("capabilities"),
+        "policy": v015.extras.get("policy"),
+        "jdex": v015.extras.get("jdex"),
+        "raw": v015.extras.get("raw"),
+        "eligibility": eligibility_info,
     }
 
     if as_json:

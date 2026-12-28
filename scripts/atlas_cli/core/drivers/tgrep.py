@@ -6,17 +6,22 @@ allow-listed, credential-free environment from ``subprocess_env``.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from .scan import tokenise
 from .subprocess_env import external_driver_env
-from .. import index_location
-from ..paths import mesh_symlink, note_skipped_symlink
+from .. import index_location, index_publish
+from ..frontmatter import is_raw_type
+from ..paths import join_under, mesh_symlink, note_skipped_symlink
 from ..ignore_guard import ensure_indexes_ignored
 from ..index_location import IndexLocationError
 from ..projection import ProjectedPage, SKIP_TOP
@@ -132,14 +137,6 @@ def _detect_serve(store: Path, dest: Path) -> None:
             raise TgrepError(SERVE_DETECTED)
 
 
-def _excludes(schema: dict[str, Any] | None) -> list[str]:
-    skip = set(SKIP_TOP) | {staging_dir_name(schema), ".git"}
-    args: list[str] = []
-    for name in sorted(skip):
-        args.extend(["--exclude", name])
-    return args
-
-
 def _load_digest(dest: Path) -> str | None:
     meta = dest / DIGEST_NAME
     if mesh_symlink(meta):
@@ -170,7 +167,7 @@ def ensure_index(
     store: Path,
     digest: str,
     *,
-    schema: dict[str, Any] | None = None,
+    corpus: Path | None = None,
     binary: Path | None = None,
     runner: Runner | None = None,
     warnings: list[dict[str, Any]] | None = None,
@@ -182,6 +179,8 @@ def ensure_index(
     except IndexLocationError as e:
         raise TgrepError(f"tgrep_index_escape: {e}") from e
     _detect_serve(store, dest)
+    if corpus is None or corpus.resolve() == store.resolve():
+        raise TgrepError("tgrep requires a restricted corpus")
     legacy = legacy_index_dir(store)
     choice = index_location.choose_source(
         _new_state(dest, digest),
@@ -206,9 +205,9 @@ def ensure_index(
         index_location.reject_symlink_escape(base, dest)
     except IndexLocationError as e:
         raise TgrepError(f"tgrep_index_escape: {e}") from e
-    args = ["index", str(store), "--index-path", str(dest), "--hidden", "--no-ignore", *_excludes(schema)]
+    args = ["index", str(corpus), "--index-path", str(dest), "--hidden", "--no-ignore"]
     try:
-        proc = (runner or run_argv)(resolved, args, cwd=store, timeout=INDEX_TIMEOUT_SEC)
+        proc = (runner or run_argv)(resolved, args, cwd=corpus, timeout=INDEX_TIMEOUT_SEC)
     except subprocess.TimeoutExpired as e:
         raise TgrepError(TIMEOUT) from e
     if proc.returncode != 0:
@@ -271,6 +270,47 @@ def _meta(store: Path, dest: Path, rebuilt: bool, binary: Path) -> dict[str, Any
     return meta
 
 
+def _discard_stale_corpus(corpus: Path) -> None:
+    """Remove a private corpus an interrupted query left behind. A symlink is unlinked, never followed."""
+    try:
+        info = os.lstat(corpus)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(corpus)
+    else:
+        corpus.unlink()
+
+
+@contextmanager
+def _candidate_tree(store: Path, dest: Path, pages: dict[str, ProjectedPage]) -> Iterator[Path]:
+    """Keep tgrep's source path stable for reuse and private to one search."""
+    work = dest.with_name(f".{dest.name}-query")
+    index_location.reject_symlink_escape(index_location.indexes_base(store), work)
+    lock = index_publish.BuildLock(work)
+    if not lock.try_acquire():
+        raise TgrepError("tgrep index busy")
+    try:
+        corpus = work / "pages"
+        # Only the lock holder reaches here, so leftovers belong to a dead query.
+        _discard_stale_corpus(corpus)
+        corpus.mkdir(mode=0o700)
+        try:
+            for name, page in pages.items():
+                path = join_under(corpus, name)
+                if path is None:
+                    raise TgrepError("invalid tgrep candidate path")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{page.title}\n{page.description}\n{page.body}", encoding="utf-8")
+            yield corpus
+        finally:
+            shutil.rmtree(corpus)
+    finally:
+        lock.release()
+        with suppress(OSError):
+            work.rmdir()
+
+
 def search(
     store: Path,
     pages: list[ProjectedPage],
@@ -286,37 +326,42 @@ def search(
     resolved = binary if binary is not None else (finder or find_binary)()
     if resolved is None:
         raise TgrepError(MISSING)
+    tokens = tokenise(query)
+    skip = SKIP_TOP | {"staging", staging_dir_name(schema)}
+    admitted = {
+        p.path: p for p in pages
+        if p.role != "log" and not is_raw_type(p.meta) and not p.path.endswith((".raw.md", ".raw.blob"))
+        and not skip.intersection(Path(p.path).parts[:-1])
+    }
+    dest = index_dir(store)
+    if not tokens or not admitted:
+        return [], _meta(store, dest, False, resolved)
+    # The pinned tgrep walks directories. Give both subprocesses a private
+    # projection, never the checkout. Reuse an index only for this exact set.
+    key = json.dumps(["eligible-v1", digest, sorted(admitted)])
+    digest = hashlib.sha256(key.encode()).hexdigest()
     guard_warnings: list[dict[str, Any]] = []
-    dest, rebuilt = ensure_index(
-        store, digest, schema=schema, binary=resolved, runner=runner, warnings=guard_warnings
-    )
+    try:
+        with _candidate_tree(store, dest, admitted) as corpus:
+            dest, rebuilt = ensure_index(
+                store, digest, corpus=corpus, binary=resolved, runner=runner, warnings=guard_warnings
+            )
+            pattern = "|".join(re.escape(t) for t in tokens)
+            args = [
+                "search", "--json", "-i", "--hidden", "--no-ignore",
+                "--index-path", str(dest), "--", pattern, str(corpus),
+            ]
+            proc = (runner or run_argv)(resolved, args, cwd=corpus, timeout=SEARCH_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as e:
+        raise TgrepError(TIMEOUT) from e
+    except (OSError, IndexLocationError) as e:
+        raise TgrepError(f"tgrep restricted corpus unavailable: {e}") from e
     meta = _meta(store, dest, rebuilt, resolved)
     if guard_warnings:
         meta["index_warnings"] = guard_warnings
-    tokens = tokenise(query)
-    if not tokens:
-        return [], meta
-    pattern = "|".join(re.escape(t) for t in tokens)
-    admitted = {p.path for p in pages if p.role != "log"}
-    args = [
-        "search",
-        "--json",
-        "-i",
-        "--hidden",
-        "--no-ignore",
-        "--index-path",
-        str(dest),
-        "--",
-        pattern,
-        str(store),
-    ]
-    try:
-        proc = (runner or run_argv)(resolved, args, cwd=store, timeout=SEARCH_TIMEOUT_SEC)
-    except subprocess.TimeoutExpired as e:
-        raise TgrepError(TIMEOUT) from e
     if proc.returncode not in (0, 1):
         raise TgrepError(f"tgrep_search_failed: {(proc.stderr or proc.stdout or '')[:240]}")
-    hits = _parse_hits(proc.stdout or "", store, admitted)
+    hits = _parse_hits(proc.stdout or "", corpus, set(admitted))
     if limit:
         hits = hits[:limit]
     return hits, meta

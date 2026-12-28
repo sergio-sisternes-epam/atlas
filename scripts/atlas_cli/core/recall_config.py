@@ -110,11 +110,13 @@ def _registry():
     recall = Resource.from_contents(_load_schema_doc("recall-v1.schema.json"))
     contrib = Resource.from_contents(_load_schema_doc("contribution-v1.schema.json"))
     store = Resource.from_contents(_load_schema_doc("store-v2.schema.json"))
+    capabilities = Resource.from_contents(_load_schema_doc("capabilities-v1.schema.json"))
     return (
         Registry()
         .with_resource("https://atlas.local/schemas/recall-v1", recall)
         .with_resource("https://atlas.local/schemas/contribution-v1", contrib)
         .with_resource("https://atlas.local/schemas/store-v2", store)
+        .with_resource("https://atlas.local/schemas/capabilities-v1", capabilities)
     )
 
 

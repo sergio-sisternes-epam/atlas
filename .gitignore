@@ -13,3 +13,7 @@ apm_modules/
 .github/agents/
 .github/instructions/
 .github/copilot-instructions.md
+# Astro docs site build artefacts (.apm/docs has its own .gitignore too).
+/.apm/docs/node_modules/
+/.apm/docs/dist/
+/.apm/docs/.astro/

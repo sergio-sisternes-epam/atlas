@@ -43,7 +43,7 @@ ATLAS = ROOT / "scripts" / "atlas.py"
 TEST_CLI = ROOT / "scripts" / "testing" / "atlas_test_cli.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from atlas_cli.core import index_location, meshfile, recall_index  # noqa: E402
+from atlas_cli.core import index_location, meshfile, projection, recall_index  # noqa: E402
 from atlas_cli.core.drivers import tgrep  # noqa: E402
 from atlas_cli.core.recall_config import fts5_available  # noqa: E402
 from test_drivers import make_store as make_graph_store  # noqa: E402
@@ -267,6 +267,9 @@ def main() -> int:
             store.mkdir()
             (store / "SCHEMA.json").write_text("{}\n", encoding="utf-8")
             (store / "note.md").write_text("# Note\n\nhub text\n", encoding="utf-8")
+            corpus = tmp / "restricted"
+            corpus.mkdir()
+            shutil.copyfile(store / "note.md", corpus / "note.md")
             digest = "a" * 64
             index_location.clear_cache()
             dest = tgrep.index_dir(store)
@@ -294,7 +297,7 @@ def main() -> int:
 
             tgrep._load_digest = spy
             try:
-                got, rebuilt = tgrep.ensure_index(store, digest, binary=Path("/fake/tgrep"), runner=runner)
+                got, rebuilt = tgrep.ensure_index(store, digest, corpus=corpus, binary=Path("/fake/tgrep"), runner=runner)
                 check("tgrep-stale-rebuilds-new", got == dest and rebuilt is True, f"{got} {rebuilt}")
                 check("tgrep-stale-ran-index", [a[0] for a in calls] == ["index"], str(calls))
                 check("tgrep-stale-new-digest", read_json(dest / tgrep.DIGEST_NAME).get("corpus_digest") == digest)
@@ -305,7 +308,8 @@ def main() -> int:
                 write_json(dest / tgrep.DIGEST_NAME, {"corpus_digest": "c" * 64, "complete": True})
                 reads.clear()
                 calls.clear()
-                _, meta = tgrep.search(store, [], "hub", 5, digest, binary=Path("/fake/tgrep"), runner=runner)
+                pages = projection.project_store(store, {})["pages"]
+                _, meta = tgrep.search(store, pages, "hub", 5, digest, binary=Path("/fake/tgrep"), runner=runner)
                 check(
                     "tgrep-search-stale-rebuilds",
                     meta.get("rebuilt") is True and "legacy_warning" not in meta and legacy not in reads,
@@ -316,13 +320,13 @@ def main() -> int:
                 # Fresh new location: reused, no build, no legacy read.
                 reads.clear()
                 calls.clear()
-                got, rebuilt = tgrep.ensure_index(store, digest, binary=Path("/fake/tgrep"), runner=runner)
+                got, rebuilt = tgrep.ensure_index(store, original(dest), corpus=corpus, binary=Path("/fake/tgrep"), runner=runner)
                 check("tgrep-fresh-new-reused", got == dest and rebuilt is False and not calls and legacy not in reads)
 
                 # Control: no new-location index at all, so the fresh legacy one is read.
                 shutil.rmtree(dest)
                 calls.clear()
-                got, rebuilt = tgrep.ensure_index(store, digest, binary=Path("/fake/tgrep"), runner=runner)
+                got, rebuilt = tgrep.ensure_index(store, digest, corpus=corpus, binary=Path("/fake/tgrep"), runner=runner)
                 check("tgrep-missing-uses-legacy", got == legacy and rebuilt is False and not calls, f"{got} {calls}")
                 check("tgrep-missing-legacy-untouched", tree_snapshot(legacy) == legacy_before)
             finally:

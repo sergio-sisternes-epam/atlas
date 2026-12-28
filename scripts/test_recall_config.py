@@ -147,7 +147,7 @@ class RecallConfigTests(unittest.TestCase):
         store = tmp / "store"
         store.mkdir()
         (store / "SCHEMA.json").write_text("{}\n", encoding="utf-8")
-        page = SimpleNamespace(path="decisions/alpha.md", role="page")
+        page = SimpleNamespace(path="decisions/alpha.md", role="page", title="Ranking", description="", body="Ranking contract", meta={})
         calls: list[list[str]] = []
 
         def runner(binary, args, *, cwd, timeout):

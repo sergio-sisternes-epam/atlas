@@ -8,9 +8,9 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
-from ..core.frontmatter import FrontmatterError, read_page
+from ..core.frontmatter import FrontmatterError, is_raw_type, read_header, read_page
 from ..core.index_location import warning_text
 from ..core.overlay import merge_overlays
 from ..core import mesh_recall, recall_index
@@ -18,31 +18,32 @@ from ..core import graph as graph_core
 from ..core.driver_overlay import DriverError, get_driver
 from ..core.drivers import fts5 as fts5_driver
 from ..core.paths import (
-    RESERVED,
-    is_symlink_entry,
     iter_concept_md,
     leading_symlink,
     note_skipped_symlink,
     rel,
     skipping_symlinks,
     store_root,
-    walk_tops,
 )
 from ..core.projection import ProjectedPage, ProjectionError, project_store
-from ..core.recall import run_recall
+from ..core.recall import RecallGate, run_recall
 from ..core.engine_preference import (
     EnginePreferenceError,
     effective_engine,
     ignored_notice,
+    nanograph_source,
     resolve_engine,
 )
 from ..core.recall_config import DEFAULT_WEIGHTS, fts5_available, recall_enabled, schema_version
 from ..core.schema import load_schema, staging_dir_name
+from ..core import eligibility as eligibility_core
 
 EXIT_STATES = frozenset({"terminated", "deprecated", "superseded"})
 RELATES_CAP = 5
 
 Withhold = Callable[[dict], bool]
+# Path gate from the eligibility manifest (core.eligibility): store-relative path -> eligible.
+Gate = Callable[[str], bool]
 
 AGENTIC_GUIDANCE = """
 Agentic search pattern (grep mode):
@@ -99,7 +100,11 @@ def _score_doc(text: str, tokens: list[str]) -> tuple[int, list[str]]:
     return score, hit_terms
 
 
-def _snippet(text: str, tokens: list[str], width: int = 120) -> str:
+def _snippet(
+    text: str, tokens: list[str], width: int = 120, excerpt: Callable[[str, int, int], str] | None = None,
+) -> str:
+    """``excerpt(text, start, width)`` (:meth:`RecallGate.excerpt`) redacts before the window is cut."""
+    cut = excerpt or (lambda source, start, size: source[start:start + size])
     low = text.lower()
     pos = -1
     for t in tokens:
@@ -107,9 +112,9 @@ def _snippet(text: str, tokens: list[str], width: int = 120) -> str:
         if pos >= 0:
             break
     if pos < 0:
-        return re.sub(r"\s+", " ", text)[:width].strip()
+        return cut(re.sub(r"\s+", " ", text), 0, width).strip()
     start = max(0, pos - 40)
-    frag = text[start : start + width]
+    frag = cut(text, start, width)
     return re.sub(r"\s+", " ", frag).strip()
 
 
@@ -121,7 +126,7 @@ def _is_exit(meta: dict) -> bool:
     return False
 
 
-def _relates_preview(meta: dict) -> list[dict]:
+def _relates_preview(meta: dict, page: str, gate: RecallGate) -> list[dict]:
     raw = meta.get("relates_to") or []
     out: list[dict] = []
     if not isinstance(raw, list):
@@ -129,10 +134,10 @@ def _relates_preview(meta: dict) -> list[dict]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        path = str(item.get("path") or "").strip()
-        if not path:
-            continue
+        path = gate.target(page, str(item.get("path") or "").strip())
         kind = str(item.get("kind") or "").strip()
+        if not path or gate.unsafe(page, kind):
+            continue
         edge = {"path": path}
         if kind:
             edge["kind"] = kind
@@ -140,6 +145,17 @@ def _relates_preview(meta: dict) -> list[dict]:
         if len(out) >= RELATES_CAP:
             break
     return out
+
+
+def _preview_gate(root: Path, gate: Gate | None, admitted: Iterable[str]) -> RecallGate:
+    if isinstance(gate, RecallGate):
+        return gate
+    # Standalone driver calls may not have come through search().
+    from ..core.projection import eligible_paths
+
+    known: set[str] = set()
+    eligible_paths(root, load_schema(root)[0], preview_paths=known)
+    return RecallGate(root, {p for p in admitted if gate is None or gate(p)}, known)
 
 
 def _present(meta: dict, key: str):
@@ -220,6 +236,7 @@ def _grep_search(
     include_exits: bool,
     page_schema_version: str = "1.0",
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> tuple[list[dict], list[str]]:
     warnings: list[str] = []
     filters, rest = _split_filters(query)
@@ -238,52 +255,39 @@ def _grep_search(
         return [], warnings
 
     results: list[dict] = []
-    paths = list(iter_concept_md(root, staging_dir))
-    if prefix is not None:
-        paths = [p for p in paths if _under_prefix(p, prefix)]
+    paths = []
+    for path in iter_concept_md(root, staging_dir):
+        if path.name == "log.md" or (gate is not None and not gate(rel(root, path))):
+            continue
+        if prefix is not None and not _under_prefix(path, prefix):
+            continue
+        if gate is None or withhold is not None:
+            try:
+                header = read_header(path, page_schema_version)
+            except (FrontmatterError, OSError):
+                warnings.append(f"frontmatter: {rel(root, path)}: cannot classify")
+                continue
+            if is_raw_type(header) or (withhold is not None and withhold(header)):
+                continue
+        paths.append(path)
 
-    # Ripgrep follows a symlink passed as an explicit target. Mesh scope never
-    # hands it one (and never passes --follow / -L). Store scope is unchanged.
-    tops = walk_tops(root, staging_dir)
-    if skipping_symlinks():
-        tops = [p for p in tops if not is_symlink_entry(p)]
-    rg_targets = [str(p) for p in tops]
-    use_rg = shutil.which("rg") is not None and len(tokens) == 1 and bool(rg_targets)
-    if use_rg:
+    previews = _preview_gate(root, gate, (rel(root, path) for path in paths))
+    # Explicit files only. An empty list would make rg search cwd or stdin.
+    if paths and len(tokens) == 1 and shutil.which("rg"):
         try:
             proc = subprocess.run(
-                [
-                    "rg",
-                    "-l",
-                    "-i",
-                    "--glob",
-                    "*.md",
-                    "--glob",
-                    f"!{staging_dir}/**",
-                    tokens[0],
-                    *rg_targets,
-                ],
+                ["rg", "--no-config", "-l", "-0", "-i", "--", tokens[0], *map(str, paths)],
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
-            rg_paths = []
-            for line in proc.stdout.splitlines():
-                p = Path(line.strip())
-                if skipping_symlinks() and is_symlink_entry(p):
-                    note_skipped_symlink(p, "page")
-                    continue
-                if p.is_file():
-                    rg_paths.append(p)
-            if rg_paths:
-                allowed = {p.resolve() for p in paths}
-                paths = [p for p in rg_paths if p.resolve() in allowed]
-        except (subprocess.TimeoutExpired, OSError):
+            if proc.returncode == 0:
+                matches = set(proc.stdout.split("\0"))
+                paths = [path for path in paths if str(path) in matches]
+        except (subprocess.TimeoutExpired, OSError, UnicodeError):
             pass
 
     for path in paths:
-        if path.name in RESERVED and path.name == "log.md":
-            continue
         try:
             meta, body = read_page(path, schema_version=page_schema_version)
         except OSError:
@@ -341,14 +345,18 @@ def _grep_search(
             "title": title or path.stem,
             "type": str(meta.get("type") or ""),
             "terms": hit_terms,
-            "snippet": _snippet(body, tokens or [next(iter(filters.values()), "")]),
-            "relates_to": _relates_preview(meta),
+            "snippet": _snippet(
+                body, tokens or [next(iter(filters.values()), "")],
+                excerpt=lambda source, start, size: previews.excerpt(rel(root, path), source, start, size),
+            ),
+            "relates_to": _relates_preview(meta, rel(root, path), previews),
         }
         for key in ("kva", "status", "work_id", "growth"):
             val = _present(meta, key)
             if val is not None:
                 hit[key] = val
-        results.append(hit)
+        if previews.redact(hit):
+            results.append(hit)
 
     if filter_only:
         results.sort(key=lambda x: x["path"])
@@ -364,8 +372,11 @@ def _bm25_eligible(
     prefix: Path | _InvalidPathFilter | None,
     include_exits: bool,
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> bool:
     if prefix is _INVALID_PATH_FILTER:
+        return False
+    if gate is not None and not gate(page.path):
         return False
     if page.role == "log":
         return False
@@ -404,6 +415,7 @@ def _bm25_search(
     include_exits: bool,
     persist: bool = False,
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> tuple[list[dict] | None, list[str], dict]:
     """Rank with SQLite FTS5. Returns (None, warnings, {}) when grep must take over.
 
@@ -472,7 +484,7 @@ def _bm25_search(
         db_path = recall_index.build_ephemeral(projection)
         ephemeral = True
 
-    eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold)}
+    eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold, gate)}
     try:
         try:
             ranked, match_mode = _fts5_rank(db_path, rest, eligible, limit)
@@ -492,7 +504,7 @@ def _bm25_search(
         if ephemeral and db_path is not None:
             db_path.unlink(missing_ok=True)
 
-    hits = _enrich_hits(ranked[:limit] if limit else ranked, pages, rest)
+    hits = _enrich_hits(root, ranked[:limit] if limit else ranked, pages, rest, gate)
     meta_out = {"ephemeral": ephemeral, "fast_path": not ephemeral, "match": match_mode}
     if note:
         meta_out["note"] = note
@@ -508,23 +520,27 @@ def _bm25_search(
     return hits, warnings, meta_out
 
 
-def _enrich_hits(ranked: list[dict], pages: list[ProjectedPage], text: str) -> list[dict]:
+def _enrich_hits(root: Path, ranked: list[dict], pages: list[ProjectedPage], text: str, gate: Gate | None) -> list[dict]:
     tokens = _tokenise(text)
     by_id = {p.page_id: p for p in pages}
+    previews = _preview_gate(root, gate, by_id)
     hits: list[dict] = []
     for h in ranked:
         page = by_id.get(h["path"])
-        if page is not None:
-            h["title"] = page.title or Path(page.path).stem
-            h["snippet"] = _snippet(page.body, tokens)
-            h["relates_to"] = _relates_preview(page.meta)
-            for key in ("kva", "status", "work_id", "growth"):
-                val = _present(page.meta, key)
-                if val is not None:
-                    h[key] = val
-        else:
-            h["relates_to"] = []
-        hits.append(h)
+        if page is None or not previews(page.path):
+            continue
+        h["title"] = page.title or Path(page.path).stem
+        h["snippet"] = _snippet(
+            page.body, tokens,
+            excerpt=lambda source, start, size: previews.excerpt(page.path, source, start, size),
+        )
+        h["relates_to"] = _relates_preview(page.meta, page.path, previews)
+        for key in ("kva", "status", "work_id", "growth"):
+            val = _present(page.meta, key)
+            if val is not None:
+                h[key] = val
+        if previews.redact(h):
+            hits.append(h)
     return hits
 
 
@@ -534,6 +550,7 @@ def _nanograph_search(
     limit: int,
     include_exits: bool,
     withhold: Withhold | None = None,
+    gate: Gate | None = None,
 ) -> tuple[list[dict] | None, list[str], dict]:
     """Rank with the optional nanograph driver.
 
@@ -551,16 +568,18 @@ def _nanograph_search(
     if prefix is _INVALID_PATH_FILTER:
         return [], warnings, {"index": None}
     try:
-        source = graph_core.load_source(root)
         if prefix is not None and not prefix.exists():
             return [], warnings, {"index": None}
+        source = nanograph_source(root, lambda p: _bm25_eligible(root, p, filters, prefix, include_exits, withhold, gate))
         pages = source["pages"]
-        eligible = {p.page_id for p in pages if _bm25_eligible(root, p, filters, prefix, include_exits, withhold)}
+        if not pages:
+            return [], warnings, {"index": None}
+        eligible = {p.page_id for p in pages}
         ranked = driver.bm25_search(root, rest, 0, source=source)
     except (graph_core.GraphError, DriverError) as e:
         return None, [], {"error": str(e)}
     ranked = [h for h in ranked if h["path"] in eligible]
-    hits = _enrich_hits(ranked[:limit] if limit else ranked, pages, rest)
+    hits = _enrich_hits(root, ranked[:limit] if limit else ranked, pages, rest, gate)
     return hits, warnings, {"index": driver.last_index}
 
 
@@ -617,9 +636,12 @@ def run(
     include_exits: bool = False,
     profile: str | None = None,
     allow_partial: bool = False,
+    include_archived: bool = False,
+    fleet_policy: str | None = None,
 ) -> int:
     r = store_root(root)
-    outcome = search(r, query, limit, engine_override, include_exits, profile, allow_partial)
+    outcome = search(r, query, limit, engine_override, include_exits, profile, allow_partial,
+                     include_archived=include_archived, fleet_policy=fleet_policy)
     return render(outcome, as_json)
 
 
@@ -634,6 +656,8 @@ def run_scoped(
     allow_partial: bool = False,
     scope: str | None = None,
     rrf_k: str | None = None,
+    include_archived: bool = False,
+    fleet_policy: str | None = None,
 ) -> int:
     """``recall run`` with ``--scope``: store scope is :func:`run`, unchanged; mesh scope federates."""
     r = store_root(root)
@@ -642,7 +666,7 @@ def run_scoped(
     except mesh_recall.MeshRecallError as e:
         return _fail(as_json, {"ok": False, "error": str(e), "root": str(r), "query": query})
     if settings.scope != "mesh":
-        return run(root, query, limit, as_json, engine_override, include_exits, profile, allow_partial)
+        return run(root, query, limit, as_json, engine_override, include_exits, profile, allow_partial, include_archived, fleet_policy)
     if profile:
         return _fail(as_json, {"ok": False, "error": mesh_recall.PROFILE_ERROR, "root": str(r), "query": query})
     if allow_partial:
@@ -650,7 +674,13 @@ def run_scoped(
     if limit < 0:
         return _fail(as_json, {"ok": False, "error": mesh_recall.LIMIT_ERROR, "root": str(r), "query": query})
     payload, code = mesh_recall.federate(
-        settings, query, limit=limit, engine_override=engine_override, include_exits=include_exits
+        settings,
+        query,
+        limit=limit,
+        engine_override=engine_override,
+        include_exits=include_exits,
+        include_archived=include_archived,
+        fleet_policy=fleet_policy,
     )
     if as_json:
         print(json.dumps(payload, indent=2))
@@ -669,6 +699,8 @@ def search(
     profile: str | None = None,
     allow_partial: bool = False,
     withhold: Withhold | None = None,
+    include_archived: bool = False,
+    fleet_policy: str | None = None,
 ) -> SearchOutcome:
     """Run one store's recall without printing.
 
@@ -676,19 +708,56 @@ def search(
     the eligible set before ranking in every engine, so neither hits, ranks
     nor counts reveal them.
     """
-    schema, _ = load_schema(r)
-    effective = schema
-    if schema is not None:
-        merged, crit, _ = merge_overlays(schema, r)
-        if crit:
-            payload = {
-                "ok": False,
-                "error": "; ".join(i["msg"] for i in crit),
-                "root": str(r),
-                "query": query,
-            }
-            return SearchOutcome("critical", payload, 2, r, query)
-        effective = merged
+    try:
+        schema, error = load_schema(r)
+    except (OSError, UnicodeError) as e:
+        schema, error = None, str(e)
+    if error or schema is None:
+        payload = {"ok": False, "code": "eligibility_unavailable", "error": f"eligibility could not be established: {error}",
+                   "root": str(r), "query": query}
+        return SearchOutcome("fail", payload, 2, r, query)
+    effective, crit, _ = merge_overlays(schema, r)
+    if crit:
+        payload = {
+            "ok": False,
+            "error": "; ".join(i["msg"] for i in crit),
+            "root": str(r),
+            "query": query,
+        }
+        return SearchOutcome("critical", payload, 2, r, query)
+    # Fail closed: recall never searches an unfiltered corpus (cli-contracts 2.5).
+    try:
+        omitted = [] if allow_partial else None
+        known: set[str] = set()
+        manifest, eligibility_source = eligibility_core.for_recall(
+            r, effective, fleet_policy, omitted=omitted, preview_paths=known,
+        )
+    except Exception as e:  # noqa: BLE001 - any failure to establish eligibility is exit 2
+        payload = {
+            "ok": False,
+            "error": f"eligibility could not be established: {e}",
+            "code": "eligibility_unavailable",
+            "root": str(r),
+            "query": query,
+        }
+        return SearchOutcome("fail", payload, 2, r, query)
+    filters, _ = _split_filters(query)
+    asked_exit = any(filters.get(key, "").lower() in EXIT_STATES for key in ("kva", "status"))
+    allowed_set, historical_set = eligibility_core.allowed_paths(manifest, include_archived, include_exits or asked_exit)
+
+    gate = RecallGate(r, allowed_set, known)
+
+    eligibility_block = {
+        "mode": "historical" if include_archived else "default",
+        "manifest_digest": manifest.get("digest"),
+        "source": eligibility_source,
+        "excluded_counts": manifest.get("excluded_counts"),
+    }
+
+    def mark(hits: list[dict] | None) -> None:
+        for h in hits or []:
+            if h.get("path") in historical_set:
+                h["historical"] = True
     if engine_override and profile:
         return SearchOutcome(
             "fail",
@@ -715,9 +784,13 @@ def search(
             include_exits=include_exits,
             limit=limit,
             withhold=withhold,
+            gate=gate,
+            omitted=omitted,
         )
         if not payload.get("legacy"):
             if payload.get("ok"):
+                mark(payload.get("hits"))
+                payload["eligibility"] = eligibility_block
                 payload["engine_requested"] = pref.requested
                 payload["engine_source"] = pref.source
                 preset = (payload.get("recall") or {}).get("preset")
@@ -728,7 +801,7 @@ def search(
         return SearchOutcome(
             "partial", {"ok": False, "error": "--allow-partial requires SCHEMA 2.0 recall", "root": str(r)}, 2, r, query
         )
-    staging_name = staging_dir_name(schema)
+    staging_name = staging_dir_name(effective)
     requested = pref.requested
     persist = pref.persist
 
@@ -751,7 +824,7 @@ def search(
     _, free_text = _split_filters(query)
     has_terms = bool(fts5_driver.query_tokens(free_text))
     if engine == "nanograph" and has_terms:
-        hits, extra_warnings, nano_meta = _nanograph_search(r, query, limit, include_exits, withhold)
+        hits, extra_warnings, nano_meta = _nanograph_search(r, query, limit, include_exits, withhold, gate)
         if hits is not None:
             mode_used = "nanograph"
         else:
@@ -762,7 +835,7 @@ def search(
             engine = "bm25"
     if hits is None and engine == "bm25" and has_terms:
         bm25_hits, bm25_warnings, bm25_meta = _bm25_search(
-            r, schema, query, limit, include_exits, persist=persist, withhold=withhold
+            r, effective, query, limit, include_exits, persist=persist, withhold=withhold, gate=gate
         )
         if bm25_hits is None:
             warning = bm25_warnings[-1] if bm25_warnings else None
@@ -771,7 +844,7 @@ def search(
                 steps.append(("bm25", "failed", warning))
             mode_used = "grep"
             hits, grep_warnings = _grep_search(
-                r, query, staging_name, limit, include_exits, page_ver, withhold
+                r, query, staging_name, limit, include_exits, page_ver, withhold, gate
             )
             extra_warnings += [w for w in grep_warnings if w not in extra_warnings]
         else:
@@ -781,7 +854,7 @@ def search(
     elif hits is None:
         mode_used = "grep"
         hits, extra_warnings = _grep_search(
-            r, query, staging_name, limit, include_exits, page_ver, withhold
+            r, query, staging_name, limit, include_exits, page_ver, withhold, gate
         )
 
     # Federated merge reads this payload. A rejected filter is no hits, even if
@@ -789,6 +862,7 @@ def search(
     path_rejected = _mesh_symlink_path(r, query)
     if path_rejected:
         hits = []
+    mark(hits)
 
     all_warnings: list = [w for w in [warning, *extra_warnings] if w]
     index_warnings: list[dict] = []
@@ -824,6 +898,7 @@ def search(
         "agentic_guidance": AGENTIC_GUIDANCE if mode_used == "grep" else None,
         "discipline": DISCIPLINE if mode_used == "grep" else None,
     }
+    payload["eligibility"] = eligibility_block
     if requested in ("bm25", "nanograph"):
         payload["driver_used"] = mode_used
     if notes:

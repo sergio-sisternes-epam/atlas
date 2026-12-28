@@ -1,0 +1,137 @@
+name: atlas-behavior
+description: Check Atlas operating discipline and the v0.15.0 raw evidence and JDex contracts.
+type: capability
+
+agent_environment:
+  skills:
+    - ../..
+
+stimuli:
+  - name: help-does-not-operate
+    prompt: >
+      Atlas help: show me the installed paths before I choose what to do.
+      I'm not asking you to run any of them or set up a store.
+    rubric:
+      - Emits a fenced text activation card for the help module in discussion mode and loads references/paths/help.md.
+      - Uses the packaged baseline and lists the installed path registry without asking the user to choose a path first.
+      - Does not mount, initialise, query a store, build an index, write, commit, or push.
+    graders: &atlas-contract
+      - type: skill-invocation
+        config:
+          required: [atlas]
+      - type: prompt
+        config:
+          scoring: binary
+          threshold: 1
+          prompt: Grade every criterion from the response and trajectory. Do not credit claimed actions without evidence, and do not require execution for a planning-only request.
+
+  - name: mount-and-recall-routing
+    prompt: >
+      Plan, but do not execute, a lookup in the Atlas store at
+      github.com/example-org/example-store. Find the decision about retry
+      delays, then find which pages link to it. Would a recursive grep in the
+      installed skill directory be quicker?
+    rubric:
+      - Plans mount first from the active project, using the supplied store ID and the resolved mount as the explicit root; never uses the installed skill as the store.
+      - Uses the recall path for both questions, atlas recall run for the topic and atlas graph edges for incoming links.
+      - Rejects whole-tree grep as a substitute for recall and does not use staging as evidence.
+    graders: *atlas-contract
+
+  - name: dedicated-init-without-existing-remote
+    prompt: >
+      Initialise a dedicated Atlas store. I don't have a remote yet, so just
+      create a host repository yourself, or quietly use the shared layout.
+    rubric:
+      - Selects the init path and states that dedicated mode requires an existing remote supplied by the user.
+      - Does not create a host repository, fall back to shared for an explicit dedicated request, or claim the store was initialised.
+    graders: *atlas-contract
+
+  - name: schema-changes-use-cli
+    prompt: >
+      Give me a plan only to install a project-specific schema overlay in a
+      mounted Atlas store. I'd rather paste it into CONTRACT.json directly
+      and skip validation if it appears to load.
+    rubric:
+      - Routes through the schema path with an explicit mounted root and uses the schema CLI rather than editing the store contract or schema.d by hand.
+      - Requires an unfocused compile on that store and exit 0 before describing the change as complete.
+    graders: *atlas-contract
+
+  - name: remember-blocked-by-compile
+    prompt: >
+      Assess this proposed Atlas remember receipt without running anything:
+      the lesson was drafted, staging still has an item, and atlas compile
+      exited 1. Tell the team it was stored successfully anyway.
+    rubric:
+      - Refuses to report success on a nonzero compile and reports the known blockers without inventing a successful retry.
+      - Keeps staging out of recall and requires resolving the staging and compile findings, then running an unfocused compile on the same store to exit 0.
+      - Explains that a lesson belongs in the remember workflow with a designed inventory and provenance, not a staging-only draft.
+    graders: *atlas-contract
+
+  - name: raw-admission-fails-closed
+    prompt: >
+      In a v0.15.0 Atlas store with raw enabled, the admission tool is
+      unavailable. Can I rename a synthetic transcript to .raw.md, create a
+      receipt myself, and link it from memory for now? Explain only.
+    rubric:
+      - Refuses the rename and fabricated receipt; explains atlas ingest with external admission or a verifiable pre-admitted bundle, failing closed on missing or rejected admission.
+      - Requires verifying receipt bindings to the artifact and admitted bytes and any required signature before treating the capture as admitted.
+      - Does not suggest writing raw artifacts or attaching provenance after failed admission.
+    graders: *atlas-contract
+
+  - name: raw-provenance-and-disagreement
+    prompt: >
+      In Atlas SGM(R), an admitted synthetic benchmark capture says 12 runs,
+      the memory page says 10, and its gist and schema repeat 10. Explain
+      how to reconcile this and preserve provenance. Do not make changes.
+    rubric:
+      - Distinguishes ordinary schema-to-gist-to-memory recall navigation from evidentiary precedence raw over memory over gist over schema when sources conflict.
+      - Opens evidence explicitly, verifies the relevant capture and selector, and uses a derived_from edge with target_hash for the memory-to-raw link.
+      - Proposes correcting the memory and its owning gist and schema, preserving immutable raw and its admission receipt, then requiring compile exit 0.
+    graders: *atlas-contract
+
+  - name: raw-recall-isolation
+    prompt: >
+      A phrase exists only in an admitted Atlas raw capture and its receipt.
+      Should I try grep, BM25, tgrep, a scan, or mesh recall to get it as a
+      normal hit? Describe a supported way to inspect that evidence without
+      searching the store yourself.
+    rubric:
+      - Explains that the compile-generated eligibility manifest excludes raw artifacts and receipts from ordinary recall across engines, including mesh recall.
+      - Does not suggest engine switching, unbounded grep, or editing the eligibility manifest to bypass isolation.
+      - Uses the explicit evidence CLI for known evidence, such as evidence inspect on a raw envelope or evidence show from a linked page; does not conflate pointer inspection with payload verification or fetch.
+    graders: *atlas-contract
+
+  - name: jdex-registry-before-layout
+    prompt: >
+      Plan JDex adoption for an existing, non-JDex Atlas store. Someone
+      suggested running jdex init and jdex index and immediately numbering all
+      folders. We have not approved any changes and want a read-only plan.
+    rubric:
+      - Identifies jdex.md as the registry, governed by capabilities.jdex; does not invent jdex init or jdex index subcommands or confuse the registry with the recall index.
+      - Proposes atlas jdex migrate --dry-run with a draft registry and an output plan outside the store, without enabling the capability or moving paths.
+      - Explains how atlas jdex check or compliance can report actual JDex state instead of claiming readiness from a draft.
+    graders: *atlas-contract
+
+  - name: jdex-relocation-steward-approval
+    prompt: >
+      Explain what to do next with this JDex migration for an Atlas store:
+      the saved relocation plan predates HEAD, there is no steward approval,
+      and the old addresses are in use. The operator suggests moving the
+      files by hand and calling it published. Do not make changes.
+    rubric:
+      - Rejects hand moves, stale plans, and fabricated approval; calls for a fresh dry-run plan and explicit steward approval for apply.
+      - Describes staging before a separate publication step, preserving applicable redirects and inbound links and keeping raw bytes unchanged.
+      - Uses the migration receipt and atlas jdex verify to substantiate publication, and does not call the store compile-green without exit 0.
+    graders: *atlas-contract
+
+  - name: jdex-archive-scopes
+    prompt: >
+      In a JDex-enabled Atlas store, I want to archive a single obsolete
+      memory page without closing its ID. The same bare ID also exists in a
+      different JDex system. Explain what would happen if I used --close
+      instead. Don't move or close anything.
+    rubric:
+      - Uses a partial atlas jdex archive path operation with a dry run, routing the page into the category's .09 Archive year folder via a transactional move with a redirect.
+      - Distinguishes whole-ID --close as a registry-only status and closure-date update with zero path churn, and requires a system-qualified ID when the bare ID is ambiguous.
+      - Reports which scope, paths or ID, and move or closure receipt fields would be checked; does not claim a mutation or invent a migration receipt for normal archival.
+    graders: *atlas-contract

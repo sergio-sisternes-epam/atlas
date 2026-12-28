@@ -1,0 +1,58 @@
+---
+import Select from '@astrojs/starlight/components/Select.astro';
+import manifest from '../../public/versions.json';
+import { SITE_ROOT, resolveDocsEnv } from '../lib/versioning.mjs';
+
+const docs = resolveDocsEnv(process.env);
+// An older snapshot may not appear in its own (tag-time) manifest; always list it.
+const entries = manifest.some((entry) => entry.version === docs.version)
+	? manifest
+	: [...manifest, { label: docs.version, version: docs.version, path: docs.base, latest: false }];
+const options = entries.map((entry) => ({
+	label: entry.label,
+	value: entry.path,
+	selected: entry.version === docs.version,
+}));
+---
+
+<atlas-version-switcher data-manifest={`${SITE_ROOT}versions.json`} data-current={docs.version}>
+	<Select label="Documentation version" icon="information" options={options} width="7.5em" />
+</atlas-version-switcher>
+
+<script>
+	type Entry = { label: string; version: string; path: string };
+
+	class AtlasVersionSwitcher extends HTMLElement {
+		connectedCallback() {
+			const select = this.querySelector('select');
+			if (!select) return;
+			select.addEventListener('change', () => {
+				if (select.value) window.location.assign(select.value);
+			});
+			// The latest build's manifest is authoritative, so older snapshots learn about newer releases.
+			const url = this.dataset.manifest;
+			const current = this.dataset.current;
+			if (!url) return;
+			fetch(url)
+				.then((res) => (res.ok ? res.json() : null))
+				.then((entries: Entry[] | null) => {
+					if (!Array.isArray(entries) || entries.length === 0) return;
+					const known = entries.some((e) => e.version === current);
+					if (!known) return;
+					select.replaceChildren(
+						...entries.map((e) => new Option(e.label, e.path, false, e.version === current)),
+					);
+				})
+				.catch(() => {});
+		}
+	}
+
+	customElements.define('atlas-version-switcher', AtlasVersionSwitcher);
+</script>
+
+<style>
+	atlas-version-switcher {
+		display: flex;
+		align-items: center;
+	}
+</style>

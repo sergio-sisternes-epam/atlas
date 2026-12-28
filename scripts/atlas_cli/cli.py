@@ -18,6 +18,10 @@ from .commands import recall as cmd_recall
 from .commands import index as cmd_index
 from .commands import graph as cmd_graph
 from .commands import storecmd as cmd_store
+from .commands import ingest as cmd_ingest
+from .commands import evidence as cmd_evidence
+from .commands import mv as cmd_mv
+from .commands import jdex_cmd as cmd_jdex
 
 
 @click.group(
@@ -40,15 +44,42 @@ def main() -> None:
     is_flag=True,
     help="report findings only; never write mesh.json or publish the recall index",
 )
+@click.option(
+    "--verify-payloads",
+    is_flag=True,
+    help="stream every referenced LFS object and inline body and verify SHA-256 and size (default: pointers only, no downloads)",
+)
+@click.option("--fleet-policy", "fleet_policy", default=None, help="fleet policy source (file or atlas:// URI); overrides ATLAS_FLEET_POLICY and the host binding")
+@click.option("--fleet-compliance", is_flag=True, help="fleet reporting mode: JDEX-POLICY-UNKNOWN is critical")
+@click.option("--migration-check", is_flag=True, help="verify cross-store references after moves (JDEX-LINK-UNRESOLVED)")
+@click.option("--now", "now", default=None, help="deterministic clock (RFC 3339) for enforcement and inbox-age decisions")
 def validate_cmd(
     root: str | None,
     as_json: bool,
     type_name: str | None,
     path_prefix: str | None,
     dry_run: bool,
+    verify_payloads: bool,
+    fleet_policy: str | None,
+    fleet_compliance: bool,
+    migration_check: bool,
+    now: str | None,
 ) -> None:
     """Hard gate: SCHEMA contract, staging empty, OKF type, links, page contract."""
-    raise SystemExit(cmd_validate.run(root, as_json, type_name, path_prefix, dry_run))
+    raise SystemExit(
+        cmd_validate.run(
+            root,
+            as_json,
+            type_name,
+            path_prefix,
+            dry_run,
+            verify_payloads=verify_payloads,
+            fleet_policy=fleet_policy,
+            fleet_compliance=fleet_compliance,
+            migration_check=migration_check,
+            now=now,
+        )
+    )
 
 
 @main.command("compile")
@@ -62,15 +93,42 @@ def validate_cmd(
     is_flag=True,
     help="report findings only; never write mesh.json or publish the recall index",
 )
+@click.option(
+    "--verify-payloads",
+    is_flag=True,
+    help="stream every referenced LFS object and inline body and verify SHA-256 and size (default: pointers only, no downloads)",
+)
+@click.option("--fleet-policy", "fleet_policy", default=None, help="fleet policy source (file or atlas:// URI); overrides ATLAS_FLEET_POLICY and the host binding")
+@click.option("--fleet-compliance", is_flag=True, help="fleet reporting mode: JDEX-POLICY-UNKNOWN is critical")
+@click.option("--migration-check", is_flag=True, help="verify cross-store references after moves (JDEX-LINK-UNRESOLVED)")
+@click.option("--now", "now", default=None, help="deterministic clock (RFC 3339) for enforcement and inbox-age decisions")
 def compile_cmd(
     root: str | None,
     as_json: bool,
     type_name: str | None,
     path_prefix: str | None,
     dry_run: bool,
+    verify_payloads: bool,
+    fleet_policy: str | None,
+    fleet_compliance: bool,
+    migration_check: bool,
+    now: str | None,
 ) -> None:
     """Alias for validate (compile success = validate green + staging empty)."""
-    raise SystemExit(cmd_validate.run(root, as_json, type_name, path_prefix, dry_run))
+    raise SystemExit(
+        cmd_validate.run(
+            root,
+            as_json,
+            type_name,
+            path_prefix,
+            dry_run,
+            verify_payloads=verify_payloads,
+            fleet_policy=fleet_policy,
+            fleet_compliance=fleet_compliance,
+            migration_check=migration_check,
+            now=now,
+        )
+    )
 
 
 @main.command("id")
@@ -369,6 +427,17 @@ def recall_group() -> None:
     is_flag=True,
     help="include kva/status terminated|deprecated|superseded (also via kva:terminated)",
 )
+@click.option(
+    "--include-archived",
+    is_flag=True,
+    help="also search closed JDex IDs and XX.09 Archive/ content (raw evidence and staging are never searched)",
+)
+@click.option(
+    "--fleet-policy",
+    "fleet_policy",
+    default=None,
+    help="explicit fleet policy source (file or atlas:// URI); JDex policy findings never block recall",
+)
 @click.option("--profile", default=None, help="request-scoped SCHEMA 2.0 recall profile")
 @click.option(
     "--allow-partial",
@@ -395,6 +464,8 @@ def recall_run_cmd(
     engine: str | None,
     as_json: bool,
     include_exits: bool,
+    include_archived: bool,
+    fleet_policy: str | None,
     profile: str | None,
     allow_partial: bool,
     scope: str | None,
@@ -403,7 +474,8 @@ def recall_run_cmd(
     """Discover concepts (tool). Agent protocol is path recall + B17 card."""
     raise SystemExit(
         cmd_search.run_scoped(
-            root, query, limit, as_json, engine, include_exits, profile, allow_partial, scope, rrf_k
+            root, query, limit, as_json, engine, include_exits, profile, allow_partial, scope, rrf_k, include_archived,
+            fleet_policy=fleet_policy,
         )
     )
 
@@ -651,6 +723,196 @@ def graph_export_cmd(
 ) -> None:
     """Deterministic graph export (graph.json, or nanograph schema.pg + seed.jsonl)."""
     raise SystemExit(cmd_graph.run_export(root, fmt, out, allow_partial, as_json))
+
+
+
+# ---------------------------------------------------------------- v0.15.0 (contract 0.14.0)
+
+
+@main.command("ingest")
+@click.argument("source", required=False)
+@click.option("--root", default=None, help="Atlas store root (default: cwd)")
+@click.option("--dir", "folder", default=None, help="store-relative folder for the envelope")
+@click.option("--slug", default=None, help="envelope slug ([a-z0-9-])")
+@click.option("--date", default=None, help="capture date YYYY-MM-DD (default: today, UTC)")
+@click.option("--title", default=None, help="envelope title (descriptive frontmatter)")
+@click.option("--origin", type=click.Choice(["internal", "third-party", "user", "derived"]), default=None)
+@click.option("--description", default=None)
+@click.option("--sensitivity", type=click.Choice(["public", "internal", "restricted"]), default="internal")
+@click.option("--media-type", default=None)
+@click.option("--source-uri", default=None)
+@click.option("--bundle", default=None, help="pre-admitted bundle directory (envelope, pointers, receipt)")
+@click.option("--lfs-objects", default=None, help="LFS object directory for --bundle payloads")
+@click.option("--admission-cmd", default=None, help="must match the deployment-pinned raw admission command")
+@click.option("--policy", default=None, help="admission policy JSON")
+@click.option("--signing-key", default=None, help="admission signing key (held by the admission service)")
+@click.option("--public-key", default=None)
+@click.option("--audit-log", default=None)
+@click.option("--quota-approvals", default=None)
+@click.option("--policy-version", default=None)
+@click.option("--large-object-approval-ref-id", "approval_ref", default=None)
+@click.option("--allowed-signers", default=None, help="must match the deployment's trusted SSH allowed-signers file")
+@click.option("--link", default=None, help="memory page to receive a derived_from edge")
+@click.option("--no-commit", is_flag=True, help="stage instead of committing")
+@click.option("--json", "as_json", is_flag=True)
+def ingest_cmd(source: str | None, root: str | None, as_json: bool, **kw) -> None:
+    """Prepare a complete local raw, memory, gist and schema chain for trusted publication."""
+    raise SystemExit(cmd_ingest.run(source, root, as_json=as_json, **kw))
+
+
+class _DefaultGroup(click.Group):
+    """``atlas evidence <page> ...`` defaults to the ``show`` subcommand."""
+
+    def resolve_command(self, ctx, args):  # type: ignore[override]
+        if args and args[0] not in self.commands and not args[0].startswith("-"):
+            args = ["show", *args]
+        return super().resolve_command(ctx, args)
+
+
+@main.group("evidence", cls=_DefaultGroup)
+def evidence_group() -> None:
+    """Bounded, integrity-checked raw evidence (default: <memory-path> --edge N --max-tokens CAP)."""
+
+
+@evidence_group.command("show")
+@click.argument("page")
+@click.option("--edge", type=int, default=None)
+@click.option("--max-tokens", type=int, default=None)
+@click.option("--root", default=None)
+@click.option("--fetch", is_flag=True, help="permit download of the single LFS object this edge needs")
+@click.option("--json", "as_json", is_flag=True)
+def evidence_show_cmd(page: str, edge: int | None, max_tokens: int | None, root: str | None, fetch: bool, as_json: bool) -> None:
+    raise SystemExit(cmd_evidence.show(page, root, edge, max_tokens, fetch, as_json))
+
+
+@evidence_group.command("selector")
+@click.argument("raw_path")
+@click.option("--lines", default=None, help="A-B (1-based, inclusive)")
+@click.option("--pages", default=None, help="P-Q (requires extraction.page_map)")
+@click.option("--heading", default=None)
+@click.option("--root", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def evidence_selector_cmd(raw_path: str, lines: str | None, pages: str | None, heading: str | None, root: str | None, as_json: bool) -> None:
+    """Print a ready-to-paste derived_from edge with target_hash and quote_hash."""
+    raise SystemExit(cmd_evidence.selector(raw_path, root, lines, pages, heading, as_json))
+
+
+@evidence_group.command("inspect")
+@click.argument("raw_path")
+@click.option("--root", default=None)
+@click.option("--allowed-signers", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def evidence_inspect_cmd(raw_path: str, root: str | None, allowed_signers: str | None, as_json: bool) -> None:
+    """Envelope, payloads, receipt (and signature) and provenance backlinks of one capture."""
+    raise SystemExit(cmd_evidence.inspect(raw_path, root, allowed_signers, as_json))
+
+
+@evidence_group.command("verify")
+@click.option("--root", default=None)
+@click.option("--verify-payloads", is_flag=True)
+@click.option("--allowed-signers", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def evidence_verify_cmd(root: str | None, verify_payloads: bool, allowed_signers: str | None, as_json: bool) -> None:
+    """Verify every envelope, payload, receipt and provenance edge in the store."""
+    raise SystemExit(cmd_evidence.verify(root, verify_payloads, allowed_signers, as_json))
+
+
+@main.command("mv")
+@click.argument("src")
+@click.argument("dst")
+@click.option("--root", default=None)
+@click.option("--dry-run", is_flag=True)
+@click.option("--reason", type=click.Choice(["renamed", "archived"]), default="renamed")
+@click.option("--restore", is_flag=True, help="return to an address recorded as a redirect source")
+@click.option("--no-commit", is_flag=True)
+@click.option("--fleet-policy", "fleet_policy", default=None)
+@click.option("--now", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def mv_cmd(src: str, dst: str, root: str | None, dry_run: bool, reason: str, restore: bool, no_commit: bool, fleet_policy: str | None, now: str | None, as_json: bool) -> None:
+    """Transactional move with link rewrites and a redirect (one local commit)."""
+    raise SystemExit(cmd_mv.run(src, dst, root, dry_run=dry_run, reason=reason, restore=restore, no_commit=no_commit, fleet_policy=fleet_policy, now=now, as_json=as_json))
+
+
+@main.group("jdex")
+def jdex_group() -> None:
+    """JDex capability: migration, compliance, archival and rule checks."""
+
+
+@jdex_group.command("migrate")
+@click.option("--root", default=None)
+@click.option("--dry-run", is_flag=True)
+@click.option("--apply", "apply_plan", default=None, help="plan.json from --dry-run")
+@click.option("--publish", "publish", default=None, help="migration receipt (or id)")
+@click.option("--rollback", "rollback", default=None, help="migration receipt (or id)")
+@click.option("--jdex", "draft", default=None, help="draft jdex.md registry")
+@click.option("--mapping", default=None, help="mapping JSONL: {src, id|inbox|triage|to, legacy?}")
+@click.option("--out", default=None, help="plan directory outside the store")
+@click.option("--approved-by", default=None)
+@click.option("--staging", default=None, help="staging directory outside the store")
+@click.option("--local-only", is_flag=True)
+@click.option("--fleet-policy", "fleet_policy", default=None)
+@click.option("--now", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def jdex_migrate_cmd(root, dry_run, apply_plan, publish, rollback, draft, mapping, out, approved_by, staging, local_only, fleet_policy, now, as_json) -> None:
+    """Plan (--dry-run), apply, publish or roll back a JDex migration."""
+    modes = [m for m in (apply_plan, publish, rollback) if m] + ([True] if dry_run and not rollback else [])
+    if len(modes) != 1:
+        click.echo("atlas jdex migrate: choose exactly one of --dry-run, --apply, --publish, --rollback", err=True)
+        raise SystemExit(2)
+    if rollback:
+        raise SystemExit(cmd_jdex.migrate_rollback(rollback, root, dry_run, local_only, now, as_json, fleet_policy))
+    if apply_plan:
+        raise SystemExit(cmd_jdex.migrate_apply(apply_plan, root, approved_by, staging, local_only, now, as_json, fleet_policy))
+    if publish:
+        raise SystemExit(cmd_jdex.migrate_publish(publish, root, local_only, as_json, fleet_policy, now))
+    raise SystemExit(cmd_jdex.migrate_dry_run(root, draft, mapping, out, now, local_only, fleet_policy, as_json))
+
+
+@jdex_group.command("compliance")
+@click.option("--root", default=None)
+@click.option("--fleet", default=None, help="authoritative fleet inventory")
+@click.option("--checkouts", default=None, help="directory holding store checkouts")
+@click.option("--fleet-policy", "fleet_policy", default=None)
+@click.option("--fleet-compliance", is_flag=True, help="JDEX-POLICY-UNKNOWN is critical (always on with --fleet)")
+@click.option("--now", default=None)
+@click.option("--attest", is_flag=True, help="content-free attestation (no paths, no titles)")
+@click.option("--json", "as_json", is_flag=True)
+def jdex_compliance_cmd(root, fleet, checkouts, fleet_policy, fleet_compliance, now, attest, as_json) -> None:
+    """Per-store JDex compliance (exit 0 ok, 1 pending, 2 required/regression/unknown, 3 usage)."""
+    raise SystemExit(cmd_jdex.compliance(root, fleet, checkouts, fleet_policy, now, attest, fleet_compliance, as_json))
+
+
+@jdex_group.command("check")
+@click.option("--root", default=None)
+@click.option("--fleet-policy", "fleet_policy", default=None)
+@click.option("--now", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def jdex_check_cmd(root, fleet_policy, now, as_json) -> None:
+    """Run the JDex rules (check-index, check-tree --mode live, inbox-age)."""
+    raise SystemExit(cmd_jdex.check(root, fleet_policy, now, as_json))
+
+
+@jdex_group.command("verify")
+@click.argument("receipt")
+@click.option("--root", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def jdex_verify_cmd(receipt, root, as_json) -> None:
+    """Verify a migration receipt against the store (redirects, raw bytes, compile)."""
+    raise SystemExit(cmd_jdex.verify(receipt, root, as_json))
+
+
+@jdex_group.command("archive")
+@click.argument("target", required=False)
+@click.option("--close", "close_id", default=None, help="whole-ID closure: mark AC.ID closed (zero path churn)")
+@click.option("--year", default=None, help="archive year folder (default: --now year)")
+@click.option("--root", default=None)
+@click.option("--now", default=None)
+@click.option("--dry-run", is_flag=True)
+@click.option("--no-commit", is_flag=True)
+@click.option("--json", "as_json", is_flag=True)
+def jdex_archive_cmd(target, close_id, year, root, now, dry_run, no_commit, as_json) -> None:
+    """Archive: whole-ID closure (--close) or partial archival of <path> into XX.09 Archive/YYYY/."""
+    raise SystemExit(cmd_jdex.archive(target, root, close_id, year, now, no_commit, dry_run, as_json))
 
 
 if __name__ == "__main__":

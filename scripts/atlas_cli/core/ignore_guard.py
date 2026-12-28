@@ -246,15 +246,19 @@ def guard_indexes(store: Path) -> GuardResult:
         except NotAStoreError:
             # Not a store: it has no indexes to guard (and no atlas id).
             return GuardResult(NOT_A_STORE, "atlas_indexes_ignore_failed", f"/{INDEXES_DIR}/")
-        return _guard(
-            project,
-            subdir=INDEXES_DIR,
-            code="atlas_indexes_ignore_failed",
-            note="derived indexes stay",
-            covered=_covers_indexes,
-        )
+        return guard_project_indexes(project)
     except Exception as e:  # noqa: BLE001 - a guard never fails the command
         return GuardResult(FAILED, "atlas_indexes_ignore_failed", f"/{INDEXES_DIR}/", reason=str(e) or type(e).__name__)
+
+
+def guard_project_indexes(project: Path) -> GuardResult:
+    return _guard(
+        project,
+        subdir=INDEXES_DIR,
+        code="atlas_indexes_ignore_failed",
+        note="derived indexes stay",
+        covered=_covers_indexes,
+    )
 
 
 MESH_PATTERNS = ("atlas-mesh.json.lock*", ".atlas-mesh.json.*.tmp")

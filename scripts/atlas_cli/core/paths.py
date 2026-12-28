@@ -4,6 +4,7 @@ import contextvars
 import os
 import stat
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,6 +21,8 @@ SCHEMA_NAME = "SCHEMA.json"
 CONTRACT_NAME = "CONTRACT.json"
 CONTRACT_FILENAMES = (SCHEMA_NAME, CONTRACT_NAME)
 DEFAULT_STAGING = "staging"
+# ``atlas ingest`` private workspaces (unpublished bundles); never store content.
+INGEST_WORKSPACE_PREFIX = ".atlas-ingest-"
 SKIP_DIRS = frozenset({"staging", "templates", ".atlas-index", ".atlas", "mesh", "schema.d", ".git"})
 
 
@@ -53,10 +56,13 @@ def skipping_symlinks() -> bool:
 _MESH_SKIPPED: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
     "atlas_mesh_skipped_symlinks", default=None
 )
+_MESH_RAW_ALIAS: contextvars.ContextVar[Callable[[os.stat_result], bool] | None] = contextvars.ContextVar(
+    "atlas_mesh_raw_alias", default=None
+)
 
 
 @contextmanager
-def mesh_walks():
+def mesh_walks(raw_alias_check: Callable[[os.stat_result], bool] | None = None):
     """Do not follow symlinks for the duration of a mesh-scope page walk.
 
     Yields the warnings emitted by :func:`note_skipped_symlink` in this
@@ -66,9 +72,11 @@ def mesh_walks():
     token = _MESH_WALKS.set(True)
     skipped: list[str] = []
     skip_token = _MESH_SKIPPED.set(skipped)
+    alias_token = _MESH_RAW_ALIAS.set(raw_alias_check or _MESH_RAW_ALIAS.get())
     try:
         yield skipped
     finally:
+        _MESH_RAW_ALIAS.reset(alias_token)
         _MESH_SKIPPED.reset(skip_token)
         _MESH_WALKS.reset(token)
 
@@ -216,15 +224,48 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
+def store_raw_captures(root: Path, *, include_typed: bool = True):
+    """Raw inode inventory for a store-scope walk of ``root``, built on first use.
+
+    Covers raw captures and admission receipts in ``root`` and permitted mesh
+    members. If discovery fails, hard links cannot be proven safe. Excluded,
+    unmounted and invalid members are never read.
+    """
+    from .xref import IncompleteScan, RawCaptures, members
+
+    def roots() -> list[Path] | None:
+        try:
+            return [Path(root), *(member_root for _, member_root in members(Path(root)))]
+        except IncompleteScan as e:
+            print(f"warning: {e}; excluding unverified hard links", file=sys.stderr)
+            return None
+
+    return RawCaptures(roots, include_typed=include_typed)
+
+
+def raw_alias(root: Path, path: Path, captures=None) -> bool:
+    """Symlink and hard-link spellings of evidence files are not concepts.
+
+    ``captures`` (an ``xref.RawCaptures``) lets one walk share an inventory;
+    by default store scope inventories ``root`` and its permitted mesh members.
+    """
+    if path.resolve().name.endswith((".raw.md", ".raw.blob")):
+        return True
+    info = path.stat()
+    if info.st_nlink > 1:
+        mesh_alias = _MESH_RAW_ALIAS.get()
+        if mesh_alias is not None:
+            return mesh_alias(info)
+        return (captures or store_raw_captures(root)).aliased_by(info)
+    return False
+
+
 def _under_skip(root: Path, path: Path, staging_dir: str) -> bool:
     try:
-        rel_parts = path.resolve().relative_to(root.resolve()).parts
+        rel_path = path.resolve().relative_to(root.resolve())
     except ValueError:
         return False
-    if not rel_parts:
-        return False
-    skip = set(SKIP_DIRS) | {staging_dir}
-    return rel_parts[0] in skip
+    return bool(rel_path.parts) and (rel_path.parts[0] in SKIP_DIRS or rel_path.is_relative_to(staging_dir))
 
 
 def _contained(root: Path, path: Path) -> bool:
@@ -258,26 +299,29 @@ def walk_tops(root: Path, staging_dir: str = DEFAULT_STAGING) -> list[Path]:
 def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
     """Yield concept markdown files (skip staging, templates, mesh, index artifacts).
 
-    Skipped top-level directories are pruned by name, so nothing inside them
+    Skipped directories are pruned before descent, so nothing inside them
     is listed or stat'ed. Symlinked directories are not followed. Mesh scope
     also skips symlinked files (``lstat`` before ``is_file``) and does not
-    open a symlinked walk root. Store scope is unchanged.
+    open a symlinked walk root.
     """
     if skipping_symlinks() and is_symlink_entry(root):
         return
     root_res = root.resolve()
-    skip = set(SKIP_DIRS) | {staging_dir}
+    staging = root / staging_dir
     found: list[Path] = []
     top = True
     mesh = skipping_symlinks()
+    captures = store_raw_captures(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if top:
-            dirnames[:] = [d for d in dirnames if d not in skip]
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
             top = False
+        dirnames[:] = [d for d in dirnames if here / d != staging]
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
-        found.extend(here / name for name in filenames if name.endswith(".md"))
+        # Raw envelopes (*.raw.md) are evidence, never concept pages.
+        found.extend(here / name for name in filenames if name.endswith(".md") and not name.endswith(".raw.md"))
     for path in sorted(found):
         if mesh and is_symlink_entry(path):
             continue
@@ -287,7 +331,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             continue
         if _under_skip(root, path, staging_dir):
             continue
-        if path.name == SCHEMA_NAME:
+        if path.name == SCHEMA_NAME or raw_alias(root, path, captures):
             continue
         yield path
 
