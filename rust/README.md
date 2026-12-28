@@ -56,15 +56,16 @@ Local builds and explicit overrides are not version-checked.
   on the same tree. Mutating commands run Rust on a temporary copy of the
   store (or its project or git work tree) with `--root`/`--cwd` rewritten,
   and compare the resulting file trees as well; the Rust run's repository-local
-  git paths (`GIT_DIR`, `GIT_INDEX_FILE`, ...), an absolute `--into` or
-  `mount --target`, and `ATLAS_INDEX_ROOT` are rebased into the copy, and git
-  repository discovery stops at the copy.
+  git paths (`GIT_DIR`, `GIT_INDEX_FILE`, ...), an absolute `--into`,
+  `mount --target` or contract `structure.staging_dir`, and
+  `ATLAS_INDEX_ROOT` are rebased into the copy, and git repository discovery
+  stops at the copy.
   Commands that push, write credentials (`auth login`/`status`/`logout`) or
   call external services run Python only, and so do commands whose copy would
-  keep a symbolic link, git variable, `core.worktree`, `--into` or
-  `ATLAS_INDEX_ROOT` leading out of it, or a git content filter
-  (`clean`/`smudge`/`process`, Git LFS included) that git would run from it;
-  the report says
+  keep a symbolic link, git variable, `core.worktree`, `--into`,
+  `structure.staging_dir` or `ATLAS_INDEX_ROOT` leading out of it, or a git
+  content filter (`clean`/`smudge`/`process`, Git LFS included) that git
+  would run from it; the report says
   `"rust": "skipped (mutating command, store not isolatable)"`.
 
 The implementation and its full classification table are in

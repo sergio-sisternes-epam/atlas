@@ -32,19 +32,23 @@ classified:
 * mutating commands run Rust against a temporary copy of the isolation root
   (the outermost of the target store, its ``atlas-mesh.json`` project and its
   git work tree), with ``--root``/``--cwd`` rewritten into the copy, absolute
-  in-store paths (``mount --target``, ``migrate --into``) and
-  ``ATLAS_INDEX_ROOT`` rebased into it, git discovery stopped at it, git
-  hooks (``.git/hooks`` and any ``core.hooksPath``) and ``core.fsmonitor``
-  disabled for the Rust run, and output directories (``--out``,
-  ``--staging``) and the fleet-policy freshness state redirected; the
-  resulting file trees are compared as well as the outputs (a hook that
-  changes what Python commits therefore shows up as a divergence);
+  in-store paths (``mount --target``, ``migrate --into``, and the contract's
+  ``structure.staging_dir`` that ``migrate`` without ``--into`` and
+  ``promote`` act on, rewritten in the copied contract for the run and
+  restored before the comparison) and ``ATLAS_INDEX_ROOT`` rebased into it,
+  git discovery stopped at it, git hooks (``.git/hooks`` and any
+  ``core.hooksPath``) and ``core.fsmonitor`` disabled for the Rust run, and
+  output directories (``--out``, ``--staging``) and the fleet-policy
+  freshness state redirected; the resulting file trees are compared as well
+  as the outputs (a hook that changes what Python commits therefore shows up
+  as a divergence);
 * commands with effects outside any copyable tree (remote pushes, the user's
   credential configuration, including ``auth status``, external admission
   services) or whose isolation cannot be established (for example a symbolic
   link, a repository-local git variable such as ``GIT_DIR``, a copied
-  repository's ``core.worktree``, an ``ATLAS_INDEX_ROOT`` or a ``--into``
-  that leads out of the copy, or a git content filter driver with a ``clean``, ``smudge`` or ``process`` command in any
+  repository's ``core.worktree``, an ``ATLAS_INDEX_ROOT``, a ``--into`` or a
+  ``structure.staging_dir`` that leads out of the copy, or a git content
+  filter driver with a ``clean``, ``smudge`` or ``process`` command in any
   configuration git reads for the copy, Git LFS included: it is a program
   that git would run from the copy, and switching it off would change what
   Rust stages) run Python only and report
@@ -268,6 +272,9 @@ _IN_TREE_PARAMS: dict[str, tuple[str, ...]] = {
 _ROOT_RELATIVE_PARAMS: dict[str, tuple[str, ...]] = {
     "migrate": ("into",),
 }
+# Commands that write (``migrate`` without ``--into``) or delete (``promote``) under the
+# contract's ``structure.staging_dir``, which both engines also join to the store root.
+_STAGING_COMMANDS = frozenset({"migrate", "promote"})
 
 
 def _mutation(command: str, p: Mapping[str, Any]) -> tuple[str, str]:
@@ -437,12 +444,23 @@ class Isolation:
     cwd: Path  # Rust working directory
     outs: dict[str, tuple[Path, Path]] = field(default_factory=dict)  # dest -> (python path, rust path)
     env: dict[str, str] | None = None  # Rust environment (git paths contained); None: unchanged
+    rewritten: list[tuple[Path, bytes, bytes]] = field(default_factory=list)  # copied file, original, Rust-run bytes
 
     def replacements(self) -> list[tuple[str, str]]:
         """Rust-side -> user-side path strings, longest first."""
         pairs = [(str(self.copy), str(self.source))]
         pairs += [(str(r), str(p)) for p, r in self.outs.values()]
         return sorted(pairs, key=lambda kv: len(kv[0]), reverse=True)
+
+    def restore_rewritten(self) -> None:
+        """Put back the original bytes of copied files rewritten only for the Rust run, unless the run changed them."""
+        for path, original, rewritten in self.rewritten:
+            try:
+                if path.read_bytes() == rewritten:
+                    path.write_bytes(original)
+            except OSError:
+                pass
+
 
 class NotIsolatable(Exception):
     pass
@@ -730,6 +748,78 @@ def _rewrite(argv: list[str], opts: Sequence[str], value: str) -> list[str]:
     return out
 
 
+def _rewrite_staging_dir(contract: Path, old: str, new: str) -> tuple[Path, bytes, bytes]:
+    """Replace the ``structure.staging_dir`` string in a copied contract, leaving every other byte as it is."""
+    original = contract.read_bytes()
+    text = original.decode("utf-8")
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise NotIsolatable("duplicate keys in the contract make structure.staging_dir ambiguous")
+        return dict(pairs)
+
+    data = json.loads(text, object_pairs_hook=unique)
+    want = {**data, "structure": {**data["structure"], "staging_dir": new}}
+    for ensure_ascii in (True, False):
+        old_lit, new_lit = json.dumps(old, ensure_ascii=ensure_ascii), json.dumps(new, ensure_ascii=ensure_ascii)
+        at = text.find(old_lit)
+        while at >= 0:
+            candidate = text[:at] + new_lit + text[at + len(old_lit):]
+            try:
+                matches = json.loads(candidate) == want
+            except ValueError:
+                matches = False
+            if matches:
+                rewritten = candidate.encode("utf-8")
+                contract.write_bytes(rewritten)
+                return contract, original, rewritten
+            at = text.find(old_lit, at + 1)
+    raise NotIsolatable("structure.staging_dir cannot be rewritten in the copied contract")
+
+
+def contain_staging_dir(store: Path, source: Path, copy: Path) -> list[tuple[Path, bytes, bytes]]:
+    """Keep the contract's ``structure.staging_dir`` of the copied ``store`` inside the copy.
+
+    ``migrate`` without ``--into`` writes, and ``promote`` deletes, under
+    ``store / staging_dir`` (default ``staging``), so an absolute value replaces
+    the store root. A value whose live destination is outside ``source``
+    (absolute, or relative climbing out with ``..`` or through a link) raises
+    :class:`NotIsolatable`. An absolute value spelled under ``source`` is
+    rewritten in the copied contract to the same spelling under ``copy``, which
+    the comparison maps back, so outputs read the same; the rewritten files are
+    returned as ``(path, original bytes, rewritten bytes)`` for
+    :meth:`Isolation.restore_rewritten`. A contract that both engines refuse
+    leaves nothing to contain; one that exists but does not parse raises.
+    """
+    from .core.schema import find_contract_path, load_schema
+
+    store_copy = copy / store.relative_to(source)
+    schema, err = load_schema(store_copy)
+    if err or schema is None:
+        if find_contract_path(store_copy)[0] is not None:
+            raise NotIsolatable("the contract does not parse, so structure.staging_dir is unknown")
+        return []
+    structure = schema.get("structure")
+    value = structure.get("staging_dir") if isinstance(structure, dict) else None
+    name = str(value) if value else "staging"
+    live = Path(os.path.realpath(store / name))
+    if not _within(live, source):
+        raise NotIsolatable("structure.staging_dir outside the isolation root")
+    rewritten: list[tuple[Path, bytes, bytes]] = []
+    if os.path.isabs(name):
+        prefix = str(source)
+        if not (name == prefix or name.startswith(prefix + os.sep)):
+            raise NotIsolatable("absolute structure.staging_dir is not spelled under the isolation root")
+        contract = find_contract_path(store_copy)[0]
+        assert contract is not None
+        new = str(copy) + name[len(prefix):]
+        rewritten.append(_rewrite_staging_dir(contract, name, new))
+        name = new
+    if Path(os.path.realpath(store_copy / name)) != copy / live.relative_to(source):
+        raise NotIsolatable("structure.staging_dir does not map into the copy")
+    return rewritten
+
+
 def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None) -> Isolation:
     """Copy the isolation root and rewrite argv (and git paths in ``env``) for the Rust run, or raise :class:`NotIsolatable`."""
     if "--" in argv:
@@ -747,6 +837,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
         rust_cwd = cwd
         source = copy = cwd
         rust_env = None if env is None else dict(env)
+        rewritten: list[tuple[Path, bytes, bytes]] = []
         if not out_only:
             raw_target = p.get(target_dest)
             target = (cwd / raw_target) if raw_target else cwd
@@ -812,6 +903,8 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
                     expected[dest] = value
                 if not _within(Path(os.path.realpath(mapped(live_root) / value)), copy):
                     raise NotIsolatable(f"--{dest} outside the isolation root")
+            if inv.command in _STAGING_COMMANDS and not p.get("into"):
+                rewritten = contain_staging_dir(live_root, source, copy)
         outs: dict[str, tuple[Path, Path]] = {}
         for dest in out_dests:
             raw = p.get(dest)
@@ -836,7 +929,7 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             raise NotIsolatable("argv rewrite could not be verified")
         if rust_env is not None:
             rust_env = contain_git_programs(rust_env, workdir)
-        return Isolation(workdir, source, copy, new_argv, rust_cwd, outs, rust_env)
+        return Isolation(workdir, source, copy, new_argv, rust_cwd, outs, rust_env, rewritten)
     except NotIsolatable:
         shutil.rmtree(workdir, ignore_errors=True)
         raise
@@ -1191,6 +1284,8 @@ def run_parallel(argv: Sequence[str], *, binary: Path | None, prog: str, python_
             t.start()
         for t in threads:
             t.join()
+        if iso is not None:
+            iso.restore_rewritten()
         if py.error is not None:
             sys.stderr.write(f"atlas: cannot run the Python CLI: {py.error}\n")
             return 1

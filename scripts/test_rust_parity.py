@@ -1891,6 +1891,77 @@ class ExperimentalLauncher(unittest.TestCase):
                 self.assertEqual(set(fired.read_text(encoding="utf-8").split()), {str(user)})
         self.assertEqual(self.engine_calls(), [])
 
+    def contract_staging(self, user: Path, value: str) -> bytes:
+        contract = user / "SCHEMA.json"
+        text = contract.read_text(encoding="utf-8")
+        current = json.loads(text)["structure"]["staging_dir"]
+        contract.write_text(text.replace(f'"staging_dir": {json.dumps(current)}', f'"staging_dir": {json.dumps(value)}'), encoding="utf-8")
+        assert json.loads(contract.read_text(encoding="utf-8"))["structure"]["staging_dir"] == value
+        return contract.read_bytes()
+
+    def test_isolation_rebases_or_refuses_the_contract_staging_dir(self) -> None:
+        user = self.store()
+        src = self.tmp / "import"
+        src.mkdir()
+        (src / "a.md").write_text("# a\n", encoding="utf-8")
+        argvs = (
+            ["migrate", str(src), "--root", str(user)],
+            ["migrate", str(src), "--root", str(user), "--into", ""],
+            ["promote", "a.md", "--to", "decisions/a.md", "--root", str(user)],
+        )
+        live = self.contract_staging(user, str(user / "incoming"))
+        for argv in argvs:
+            with self.subTest(argv=argv):
+                iso = er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+                try:
+                    copied = (iso.copy / "SCHEMA.json").read_bytes()
+                    self.assertEqual(json.loads(copied)["structure"]["staging_dir"], str(iso.copy / "incoming"))
+                    self.assertEqual(er.normalise_paths(copied.decode("utf-8"), iso.replacements()).encode("utf-8"), live)
+                    iso.restore_rewritten()
+                    self.assertEqual((iso.copy / "SCHEMA.json").read_bytes(), live)
+                finally:
+                    shutil.rmtree(iso.workdir)
+        self.assertEqual((user / "SCHEMA.json").read_bytes(), live)
+        (self.tmp / "alias").symlink_to(user)
+        for value, reason in (
+            (str(self.tmp / "elsewhere"), "structure.staging_dir outside the isolation root"),
+            ("../elsewhere", "structure.staging_dir outside the isolation root"),
+            ("sub/../../elsewhere", "structure.staging_dir outside the isolation root"),
+            (str(self.tmp / "alias" / "incoming"), "absolute structure.staging_dir is not spelled under the isolation root"),
+        ):
+            self.contract_staging(user, value)
+            for argv in argvs:
+                with self.subTest(staging_dir=value, argv=argv), self.assertRaisesRegex(er.NotIsolatable, reason):
+                    er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp)
+        self.contract_staging(user, str(self.tmp / "elsewhere"))
+        proc = self.atlas("migrate", str(src), "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(self.fake))
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE)
+        self.assertIn("structure.staging_dir outside the isolation root", rep["reason"])
+        self.assertEqual(self.engine_calls(), [])
+        self.assertEqual(sorted(p.name for p in (self.tmp / "elsewhere").iterdir()), ["a.md", "a.md.provenance.json"])
+
+    def test_parallel_migrate_with_absolute_contract_staging_dir_writes_rust_into_the_copy(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        user = self.store()
+        src = self.tmp / "import"
+        src.mkdir()
+        (src / "a.md").write_text("# a\n", encoding="utf-8")
+        live = self.contract_staging(user, str(user / "incoming"))
+        proc = self.atlas("migrate", str(src), "--root", str(user), "--json", ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rep = self.report(proc.stderr)
+        self.assertEqual(rep["mode"], "isolated", rep)
+        self.assertTrue(rep["exit_code_equal"] and rep["stdout_equal"] and rep["stderr_equal"], rep)
+        store = rep["fs_diff"]["store"]
+        self.assertEqual((store["only_python"], store["only_rust"]), ([], []), store)
+        self.assertNotIn("SCHEMA.json", store["content_differs"])
+        # Only Python wrote the live staging directory (a second writer would have added a-1.md).
+        self.assertEqual(sorted(p.name for p in (user / "incoming").iterdir()), ["a.md", "a.md.provenance.json"])
+        self.assertEqual((user / "SCHEMA.json").read_bytes(), live)
+
     def test_parallel_with_real_binary_matches_on_implemented_commands(self) -> None:
         found = binary()
         if found is None:
