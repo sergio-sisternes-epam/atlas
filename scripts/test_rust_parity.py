@@ -1851,6 +1851,121 @@ class ExperimentalLauncher(unittest.TestCase):
                 worktree(user / ".git", "..")
                 worktree(module, "../../../sub")
 
+    def git_env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        return {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **self.IDENTITY}
+
+    def relocated_git_dir(self, user: Path, common: Path, pointer: str | None = None) -> dict[str, str]:
+        """Commit ``user`` and keep only its HEAD and index in ``.git``, whose ``commondir`` (``pointer``, default absolute) names ``common``."""
+        env = self.git_env()
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(user), "commit", "-qm", "seed"], check=True, env=env)
+        moving = self.tmp / "moving.git"
+        shutil.move(str(user / ".git"), str(moving))
+        common.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(moving), str(common))
+        (user / ".git").mkdir(exist_ok=True)
+        shutil.copy2(common / "HEAD", user / ".git" / "HEAD")
+        shutil.move(str(common / "index"), str(user / ".git" / "index"))
+        (user / ".git" / "commondir").write_text(f"{pointer or common}\n", encoding="utf-8")
+        status = subprocess.run(["git", "-C", str(user), "status", "--porcelain"], check=True, env=env, capture_output=True, text=True)
+        self.assertEqual(status.stdout, "")
+        return env
+
+    @staticmethod
+    def common_state(common: Path, env: dict[str, str]) -> tuple[str, list[str]]:
+        refs = subprocess.run(["git", "--git-dir", str(common), "for-each-ref"], check=True, env=env, capture_output=True, text=True).stdout
+        return refs, sorted(p.relative_to(common).as_posix() for p in (common / "objects").rglob("*") if p.is_file())
+
+    def test_isolation_contains_the_git_common_directory(self) -> None:
+        def isolate(user: Path, env: dict[str, str]) -> er.Isolation:
+            argv = ["mv", "decisions/naming.md", "decisions/renamed.md", "--root", str(user)]
+            return er.prepare_isolation(er.parse_invocation(argv), argv, self.tmp, env)
+
+        # An absolute pointer into the isolation root is rebased: a commit in the copy stays in the copy.
+        user = self.store("internal")
+        common = user / ".git" / "common"
+        env = self.relocated_git_dir(user, common)
+        live_pointer = (user / ".git" / "commondir").read_bytes()
+        before = self.common_state(common, env)
+        iso = isolate(user, env)
+        try:
+            assert iso.env is not None
+            self.assertEqual((iso.copy / ".git" / "commondir").read_text(encoding="utf-8"), f"{iso.copy / '.git' / 'common'}\n")
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "rust"], cwd=iso.copy, env=iso.env, check=True)
+            subject = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=iso.copy, env=iso.env, check=True, capture_output=True, text=True)
+            self.assertEqual(subject.stdout.strip(), "rust")
+            self.assertEqual(self.common_state(common, env), before)
+        finally:
+            shutil.rmtree(iso.workdir)
+        self.assertEqual((user / ".git" / "commondir").read_bytes(), live_pointer)
+        # A relative pointer that stays inside the copy is kept.
+        user = self.store("relative")
+        self.relocated_git_dir(user, user / ".git" / "common", "common")
+        iso = isolate(user, env)
+        self.assertEqual((iso.copy / ".git" / "commondir").read_text(encoding="utf-8"), "common\n")
+        shutil.rmtree(iso.workdir)
+        # Pointers that leave the isolation root skip isolation.
+        user = self.store("external")
+        self.relocated_git_dir(user, self.tmp / "common.git")
+        with self.assertRaisesRegex(er.NotIsolatable, "commondir of .git points outside the isolation root"):
+            isolate(user, env)
+        user = self.store("climbing")
+        self.relocated_git_dir(user, self.tmp / "user" / "climbing.git", "../../climbing.git")
+        with self.assertRaisesRegex(er.NotIsolatable, "commondir of .git points outside the isolation root"):
+            isolate(user, env)
+        user = self.store("admin-dirs")
+        subprocess.run(["git", "init", "-q", str(user)], check=True, env=env)
+        for gitdir in (user / ".git" / "worktrees" / "wt", user / "relocated"):
+            label = gitdir.relative_to(user).as_posix()
+            with self.subTest(gitdir=label):
+                gitdir.mkdir(parents=True)
+                (gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                (gitdir / "commondir").write_text(f"{self.tmp / 'common.git'}\n", encoding="utf-8")
+                with self.assertRaisesRegex(er.NotIsolatable, f"commondir of {label} points outside the isolation root"):
+                    isolate(user, env)
+                shutil.rmtree(gitdir)
+
+    def test_parallel_mv_cannot_commit_into_live_git_common_storage(self) -> None:
+        found = binary()
+        if found is None:
+            self.skipTest("no atlas-rs binary")
+        for layout in ("external", "internal"):
+            with self.subTest(layout=layout):
+                user = self.tmp / "user" / f"common-{layout}"
+                user.parent.mkdir(parents=True, exist_ok=True)
+                init = self.atlas("init", "--root", str(user))
+                self.assertEqual(init.returncode, 0, init.stderr)
+                (user / "notes").mkdir(exist_ok=True)
+                (user / "notes" / "alpha.md").write_text(SIGNED_PAGE, encoding="utf-8")
+                common = self.tmp / f"common-{layout}.git" if layout == "external" else user / ".git" / "common"
+                env = self.relocated_git_dir(user, common)
+                live_pointer = (user / ".git" / "commondir").read_bytes()
+                proc = self.atlas(
+                    "mv", "notes/alpha.md", "archive/alpha.md", "--root", str(user), "--json",
+                    ATLAS_CLI_ENGINE="parallel", ATLAS_RUST_BIN=str(found), **self.IDENTITY,
+                )
+                # Python's mv is the only commit in the live repository, and the live tree matches it.
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(json.loads(proc.stdout)["ok"], proc.stdout)
+                branch = subprocess.run(["git", "-C", str(user), "symbolic-ref", "HEAD"], check=True, env=env, capture_output=True, text=True).stdout.strip()
+                git_common = ["git", "--git-dir", str(common)]
+                history = subprocess.run([*git_common, "log", "--format=%s", branch], check=True, env=env, capture_output=True, text=True).stdout.split("\n")
+                self.assertEqual([s for s in history if s], ["atlas mv: notes/alpha.md -> archive/alpha.md", "seed"])
+                reflog = subprocess.run([*git_common, "reflog", "show", "--format=%gs", branch], check=True, env=env, capture_output=True, text=True).stdout.split("\n")
+                self.assertEqual(len([s for s in reflog if s]), 2, reflog)
+                status = subprocess.run(["git", "-C", str(user), "status", "--porcelain"], check=True, env=env, capture_output=True, text=True)
+                self.assertEqual(status.stdout, "")
+                self.assertEqual((user / ".git" / "commondir").read_bytes(), live_pointer)
+                rep = self.report(proc.stderr)
+                if layout == "external":
+                    self.assertEqual(rep["rust"], er.SKIPPED_NOT_ISOLATABLE, rep)
+                    self.assertIn("commondir of .git points outside the isolation root", rep["reason"])
+                else:
+                    self.assertEqual((rep["mode"], rep["status"]), ("isolated", "match"), rep)
+                    self.assertEqual(rep["fs_diff"]["store"]["python_changes"], rep["fs_diff"]["store"]["rust_changes"], rep)
+
     def test_isolated_rust_env_keeps_index_root_and_state_away_from_live_data(self) -> None:
         user = self.store()
         argv = ["recall", "index", "build", "--root", str(user)]

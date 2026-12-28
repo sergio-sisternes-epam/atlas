@@ -40,6 +40,8 @@ classified:
   ``structure.staging_dir`` that ``migrate`` without ``--into`` and
   ``promote`` act on, rewritten in the copied contract for the run and
   restored before the comparison) and ``ATLAS_INDEX_ROOT`` rebased into it,
+  a copied git directory's absolute ``commondir`` (where git keeps refs,
+  objects and configuration) pointing inside it rewritten into the copy,
   git discovery stopped at it, git hooks (``.git/hooks`` and any
   ``core.hooksPath``), ``core.fsmonitor`` and commit signing
   (``commit.gpgSign``) disabled for the Rust run (and ``core.fsmonitor`` and
@@ -53,13 +55,14 @@ classified:
   credential configuration, including ``auth status``, external admission
   services) or whose isolation cannot be established (for example a symbolic
   link, a repository-local git variable such as ``GIT_DIR``, a copied
-  repository's ``core.worktree``, a hard-linked file outside git directories
-  with a link outside the copied tree, an ``ATLAS_INDEX_ROOT``, a ``--into`` or a
-  ``structure.staging_dir`` that leads out of the copy, or a git content
-  filter driver with a ``clean``, ``smudge`` or ``process`` command in any
-  configuration git reads for the copy, Git LFS included: it is a program
-  that git would run from the copy, and switching it off would change what
-  Rust stages; or ``log.showSignature``, for the same reason: ``git log`` and
+  repository's ``core.worktree`` or ``commondir``, a hard-linked file outside
+  git directories with a link outside the copied tree, an
+  ``ATLAS_INDEX_ROOT``, a ``--into`` or a ``structure.staging_dir`` that
+  leads out of the copy, or a git content filter driver with a ``clean``,
+  ``smudge`` or ``process`` command in any configuration git reads for the
+  copy, Git LFS included: it is a program that git would run from the copy,
+  and switching it off would change what Rust stages; or
+  ``log.showSignature``, for the same reason: ``git log`` and
   ``git show`` would run the signature verifier from the copy and print its
   output) run Python only and report
   ``"rust": "skipped (mutating command, store not isolatable)"``.
@@ -497,16 +500,48 @@ def _scrubbed_git_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return {k: v for k, v in base.items() if not k.startswith("GIT_DIR") and k not in _GIT_LOCATION_VARS} | {"GIT_OPTIONAL_LOCKS": "0"}
 
 
-def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> list[Path]:
-    """Every repository in the copy must keep its git directory and its work tree inside the copy.
+def _contain_commondir(gitdir: Path, source: Path, copy: Path) -> None:
+    """Keep a copied git directory's ``commondir`` pointer inside the copy.
+
+    Git keeps refs, objects and the repository configuration in the directory
+    named by ``<gitdir>/commondir`` (trailing CR/LF stripped, relative to the
+    git directory unless absolute), so an absolute pointer copied verbatim would
+    let the Rust run commit into the live repository. An absolute value inside
+    ``source`` is rewritten to its place in the copy (a fresh file, never
+    written through a link); a value that still resolves outside the copy
+    raises :class:`NotIsolatable`.
+    """
+    pointer = gitdir / "commondir"
+    if not pointer.is_file():
+        return
+    label = gitdir.relative_to(copy).as_posix()
+    raw = pointer.read_bytes()
+    value = raw.rstrip(b"\r\n")
+    text = os.fsdecode(value)
+    common = gitdir / text
+    if os.path.isabs(text):
+        rebased = _rebase(text, source, copy)
+        if rebased is None:
+            raise NotIsolatable(f"commondir of {label} points outside the isolation root")
+        pointer.unlink()
+        pointer.write_bytes(os.fsencode(str(rebased)) + raw[len(value):])
+        common = rebased
+    if not _within(Path(os.path.realpath(common)), copy):
+        raise NotIsolatable(f"commondir of {label} points outside the isolation root")
+
+
+def _check_gitdirs(source: Path, copy: Path, env: Mapping[str, str] | None = None) -> list[Path]:
+    """Every repository in the copy must keep its git directory, common directory and work tree inside the copy.
 
     A ``.git`` file (linked worktree, submodule) must point inside the copy.
     Each git directory (``.git`` and the ``modules/``/``worktrees/``
-    directories in it) is asked for its effective ``core.worktree`` (on-disk,
-    included and user-level configuration), which git resolves relative to that
-    directory: a value leading out of the copy would let git-root discovery
-    return, and the Rust run write, the live project. Returns the git
-    directories.
+    directories in it, and any other directory holding both ``HEAD`` and
+    ``commondir``) has its ``commondir`` pointer contained
+    (:func:`_contain_commondir`) and is then asked for its effective
+    ``core.worktree`` (on-disk, included and user-level configuration), which
+    git resolves relative to that directory: a value leading out of the copy
+    would let git-root discovery return, and the Rust run write, the live
+    project. Returns the git directories.
     """
     gitdirs: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(copy):
@@ -515,12 +550,16 @@ def _check_gitdirs(copy: Path, env: Mapping[str, str] | None = None) -> list[Pat
                 gitdirs.append(Path(dirpath))
             dirnames[:] = [d for d in dirnames if d not in _GIT_DIR_SKIP]
             continue
+        if "HEAD" in filenames and "commondir" in filenames:
+            gitdirs.append(Path(dirpath))
         if ".git" not in filenames:
             continue
         line = (Path(dirpath) / ".git").read_text(encoding="utf-8", errors="replace").strip()
         gitdir = Path(dirpath, line[len("gitdir:"):].strip()) if line.startswith("gitdir:") else None
         if gitdir is None or not _within(Path(os.path.abspath(gitdir)), copy):
             raise NotIsolatable("git directory outside the isolation root (linked worktree or external submodule)")
+    for gitdir in gitdirs:
+        _contain_commondir(gitdir, source, copy)
     git_env = _scrubbed_git_env(env)
     for gitdir in gitdirs:
         label = gitdir.relative_to(copy).as_posix()
@@ -942,8 +981,8 @@ def prepare_isolation(inv: Invocation, argv: Sequence[str], cwd: Path, env: Mapp
             source = root
             copy = workdir / "tree" / root.name
             _copy_tree(root, copy)
-            gitdirs = _check_gitdirs(copy, env)
             _contain_links([source], copy)
+            gitdirs = _check_gitdirs(source, copy, env)
             if env is not None:
                 rust_env = contain_user_env(contain_git_env(env, source, copy), source, copy, workdir)
 
