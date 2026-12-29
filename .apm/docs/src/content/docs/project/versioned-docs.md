@@ -304,10 +304,21 @@ is the earlier single-version build.
 **Kill switch.** Setting `ATLAS_DOCS_PUBLISH` to anything but `true` stops
 every deploy, backfill upload and dispatch; the live site stays as it is.
 
-**Rollback.** Revert the change on `main` and redeploy, or re-run an earlier
-successful production run of `docs.yml`. A bad release archive is replaced
-with `docs-release-asset.yml` (`replace: true`); the next production run picks
-it up. Lowering `maxMinors` hides old versions without deleting their archives.
+**Rollback.**
+
+- **Bad docs change on `main`.** Revert it on `main`. The push redeploys, or
+  dispatch `docs.yml` on `main` with `dry_run: false`.
+- **Re-running an old run is not a rollback.** `docs.yml` lists the releases
+  when it runs, so a re-run of an earlier production run still builds `/atlas/`
+  from the newest eligible release that exists now. At most it rebuilds
+  `/atlas/next/` from that run's older `main` commit. A run from before this
+  design re-runs the old single-version workflow.
+- **Bad docs in a release.** Replace that release's archive with
+  `docs-release-asset.yml` (`replace: true`). The next production run picks it
+  up; the upload job dispatches one. If the release itself is bad, that is a
+  release decision, not a docs one.
+
+Lowering `maxMinors` hides old versions without deleting their archives.
 
 ## Review findings that shaped the design
 
