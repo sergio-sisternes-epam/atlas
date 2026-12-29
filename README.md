@@ -19,7 +19,7 @@ Without Atlas, every agent session starts cold: it searches the tracker, the wik
 - **Git-native truth.** A store is an ordinary Git repository of Markdown pages with YAML frontmatter, or an isolated `atlas` branch of the repository you already have. History, review, branching and backup are plain Git. No telemetry.
 - **Deterministic compile.** `atlas compile` checks the contract, frontmatter, links and layer rules, reports each finding with a stable id, and exits `0` (green), `1` (actionable warnings) or `2` (critical). CI can gate on it.
 - **Deterministic recall.** `grep` by default, SQLite FTS5 (`bm25`) ranking when you opt in, and tiered Reciprocal Rank Fusion across stores. Indexes are local, derived and rebuildable — never the source of truth, never a vector database.
-- **SGM(R) memory layers.** Schema, gist, memory and optional raw evidence. Each layer compresses the one below it, and compile keeps them linked, so a gist cannot silently drift from the memory it summarises.
+- **SGM(R) memory layers.** Schema, gist, memory and optional raw evidence. Each layer compresses the one below it, and compile keeps them linked; when a gist derives from a memory, compile checks that the gist's description still appears in that memory.
 - **Mesh federation.** Mount several stores, address any page as `atlas://<atlas-id>/<path>`, and recall across all of them without merging them. Restricted pages are withheld from mesh results.
 - **OKF interoperability.** Pages follow the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) (OKF v0.2), a vendor-neutral Markdown and frontmatter specification. Format rules come from the separate `okf` skill.
 - **Agent-operable.** Atlas installs as an APM skill. `SKILL.md` routes every intent to one guided path, and a write counts as stored only when compile exits `0`.
@@ -102,7 +102,7 @@ release/
 └── YYYY-MM-DD-slug-hash8.raw.md   R  raw      optional, immutable source capture
 ```
 
-Compile enforces the links: every gist is listed by a schema in its folder, every schema is cued by its folder's `index.md`, and a gist's claim must still appear in its memory parent. Read [SGM(R) memory layers](https://sergio-sisternes-epam.github.io/atlas/concepts/memory-layers/).
+Compile enforces the links: every gist is listed by a schema in its folder, every schema is cued by its folder's `index.md`, and, when a gist has a non-empty `description` and `derived_from` parents of `type: memory`, that description must still appear in at least one of them. Parents of other types, such as decisions or experiences, are not text-checked. Read [SGM(R) memory layers](https://sergio-sisternes-epam.github.io/atlas/concepts/memory-layers/).
 
 ### The rest, in brief
 
