@@ -104,7 +104,7 @@ Classes: auto = apply does it; opt-in = needs --include-opt-in; confirm = needs 
   - create gist for retries/jitter.memory.md from the evidence pack (plain parent description)
 ```
 
-`helper 0.15.0` is the helper's package version. `0.13.0` is the contract's base stamp, written by `atlas init`.
+`helper 0.15.0` is the helper's package version, the Atlas release. `0.13.0` is the contract's [base stamp](/atlas/reference/contract/#atlas_release-stamps), written by `atlas init`; it is a contract-format version, not a release.
 
 Plan exits 0 when there are no tasks (skip review and apply), 1 when tasks are listed, and 2 when refused.
 

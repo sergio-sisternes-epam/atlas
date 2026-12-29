@@ -56,7 +56,7 @@ atlas schema upgrade [--root <store>] [--to 2.0] [--apply | --dry-run] [--json]
 
 - the contract is already 2.0;
 - it has a root key that SCHEMA 2.0 does not know (`unknown_keys`);
-- the target would fail the 2.0 store schema or the capabilities check, for example invalid `capabilities` limits or a `capabilities` block without the `"0.14.0"` stamp (`target_errors`);
+- the target would fail the 2.0 store schema or the capabilities check, for example invalid `capabilities` limits or a `capabilities` block without the [capability stamp](/atlas/reference/contract/#atlas_release-stamps) `"0.14.0"` (`target_errors`);
 - the installed overlays, merged into the target, would fail validation (`target_errors` prefixed `installed overlays:`).
 
 `capabilities` is a known root key: an empty block or configured `raw` and `jdex` limits pass through unchanged. The text preview prints only `ok=False` and any `unknown keys`; use `--json` to see `target_errors`. A real run and the full matrix of capability cases are in [Upgrade a store](/atlas/guides/upgrade-a-store/#step-4-move-to-schema-20-and-turn-on-ranked-recall).
