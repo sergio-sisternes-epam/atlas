@@ -82,7 +82,7 @@ jobs:
       ASTRO_TELEMETRY_DISABLED: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -133,7 +133,7 @@ jobs:
           npm run build
 
       - name: Upload next build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: atlas-docs-next
           path: .apm/docs/dist
@@ -166,7 +166,7 @@ jobs:
       backfilled: ${{ steps.releases.outputs.backfilled }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Full history brings the release tags that archives are verified
@@ -181,7 +181,7 @@ jobs:
           cache-dependency-path: .apm/docs/package-lock.json
 
       - name: Download next build
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: atlas-docs-next
           path: ${{ runner.temp }}/next
@@ -269,7 +269,7 @@ jobs:
 
       - name: Upload assembled site preview
         if: env.PRODUCTION != 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: atlas-docs-site
           path: ${{ runner.temp }}/site
@@ -278,7 +278,7 @@ jobs:
 
       - name: Upload backfilled release archives
         if: env.PRODUCTION == 'true' && steps.releases.outputs.backfilled == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: atlas-docs-backfill
           path: ${{ runner.temp }}/backfill
@@ -287,7 +287,7 @@ jobs:
 
       - name: Upload Pages artefact
         if: env.PRODUCTION == 'true'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           # The contents of the staging directory; Pages adds the /atlas/ prefix.
           path: ${{ runner.temp }}/site
@@ -331,7 +331,7 @@ jobs:
       REPO: ${{ github.repository }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -342,7 +342,7 @@ jobs:
           node-version-file: .apm/docs/.nvmrc
 
       - name: Download backfilled archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: atlas-docs-backfill
           path: ${{ runner.temp }}/backfill
