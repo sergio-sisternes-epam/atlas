@@ -195,11 +195,11 @@ test('release selection fails closed unless every selected tag commit is on main
 	writeFileSync(config, JSON.stringify({ maxMinors: 5, previewBranches: [] }));
 	const plan = join(work, 'plan.json');
 	const rel = (tag, prerelease = false) => ({ tag_name: tag, draft: false, prerelease });
-	const select = (releases, main = 'refs/heads/main') => {
+	const select = (releases, main = 'refs/heads/main', repoDir = repo) => {
 		rmSync(plan, { force: true });
 		writeFileSync(join(work, 'releases.json'), JSON.stringify([releases]));
 		return spawnSync(process.execPath, [
-			SELECT_SCRIPT, 'select', '--releases', join(work, 'releases.json'), '--repo', repo, '--out', plan, '--config', config,
+			SELECT_SCRIPT, 'select', '--releases', join(work, 'releases.json'), '--repo', repoDir, '--out', plan, '--config', config,
 			...(main ? ['--main', main] : []),
 		], { encoding: 'utf8' });
 	};
@@ -207,6 +207,12 @@ test('release selection fails closed unless every selected tag commit is on main
 	let run = select([rel('v0.15.0')]);
 	assert.equal(run.status, 0, run.stderr);
 	assert.deepEqual(JSON.parse(readFileSync(plan, 'utf8')).stable, { tag: 'v0.15.0', version: 'v0.15', commit: onMain });
+	const link = join(work, 'repo-link');
+	symlinkSync(repo, link);
+	run = select([rel('v0.15.0')], 'refs/heads/main', `${link}/`);
+	assert.equal(run.status, 1);
+	assert.match(run.stderr, /repo-link is a symlink/);
+	assert.equal(existsSync(plan), false);
 	// The off-main release would become /atlas/: refused, and no plan is written.
 	run = select([rel('v0.15.0'), rel('v0.16.0')]);
 	assert.equal(run.status, 1);
@@ -278,31 +284,36 @@ test('packing and loading refuse symlinked or non-directory roots', (t) => {
 	// An unrelated tree that a followed root link would pull into the archive.
 	const outside = makeBuild(join(work, 'outside'), '/atlas/');
 	writeFileSync(join(outside, 'unrelated.txt'), 'not docs');
-	symlinkSync(outside, join(work, 'root-link'));
-	symlinkSync(outside, join(work, 'snapshot-link'));
+	const rootLink = join(work, 'root-link');
+	const snapshotLink = join(work, 'snapshot-link');
+	symlinkSync(outside, rootLink);
+	symlinkSync(outside, snapshotLink);
 	writeFileSync(join(work, 'file'), '');
 	const pack = (rootDir, snapshotDir) => packArchive({ rootDir, snapshotDir, metadata: metadata('v0.15.0') });
-	assert.throws(() => pack(join(work, 'root-link'), snapshot), /root-link is a symlink/);
-	assert.throws(() => pack(root, join(work, 'snapshot-link')), /snapshot-link is a symlink/);
+	for (const suffix of ['', '/', '//', '/.']) {
+		assert.throws(() => pack(rootLink + suffix, snapshot), /root-link is a symlink/);
+		assert.throws(() => pack(root, snapshotLink + suffix), /snapshot-link is a symlink/);
+	}
 	assert.throws(() => pack(join(work, 'file'), snapshot), /file is not a directory/);
 	assert.throws(() => pack(root, join(work, 'missing')), /missing does not exist/);
+	assert.throws(() => pack('', snapshot), /directory path is required/);
 	// The CLI refuses before writing anything to --out.
 	const out = join(work, 'out');
 	const cli = spawnSync(process.execPath, [
-		ARCHIVE_SCRIPT, 'pack', '--root', join(work, 'root-link'), '--snapshot', snapshot, '--tag', 'v0.15.0', '--commit', COMMIT, '--out', out,
+		ARCHIVE_SCRIPT, 'pack', '--root', `${rootLink}/`, '--snapshot', snapshot, '--tag', 'v0.15.0', '--commit', COMMIT, '--out', out,
 	], { encoding: 'utf8' });
 	assert.equal(cli.status, 1);
 	assert.match(cli.stderr, /root-link is a symlink/);
 	assert.equal(existsSync(out), false);
 	// Real roots still pack, and the archive directory read back must be real too.
-	const archive = pack(root, snapshot);
+	const archive = pack(`${root}/`, `${snapshot}//`);
 	assert.ok(readArchive(archive).files.has('root/index.html'));
 	const assets = join(work, 'assets');
 	mkdirSync(assets);
 	writeFileSync(join(assets, ARCHIVE_NAME), archive);
 	writeFileSync(join(assets, CHECKSUM_NAME), checksumLine(archive));
 	symlinkSync(assets, join(work, 'assets-link'));
-	assert.throws(() => loadArchiveDir(join(work, 'assets-link')), /assets-link is a symlink/);
+	assert.throws(() => loadArchiveDir(`${join(work, 'assets-link')}/`), /assets-link is a symlink/);
 	assert.equal(verifyArchive({ ...loadArchiveDir(assets), tag: 'v0.15.0', commit: COMMIT }).metadata.tag, 'v0.15.0');
 });
 
@@ -310,6 +321,9 @@ test('ref builds refuse a symlinked .apm, .apm/docs or dist/', (t) => {
 	const work = tempDir(t, 'ref-dirs');
 	const tree = join(work, 'tree');
 	mkdirSync(tree);
+	const treeLink = join(work, 'tree-link');
+	symlinkSync(tree, treeLink);
+	assert.throws(() => siteDirOf(`${treeLink}/`), /tree-link is a symlink/);
 	assert.equal(siteDirOf(tree), null, 'no .apm');
 	mkdirSync(join(tree, '.apm'));
 	assert.equal(siteDirOf(tree), null, 'no .apm/docs');
@@ -318,6 +332,8 @@ test('ref builds refuse a symlinked .apm, .apm/docs or dist/', (t) => {
 	writeFileSync(join(outside, 'docs', 'dist', 'index.html'), '<html></html>');
 	symlinkSync(join(outside, 'docs'), join(tree, '.apm', 'docs'));
 	assert.throws(() => siteDirOf(tree), /docs is a symlink/);
+	const target = join(work, 'target');
+	assert.throws(() => copyDist(join(tree, '.apm', 'docs'), target), /docs is a symlink/);
 	rmSync(join(tree, '.apm'), { recursive: true });
 	symlinkSync(outside, join(tree, '.apm'));
 	assert.throws(() => siteDirOf(tree), /\.apm is a symlink/);
@@ -327,7 +343,6 @@ test('ref builds refuse a symlinked .apm, .apm/docs or dist/', (t) => {
 	assert.equal(site, join(tree, '.apm', 'docs'));
 	// A symlinked dist/ is refused before the target is touched.
 	symlinkSync(join(outside, 'docs', 'dist'), join(site, 'dist'));
-	const target = join(work, 'target');
 	assert.throws(() => copyDist(site, target), /dist is a symlink/);
 	assert.equal(existsSync(target), false);
 	rmSync(join(site, 'dist'));
@@ -450,7 +465,12 @@ test('the assembler places versions, rewrites SEO tags and validates the tree', 
 test('the assembler refuses symlinked input roots before reading, copying or rewriting them', (t) => {
 	const work = tempDir(t, 'assemble-links');
 	const { plan, releases, next, previews } = makeSiteInputs(work);
-	const run = (out) => assemble({ plan, releasesDir: releases, out, nextDir: next, nextRef: OTHER, previewsDir: previews });
+	const run = (out) => assemble({ plan, releasesDir: `${releases}/`, out, nextDir: `${next}/`, nextRef: OTHER, previewsDir: `${previews}/` });
+	const empty = join(work, 'empty');
+	mkdirSync(empty);
+	symlinkSync(empty, join(work, 'site-link'));
+	assert.throws(() => run(`${join(work, 'site-link')}/`), /site-link is a symlink/);
+	assert.deepEqual(readdirSync(empty), []);
 	const snapshot = join(releases, 'v0.15.0', 'snapshot');
 	const cases = [
 		[next, /next is a symlink/],

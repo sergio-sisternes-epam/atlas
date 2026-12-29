@@ -19,7 +19,7 @@
 //   latest/       redirect to /atlas/
 //   versions.json generated last
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import {
 	LATEST_ALIAS,
 	NEXT_PATH,
@@ -29,8 +29,10 @@ import {
 	validateManifest,
 	versionPath,
 } from '../src/lib/versioning.mjs';
-import { assertRealDir, need, parseArgs, validateMetadata } from './docs-archive.mjs';
+import { need, parseArgs, validateMetadata } from './docs-archive.mjs';
+import { assertRealDir, realDirIfPresent } from './real-dir.mjs';
 
+export { assertRealDir };
 export const MAX_SITE_BYTES = 1024 * 1024 * 1024;
 const RESERVED = /^(next|latest|preview|versions\.json|v\d+\.\d+)$/;
 // A complete start tag (quoted values may contain ">"), so attributes that
@@ -65,8 +67,7 @@ export function htmlRefs(html, rel) {
  * @returns {{ path: string, kind: 'file' | 'dir' | 'symlink' | 'other', size: number }[]}
  */
 export function walkTree(dir) {
-	assertRealDir(dir);
-	return walk(dir);
+	return walk(assertRealDir(dir));
 }
 
 /** @param {string} dir @returns {{ path: string, kind: 'file' | 'dir' | 'symlink' | 'other', size: number }[]} */
@@ -89,12 +90,12 @@ function walk(dir) {
  * only the generated /atlas/versions.json is published. @param {string} from @param {string} to
  */
 function copyBuild(from, to) {
-	assertRealDir(from);
-	if (!existsSync(join(from, 'index.html'))) throw new Error(`${from} has no index.html`);
-	const bad = walkTree(from).filter((e) => e.kind === 'symlink' || e.kind === 'other');
+	const root = assertRealDir(from);
+	if (!existsSync(join(root, 'index.html'))) throw new Error(`${from} has no index.html`);
+	const bad = walk(root).filter((e) => e.kind === 'symlink' || e.kind === 'other');
 	if (bad.length) throw new Error(`${from} contains symlinks or special files: ${bad.map((e) => e.path).join(', ')}`);
-	if (existsSync(to) && readdirSync(to).length) throw new Error(`${to} is already populated`);
-	cpSync(from, to, { recursive: true });
+	if (realDirIfPresent(to) && readdirSync(to).length) throw new Error(`${to} is already populated`);
+	cpSync(root, to, { recursive: true });
 	rmSync(join(to, 'versions.json'), { force: true });
 }
 
@@ -213,14 +214,20 @@ export function assemble({ plan, releasesDir, out, nextDir, nextRef, previewsDir
 	const releases = [plan.stable, ...plan.historical];
 	const previews = plan.previews ?? [];
 	// Every input root must be a real directory before anything is read, copied or rewritten.
-	const inputs = [
-		releasesDir,
-		...releases.flatMap((r) => [join(releasesDir, r.tag), join(releasesDir, r.tag, 'root'), join(releasesDir, r.tag, 'snapshot')]),
-		...(nextDir ? [nextDir] : []),
-		...(previewsDir && previews.length ? [previewsDir, ...previews.map((p) => join(previewsDir, p.version))] : []),
-	];
-	for (const dir of inputs) assertRealDir(dir);
-	if (existsSync(out) && readdirSync(out).length) throw new Error(`${out} must be empty`);
+	releasesDir = assertRealDir(releasesDir);
+	for (const release of releases) {
+		const dir = assertRealDir(join(releasesDir, release.tag));
+		assertRealDir(join(dir, 'root'));
+		assertRealDir(join(dir, 'snapshot'));
+	}
+	if (nextDir) nextDir = assertRealDir(nextDir);
+	if (previewsDir && previews.length) {
+		previewsDir = assertRealDir(previewsDir);
+		for (const preview of previews) assertRealDir(join(previewsDir, preview.version));
+	}
+	const existing = realDirIfPresent(out);
+	if (existing && readdirSync(existing).length) throw new Error(`${out} must be empty`);
+	out = existing ?? resolve(out);
 	mkdirSync(out, { recursive: true });
 	for (const release of releases) {
 		const dir = join(releasesDir, release.tag);

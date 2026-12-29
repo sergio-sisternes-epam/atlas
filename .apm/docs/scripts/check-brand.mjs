@@ -14,12 +14,12 @@ const TOKENS_SHA256 = '18c866c28401e681bf370548279facc68611f4f7bf3c3074cdb833296
 const RAW_COLOUR = /#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla)\s*\(/g;
 
 const problems = [];
+const styled = walk(join(SITE_DIR, 'src')).filter((f) => /\.(css|astro)$/.test(f) && f !== TOKENS);
 const digest = createHash('sha256').update(readFileSync(TOKENS)).digest('hex');
 if (digest !== TOKENS_SHA256) {
 	problems.push(`${rel(TOKENS)}: sha256 ${digest} does not match the approved atlas-style snapshot`);
 }
 
-const styled = walk(join(SITE_DIR, 'src')).filter((f) => /\.(css|astro)$/.test(f) && f !== TOKENS);
 for (const file of styled) {
 	const text = readFileSync(file, 'utf8');
 	const css = file.endsWith('.astro') ? [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)] : [{ 0: text, 1: text, index: 0 }];

@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { branchMinor, tagMinor } from '../src/lib/versioning.mjs';
 import { SITE_DIR } from './lib.mjs';
 import { need, parseArgs } from './docs-archive.mjs';
+import { assertRealDir } from './real-dir.mjs';
 
 export const CHANNELS_FILE = join(SITE_DIR, 'release-channels.json');
 export const DOCS_MARKER = '.apm/docs/astro.config.mjs';
@@ -188,7 +189,7 @@ function main() {
 	if (command !== 'select') throw new Error('usage: release-versions.mjs select --releases FILE --out FILE --main REF');
 	const args = parseArgs(rest);
 	need(args, ['releases', 'out', 'main']);
-	const repo = args.repo ?? '.';
+	const repo = assertRealDir(args.repo ?? '.');
 	const config = readChannelsConfig(args.config ?? CHANNELS_FILE);
 	const releases = flattenReleases(JSON.parse(readFileSync(args.releases, 'utf8')));
 	const { selected, skipped } = selectReleases(releases, {

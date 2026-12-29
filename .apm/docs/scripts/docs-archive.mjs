@@ -23,7 +23,9 @@ import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rea
 import { join, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { SITE_ROOT, tagMinor, versionPath } from '../src/lib/versioning.mjs';
+import { assertRealDir } from './real-dir.mjs';
 
+export { assertRealDir };
 export const ARCHIVE_NAME = 'docs-site.tar.gz';
 export const CHECKSUM_NAME = `${ARCHIVE_NAME}.sha256`;
 export const FORMAT = 1;
@@ -106,24 +108,6 @@ export function tarBuffer(entries) {
 }
 
 /**
- * Throw unless `dir` is itself a directory. Uses lstat, so a symlink to a
- * directory is refused instead of followed: reading, packing, copying or
- * rewriting through it would act on whatever the link points at.
- * @param {string} dir
- */
-export function assertRealDir(dir) {
-	let stat;
-	try {
-		stat = lstatSync(dir);
-	} catch (error) {
-		if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') throw new Error(`${dir} does not exist`);
-		throw error;
-	}
-	if (stat.isSymbolicLink()) throw new Error(`${dir} is a symlink; inputs must be real directories`);
-	if (!stat.isDirectory()) throw new Error(`${dir} is not a directory`);
-}
-
-/**
  * Regular files and directories under `dir`, as sorted archive entries below
  * `prefix`. Symlinks and special files fail the pack; `dir` itself must be a
  * real directory (see packArchive).
@@ -154,12 +138,12 @@ function collect(dir, prefix) {
 export function packArchive({ rootDir, snapshotDir, metadata }) {
 	const problems = validateMetadata(metadata);
 	if (problems.length) throw new Error(`invalid metadata: ${problems.join('; ')}`);
-	assertRealDir(rootDir);
-	assertRealDir(snapshotDir);
+	const root = assertRealDir(rootDir);
+	const snapshot = assertRealDir(snapshotDir);
 	const entries = [
 		{ path: 'metadata.json', type: '0', data: Buffer.from(`${JSON.stringify(metadata, null, 2)}\n`) },
-		...collect(rootDir, 'root'),
-		...collect(snapshotDir, 'snapshot'),
+		...collect(root, 'root'),
+		...collect(snapshot, 'snapshot'),
 	];
 	const archive = gzipSync(tarBuffer(entries), { level: 9 });
 	// Read it back with the same checks the assembler applies.
@@ -361,10 +345,10 @@ export function readBoundedFile(path, max) {
  * @param {string} dir @param {typeof LIMITS} [limits]
  */
 export function loadArchiveDir(dir, limits = LIMITS) {
-	assertRealDir(dir);
+	const root = assertRealDir(dir);
 	return {
-		archive: readBoundedFile(join(dir, ARCHIVE_NAME), limits.compressed),
-		checksumText: readBoundedFile(join(dir, CHECKSUM_NAME), CHECKSUM_MAX).toString('utf8'),
+		archive: readBoundedFile(join(root, ARCHIVE_NAME), limits.compressed),
+		checksumText: readBoundedFile(join(root, CHECKSUM_NAME), CHECKSUM_MAX).toString('utf8'),
 	};
 }
 

@@ -15,12 +15,13 @@
 // The ref's .apm/, .apm/docs/ and dist/ must be real directories: a symlink
 // would build, copy or pack files from outside the checked-out ref.
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SITE_ROOT, branchMinor, previewPath, tagMinor, versionPath } from '../src/lib/versioning.mjs';
 import { SITE_DIR } from './lib.mjs';
-import { ARCHIVE_NAME, CHECKSUM_NAME, assertRealDir, need, parseArgs } from './docs-archive.mjs';
+import { ARCHIVE_NAME, CHECKSUM_NAME, need, parseArgs } from './docs-archive.mjs';
+import { assertRealDir, realDirIfPresent } from './real-dir.mjs';
 import { tagCommit } from './release-versions.mjs';
 
 const NO_DOCS_EXIT = 3;
@@ -39,18 +40,9 @@ function git(repo, args) {
  * @param {string} worktree
  */
 export function siteDirOf(worktree) {
-	const apm = join(worktree, '.apm');
-	const site = join(apm, 'docs');
-	for (const dir of [apm, site]) {
-		try {
-			lstatSync(dir);
-		} catch (error) {
-			if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return null;
-			throw error;
-		}
-		assertRealDir(dir);
-	}
-	return site;
+	const tree = assertRealDir(worktree);
+	const apm = realDirIfPresent(join(tree, '.apm'));
+	return apm && realDirIfPresent(join(apm, 'docs'));
 }
 
 /** Check out `ref` into a temporary worktree, run `fn(siteDir | null)`, always clean up. */
@@ -69,13 +61,12 @@ function withWorktree(repo, ref, label, fn) {
 }
 
 /**
- * Replace `target` with a copy of the site's dist/. cpSync would copy a
- * symlinked dist/ as a link that packing then follows, so dist/ must be a real
- * directory. @param {string} siteDir @param {string} target
+ * Validate dist/ before replacing `target`: cpSync would copy a symlink as a
+ * link instead of staging a build. @param {string} siteDir @param {string} target
  */
 export function copyDist(siteDir, target) {
-	const dist = join(siteDir, 'dist');
-	assertRealDir(dist);
+	const site = assertRealDir(siteDir);
+	const dist = assertRealDir(join(site, 'dist'));
 	rmSync(target, { recursive: true, force: true });
 	cpSync(dist, target, { recursive: true });
 }

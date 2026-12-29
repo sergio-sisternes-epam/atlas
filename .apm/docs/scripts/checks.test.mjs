@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveUrl } from './check-links.mjs';
 import { scan } from './check-sanitise.mjs';
-import { SITE_DIR } from './lib.mjs';
+import { SITE_DIR, walk } from './lib.mjs';
 import { checkManifest, readManifest } from './versions.mjs';
 import {
 	DEFAULTS,
@@ -27,11 +27,27 @@ test('relative and anchored links resolve against the page URL', () => {
 	assert.deepEqual(resolveUrl('#top', '/atlas/'), { path: '/atlas/', hash: 'top' });
 });
 
+test('docs checks refuse symlinked and non-directory input roots', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'atlas-docs-walk-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const src = join(dir, 'src');
+	const link = join(dir, 'link');
+	mkdirSync(src);
+	writeFileSync(join(src, 'index.html'), '');
+	symlinkSync(src, link);
+	assert.throws(() => walk(link), /link is a symlink/);
+	assert.throws(() => walk(`${link}/`), /link is a symlink/);
+	assert.throws(() => walk(join(src, 'index.html')), /not a directory/);
+	assert.deepEqual(walk(`${src}/`), [join(src, 'index.html')]);
+	writeFileSync(join(src, 'versions.json'), '[]');
+	assert.throws(() => readManifest(join(link, 'versions.json')), /link is a symlink/);
+});
+
 test('dist checks same-origin pages, assets and fragments but skips other origins and version roots', (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'atlas-docs-links-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const files = [
-		'scripts/check-links.mjs', 'scripts/lib.mjs', 'scripts/versions.mjs',
+		'scripts/check-links.mjs', 'scripts/lib.mjs', 'scripts/real-dir.mjs', 'scripts/versions.mjs',
 		'src/lib/versioning.mjs', 'public/versions.json',
 	];
 	for (const file of files) {
@@ -68,6 +84,12 @@ test('dist checks same-origin pages, assets and fragments but skips other origin
 		{ DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' });
 	assert.equal(snapshot.status, 0, snapshot.stderr);
 	assert.match(snapshot.stdout, /2 internal links and assets/);
+
+	renameSync(join(dir, 'dist'), join(dir, 'other'));
+	symlinkSync(join(dir, 'other'), join(dir, 'dist'));
+	const linked = spawnSync(process.execPath, ['scripts/check-links.mjs'], { cwd: dir, encoding: 'utf8' });
+	assert.equal(linked.status, 2);
+	assert.match(linked.stderr, /dist is a symlink/);
 });
 
 test('sanitiser flags secrets and real addresses but not versions or examples', () => {
