@@ -4,32 +4,63 @@ import manifest from '../../public/versions.json';
 import { SITE_ROOT, resolveDocsEnv } from '../lib/versioning.mjs';
 
 const docs = resolveDocsEnv(process.env);
-// An older snapshot may not appear in its own (tag-time) manifest; always list it.
-const entries = manifest.some((entry) => entry.version === docs.version)
+const ownLabel =
+	docs.channel === 'next' ? 'next (unreleased)' : docs.channel === 'preview' ? `${docs.version} (preview)` : docs.version;
+// A build may not appear in its own (build-time) manifest; always list it.
+const entries = manifest.some((entry) => entry.version === docs.key)
 	? manifest
-	: [...manifest, { label: docs.version, version: docs.version, path: docs.base, latest: false }];
+	: [...manifest, { label: ownLabel, version: docs.key, path: docs.base, latest: docs.isLatest }];
 const options = entries.map((entry) => ({
 	label: entry.label,
 	value: entry.path,
-	selected: entry.version === docs.version,
+	selected: entry.version === docs.key,
 }));
 ---
 
-<atlas-version-switcher data-manifest={`${SITE_ROOT}versions.json`} data-current={docs.version}>
+<atlas-version-switcher
+	data-manifest={`${SITE_ROOT}versions.json`}
+	data-current={docs.key}
+	data-base={docs.base}
+>
 	<Select label="Documentation version" icon="information" options={options} width="7.5em" />
 </atlas-version-switcher>
 
 <script>
-	type Entry = { label: string; version: string; path: string };
+	type Entry = { label: string; version: string; path: string; aliases?: string[] };
+
+	/** The page path inside the current build, for example "concepts/jdex/". */
+	function innerPath(base: string): string {
+		const path = window.location.pathname;
+		return path.startsWith(base) ? path.slice(base.length) : '';
+	}
+
+	/** Open the same page in another version when it exists there, else that version's home. */
+	async function switchTo(target: string, base: string) {
+		const inner = innerPath(base);
+		if (inner) {
+			const candidate = target + inner;
+			try {
+				const res = await fetch(candidate, { method: 'HEAD' });
+				if (res.ok) {
+					window.location.assign(candidate + window.location.hash);
+					return;
+				}
+			} catch {
+				// Fall back to the version home below.
+			}
+		}
+		window.location.assign(target);
+	}
 
 	class AtlasVersionSwitcher extends HTMLElement {
 		connectedCallback() {
 			const select = this.querySelector('select');
 			if (!select) return;
+			const base = this.dataset.base ?? '/';
 			select.addEventListener('change', () => {
-				if (select.value) window.location.assign(select.value);
+				if (select.value) void switchTo(select.value, base);
 			});
-			// The latest build's manifest is authoritative, so older snapshots learn about newer releases.
+			// The assembled site's manifest is authoritative, so every build learns about newer releases.
 			const url = this.dataset.manifest;
 			const current = this.dataset.current;
 			if (!url) return;
@@ -37,11 +68,9 @@ const options = entries.map((entry) => ({
 				.then((res) => (res.ok ? res.json() : null))
 				.then((entries: Entry[] | null) => {
 					if (!Array.isArray(entries) || entries.length === 0) return;
-					const known = entries.some((e) => e.version === current);
-					if (!known) return;
-					select.replaceChildren(
-						...entries.map((e) => new Option(e.label, e.path, false, e.version === current)),
-					);
+					const own = entries.find((e) => e.path === base) ?? entries.find((e) => e.version === current);
+					if (!own) return;
+					select.replaceChildren(...entries.map((e) => new Option(e.label, e.path, false, e === own)));
 				})
 				.catch(() => {});
 		}

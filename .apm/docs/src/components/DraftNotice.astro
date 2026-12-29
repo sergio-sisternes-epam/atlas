@@ -1,9 +1,10 @@
 ---
-// Subtle notice on the latest docs while they describe an untagged release.
-// Deliberately separate from the older-version notice in Banner.astro.
-import { SITE_ROOT, resolveDraftRelease } from '../lib/versioning.mjs';
+// Subtle notice on stable or next docs while they describe an untagged release.
+// Deliberately separate from the channel notices in Banner.astro.
+import { resolveDocsEnv, resolveDraftRelease } from '../lib/versioning.mjs';
 
 const release = resolveDraftRelease(process.env);
+const { base } = resolveDocsEnv(process.env);
 ---
 
 {
@@ -11,7 +12,7 @@ const release = resolveDraftRelease(process.env);
 		<div class="atlas-draft" role="note" data-pagefind-ignore>
 			<span class="atlas-draft__label">{release} draft</span>
 			These pages describe {release}, which is not tagged yet; the CLI and package report the
-			previous release until it ships. <a href={`${SITE_ROOT}project/changelog/`}>See the changelog</a>.
+			previous release until it ships. <a href={`${base}project/changelog/`}>See the changelog</a>.
 		</div>
 	)
 }

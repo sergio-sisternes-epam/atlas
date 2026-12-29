@@ -113,11 +113,15 @@ test('manifest validation rejects unsafe or inconsistent entries', () => {
 });
 
 test('docs env defaults to the latest build at /atlas/ and guards snapshot bases', () => {
-	assert.deepEqual(resolveDocsEnv({}), { base: '/atlas/', version: 'v0.15', isLatest: true, siteRoot: '/atlas/' });
+	assert.deepEqual(resolveDocsEnv({}), {
+		base: '/atlas/', version: 'v0.15', isLatest: true, channel: 'stable', key: 'v0.15', siteRoot: '/atlas/',
+	});
 	assert.deepEqual(resolveDocsEnv({ DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' }), {
 		base: '/atlas/v0.14/',
 		version: 'v0.14',
 		isLatest: false,
+		channel: 'historical',
+		key: 'v0.14',
 		siteRoot: '/atlas/',
 	});
 	assert.throws(() => resolveDocsEnv({ DOCS_IS_LATEST: 'false' }), /always serves the latest/);

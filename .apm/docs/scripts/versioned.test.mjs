@@ -1,0 +1,332 @@
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { test } from 'node:test';
+import {
+	ARCHIVE_NAME,
+	CHECKSUM_NAME,
+	checksumLine,
+	extractArchive,
+	packArchive,
+	parseChecksum,
+	readArchive,
+	tarBuffer,
+	verifyArchive,
+} from './docs-archive.mjs';
+import { checkChannelsConfig, flattenReleases, selectReleases } from './release-versions.mjs';
+import { publishReleaseAsset } from './publish-release-asset.mjs';
+import { assemble, ensureNoindex, rewriteCanonical, validateSite } from './assemble-site.mjs';
+import { SITE_ORIGIN, resolveDocsEnv, resolveDraftRelease, validateManifest } from '../src/lib/versioning.mjs';
+
+const COMMIT = 'a'.repeat(40);
+const OTHER = 'b'.repeat(40);
+
+function tempDir(t, label) {
+	const dir = mkdtempSync(join(tmpdir(), `atlas-docs-${label}-`));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+/** A tiny build: index, one page linking home, favicon, Pagefind stub. */
+function makeBuild(dir, base, { canonical = true, extra = '' } = {}) {
+	mkdirSync(join(dir, 'guide'), { recursive: true });
+	mkdirSync(join(dir, 'pagefind'), { recursive: true });
+	const head = (path) => (canonical ? `<link rel="canonical" href="${SITE_ORIGIN}${base}${path}"/>` : '');
+	writeFileSync(join(dir, 'index.html'), `<html><head>${head('')}<link rel="icon" href="${base}favicon.svg"></head><body><a href="${base}guide/">Guide</a>${extra}</body></html>`);
+	writeFileSync(join(dir, 'guide', 'index.html'), `<html><head>${head('guide/')}</head><body><a href="../">Home</a></body></html>`);
+	writeFileSync(join(dir, 'favicon.svg'), '<svg/>');
+	writeFileSync(join(dir, 'pagefind', 'pagefind.js'), '');
+	writeFileSync(join(dir, 'versions.json'), '[]');
+	return dir;
+}
+
+function metadata(tag, commit = COMMIT) {
+	const version = tag.replace(/\.\d+$/, '');
+	return { format: 1, tag, commit, version, bases: { root: '/atlas/', snapshot: `/atlas/${version}/` } };
+}
+
+function makeArchive(t, tag = 'v0.15.0') {
+	const dir = tempDir(t, 'archive');
+	const version = tag.replace(/\.\d+$/, '');
+	makeBuild(join(dir, 'root'), '/atlas/');
+	makeBuild(join(dir, 'snapshot'), `/atlas/${version}/`);
+	return packArchive({ rootDir: join(dir, 'root'), snapshotDir: join(dir, 'snapshot'), metadata: metadata(tag) });
+}
+
+const META = { path: 'metadata.json', data: Buffer.from(JSON.stringify(metadata('v0.15.0'))) };
+const INDEXES = [
+	{ path: 'root/index.html', data: Buffer.from('<html></html>') },
+	{ path: 'snapshot/index.html', data: Buffer.from('<html></html>') },
+];
+const hostile = (...entries) => gzipSync(tarBuffer([META, ...INDEXES, ...entries]));
+
+test('docs env channels map to fixed bases and reject contradictions', () => {
+	assert.deepEqual(resolveDocsEnv({ DOCS_CHANNEL: 'next' }), {
+		base: '/atlas/next/', version: 'v0.15', isLatest: false, channel: 'next', key: 'next', siteRoot: '/atlas/',
+	});
+	assert.equal(resolveDocsEnv({ DOCS_CHANNEL: 'preview', DOCS_VERSION: 'v0.16' }).base, '/atlas/preview/v0.16/');
+	assert.equal(resolveDocsEnv({ DOCS_CHANNEL: 'preview', DOCS_VERSION: 'v0.16' }).key, 'v0.16-preview');
+	// Release tags built before channels existed pass DOCS_IS_LATEST only.
+	assert.equal(resolveDocsEnv({ DOCS_BASE: '/atlas/v0.14/', DOCS_VERSION: 'v0.14', DOCS_IS_LATEST: 'false' }).channel, 'historical');
+	assert.throws(() => resolveDocsEnv({ DOCS_CHANNEL: 'next', DOCS_IS_LATEST: 'true' }), /contradicts/);
+	assert.throws(() => resolveDocsEnv({ DOCS_CHANNEL: 'next', DOCS_BASE: '/atlas/' }), /DOCS_BASE must be \/atlas\/next\//);
+	assert.throws(() => resolveDocsEnv({ DOCS_CHANNEL: 'beta' }), /DOCS_CHANNEL/);
+	assert.equal(resolveDraftRelease({ DOCS_CHANNEL: 'next', DOCS_DRAFT_RELEASE: 'v0.15.1' }), 'v0.15.1');
+	assert.equal(resolveDraftRelease({ DOCS_CHANNEL: 'preview', DOCS_VERSION: 'v0.15', DOCS_DRAFT_RELEASE: 'v0.15.1' }), null);
+});
+
+test('assembled manifest requires channels and refs and keeps keys and paths unique', () => {
+	const stable = { label: 'v0.16 (latest)', version: 'v0.16', path: '/atlas/', latest: true, channel: 'stable', ref: 'v0.16.1', aliases: ['/atlas/latest/', '/atlas/v0.16/'] };
+	const next = { label: 'next', version: 'next', path: '/atlas/next/', latest: false, channel: 'next', ref: COMMIT };
+	const preview = { label: 'v0.17 (preview)', version: 'v0.17-preview', path: '/atlas/preview/v0.17/', latest: false, channel: 'preview', ref: 'release/0.17.0' };
+	const old = { label: 'v0.15', version: 'v0.15', path: '/atlas/v0.15/', latest: false, channel: 'historical', ref: 'v0.15.0' };
+	assert.deepEqual(validateManifest([stable, next, preview, old], { assembled: true }), []);
+	// Legacy entries (no channel) stay valid outside assembled mode.
+	assert.deepEqual(validateManifest([{ label: 'x', version: 'v0.15', path: '/atlas/', latest: true }]), []);
+	const { channel: _drop, ...legacyOld } = old;
+	assert.match(validateManifest([stable, legacyOld], { assembled: true }).join(), /channel is required/);
+	assert.match(validateManifest([{ ...stable, ref: undefined }], { assembled: true }).join(), /release tag ref/);
+	assert.match(validateManifest([stable, { ...next, ref: 'feature; rm -rf /' }]).join(), /next ref/);
+	assert.match(validateManifest([stable, { ...preview, ref: 'release/0.18.0' }]).join(), /preview ref/);
+	assert.match(validateManifest([stable, { ...preview, version: 'v0.17' }]).join(), /like v0\.16-preview/);
+	assert.match(validateManifest([stable, { ...next, latest: true }]).join(), /latest must be true exactly/);
+	assert.match(validateManifest([stable, { ...old, version: 'v0.16', path: '/atlas/v0.16/', ref: 'v0.16.0' }]).join(), /duplicate (version|path)/);
+	assert.match(validateManifest([{ ...stable, aliases: ['/atlas/v0.15/'] }]).join(), /alias/);
+	assert.match(validateManifest([stable, next, { ...next }]).join(), /at most one next/);
+});
+
+test('release selection keeps the newest patch per minor, caps minors and skips ineligible tags', () => {
+	const rel = (tag, extra = {}) => ({ tag_name: tag, draft: false, prerelease: false, ...extra });
+	const releases = flattenReleases([
+		[rel('v0.9.9'), rel('v0.9.10'), rel('v0.10.0'), rel('v0.11.0', { draft: true })],
+		[rel('v0.12.0-rc.1', { prerelease: true }), rel('v0.12.0'), rel('v1.0.0'), rel('nightly'), rel('v0.8.1'), rel('v0.7.0')],
+	]);
+	const checked = [];
+	const { selected, skipped } = selectReleases(releases, {
+		maxMinors: 3,
+		hasDocs: (tag) => {
+			checked.push(tag);
+			return tag !== 'v0.10.0';
+		},
+	});
+	assert.deepEqual(selected, [
+		{ tag: 'v1.0.0', version: 'v1.0' },
+		{ tag: 'v0.12.0', version: 'v0.12' },
+		{ tag: 'v0.9.10', version: 'v0.9' },
+	]);
+	const reasons = Object.fromEntries(skipped.map((s) => [s.tag, s.reason]));
+	assert.match(reasons['v0.9.9'], /superseded by v0\.9\.10/);
+	assert.match(reasons['v0.11.0'], /draft/);
+	assert.match(reasons['v0.12.0-rc.1'], /prerelease/);
+	assert.match(reasons.nightly, /not a stable/);
+	assert.match(reasons['v0.10.0'], /no \.apm\/docs/);
+	assert.match(reasons['v0.8.1'], /retention cap/);
+	// Minors beyond the cap are not even checked.
+	assert.deepEqual(checked, ['v1.0.0', 'v0.12.0', 'v0.10.0', 'v0.9.10']);
+	// A newer patch without a docs site does not hide an older patch that has one.
+	const fallback = selectReleases([rel('v0.15.0'), rel('v0.15.1')], { maxMinors: 5, hasDocs: (tag) => tag === 'v0.15.0' });
+	assert.deepEqual(fallback.selected, [{ tag: 'v0.15.0', version: 'v0.15' }]);
+	assert.match(fallback.skipped.find((x) => x.tag === 'v0.15.1').reason, /no \.apm\/docs/);
+	// A failed lookup is an error, never "absent".
+	assert.throws(
+		() => selectReleases([rel('v0.15.0')], { maxMinors: 5, hasDocs: () => { throw new Error('git failed'); } }),
+		/git failed/,
+	);
+	assert.throws(() => flattenReleases([{ tag_name: 'v1.0.0' }]), /draft\/prerelease/);
+});
+
+test('channels config accepts only release branches as previews', () => {
+	assert.deepEqual(checkChannelsConfig({ maxMinors: 5, previewBranches: ['release/0.16.0'] }), {
+		maxMinors: 5, previewBranches: ['release/0.16.0'],
+	});
+	assert.throws(() => checkChannelsConfig({ maxMinors: 0, previewBranches: [] }), /maxMinors/);
+	assert.throws(() => checkChannelsConfig({ maxMinors: 5, previewBranches: ['main'] }), /release\/0\.16/);
+	assert.throws(() => checkChannelsConfig({ maxMinors: 5, previewBranches: ['release/0.16', 'release/0.16.1'] }), /two preview/);
+});
+
+test('release archives round-trip with checksum and metadata checks', (t) => {
+	const archive = makeArchive(t);
+	const checksumText = checksumLine(archive);
+	const parsed = verifyArchive({ archive, checksumText, tag: 'v0.15.0', commit: COMMIT });
+	assert.ok(parsed.files.has('root/guide/index.html'));
+	assert.ok(parsed.files.has('snapshot/pagefind/pagefind.js'));
+	const dest = join(tempDir(t, 'extract'), 'out');
+	extractArchive(parsed, dest);
+	assert.match(readFileSync(join(dest, 'snapshot', 'index.html'), 'utf8'), /\/atlas\/v0\.15\/guide\//);
+	assert.throws(() => extractArchive(parsed, dest), /not empty/);
+
+	assert.throws(() => verifyArchive({ archive, checksumText: checksumText.replace(/^./, (c) => (c === '0' ? '1' : '0')), tag: 'v0.15.0', commit: COMMIT }), /sha256 mismatch/);
+	assert.throws(() => verifyArchive({ archive, checksumText, tag: 'v0.15.1', commit: COMMIT }), /tag is v0\.15\.0, expected v0\.15\.1/);
+	assert.throws(() => verifyArchive({ archive, checksumText, tag: 'v0.15.0', commit: OTHER }), /commit is/);
+	assert.throws(() => parseChecksum(`${'0'.repeat(64)}  other.tar.gz\n`), /names other\.tar\.gz/);
+	assert.throws(() => parseChecksum('not a checksum'), new RegExp(CHECKSUM_NAME.replace(/\./g, '\\.')));
+});
+
+test('archive reader rejects traversal, links, special files, duplicates and oversized content', () => {
+	const file = (path, data = 'x') => ({ path, data: Buffer.from(data) });
+	const cases = [
+		[hostile(file('root/../../etc/passwd')), /unsafe path.*"\.\."/],
+		[hostile(file('/root/abs.html')), /absolute path/],
+		[hostile(file('outside.txt')), /outside metadata\.json/],
+		[hostile({ path: 'root/link', type: '2', linkname: '/etc/passwd' }), /link entry/],
+		[hostile({ path: 'root/hard', type: '1', linkname: 'root/index.html' }), /link entry/],
+		[hostile({ path: 'root/dev', type: '3' }), /unsupported type "3"/],
+		[hostile({ path: 'root/fifo', type: '6' }), /unsupported type "6"/],
+		[hostile(file('root/index.html')), /duplicate entry/],
+		[hostile(file('root/a'), file('root/a/b')), /both a file and a directory/],
+		[gzipSync(tarBuffer([META, ...INDEXES]).subarray(0, 1024 * 3)), /end-of-archive|truncated/],
+		[gzipSync(tarBuffer([META, INDEXES[0]])), /snapshot\/index\.html is missing/],
+		[gzipSync(tarBuffer(INDEXES)), /metadata\.json is missing/],
+		[Buffer.from('not gzip'), /cannot decompress/],
+	];
+	for (const [archive, pattern] of cases) assert.throws(() => readArchive(archive), pattern);
+	const limits = { compressed: 1 << 20, total: 1 << 20, file: 64, entries: 100 };
+	assert.throws(() => readArchive(hostile(file('root/big.html', 'x'.repeat(65))), limits), /limit 64/);
+	assert.throws(() => readArchive(hostile(...Array.from({ length: 101 }, (_, i) => file(`root/f${i}`))), { ...limits, file: 1024 }), /more than 100 entries/);
+	const bomb = gzipSync(tarBuffer([META, ...INDEXES, file('root/zeros', '\0'.repeat(4 << 20))]));
+	assert.throws(() => readArchive(bomb, { ...limits, file: 8 << 20 }), /cannot decompress|exceeds/);
+	// What the packer writes is always readable.
+	assert.equal(readArchive(hostile(file('root/ok.html'))).files.size, 4);
+});
+
+test('the assembler places versions, rewrites SEO tags and validates the tree', (t) => {
+	const work = tempDir(t, 'assemble');
+	const releases = join(work, 'releases');
+	for (const [tag, version] of [['v0.16.1', 'v0.16'], ['v0.15.0', 'v0.15']]) {
+		makeBuild(join(releases, tag, 'root'), '/atlas/');
+		makeBuild(join(releases, tag, 'snapshot'), `/atlas/${version}/`, { extra: version === 'v0.15' ? '<a href="/atlas/v0.15/only-old/">Old</a>' : '' });
+		writeFileSync(join(releases, tag, 'metadata.json'), JSON.stringify(metadata(tag)));
+	}
+	mkdirSync(join(releases, 'v0.15.0', 'snapshot', 'only-old'));
+	writeFileSync(join(releases, 'v0.15.0', 'snapshot', 'only-old', 'index.html'), `<html><head><link rel="canonical" href="${SITE_ORIGIN}/atlas/v0.15/only-old/"></head></html>`);
+	const next = makeBuild(join(work, 'next'), '/atlas/next/');
+	const previews = join(work, 'previews');
+	makeBuild(join(previews, 'v0.17'), '/atlas/preview/v0.17/');
+	const plan = {
+		stable: { tag: 'v0.16.1', version: 'v0.16', commit: COMMIT },
+		historical: [{ tag: 'v0.15.0', version: 'v0.15', commit: COMMIT }],
+		previews: [{ branch: 'release/0.17.0', version: 'v0.17' }],
+	};
+	const out = join(work, 'site');
+	const manifest = assemble({ plan, releasesDir: releases, out, nextDir: next, nextRef: OTHER, previewsDir: previews });
+	assert.deepEqual(manifest.map((e) => [e.path, e.channel, e.ref]), [
+		['/atlas/', 'stable', 'v0.16.1'],
+		['/atlas/next/', 'next', OTHER],
+		['/atlas/preview/v0.17/', 'preview', 'release/0.17.0'],
+		['/atlas/v0.15/', 'historical', 'v0.15.0'],
+	]);
+	const read = (p) => readFileSync(join(out, p), 'utf8');
+	assert.deepEqual(JSON.parse(read('versions.json')), manifest);
+	assert.equal(existsSync(join(out, 'next', 'versions.json')), false);
+	assert.match(read('latest/index.html'), /http-equiv="refresh" content="0; url=\/atlas\/"/);
+	// Historical canonicals point at the stable page when it exists, else stay put.
+	assert.match(read('v0.15/guide/index.html'), new RegExp(`canonical" href="${SITE_ORIGIN}/atlas/guide/"`));
+	assert.match(read('v0.16/index.html'), new RegExp(`canonical" href="${SITE_ORIGIN}/atlas/"`));
+	assert.match(read('v0.15/only-old/index.html'), new RegExp(`canonical" href="${SITE_ORIGIN}/atlas/v0.15/only-old/"`));
+	assert.match(read('next/index.html'), /<meta name="robots" content="noindex, follow">/);
+	assert.match(read('preview/v0.17/guide/index.html'), /noindex/);
+	assert.match(read('index.html'), /canonical" href="[^"]*\/atlas\/"/);
+	assert.doesNotMatch(read('index.html'), /noindex/);
+	assert.ok(existsSync(join(out, '404.html')));
+	assert.deepEqual(validateSite(out), []);
+
+	// Validation fails closed on broken links, symlinks, size and missing roots.
+	writeFileSync(join(out, 'next', 'broken.html'), '<a href="/atlas/next/missing/">x</a><a href="/elsewhere/">y</a>');
+	symlinkSync('/etc', join(out, 'v0.15', 'escape'));
+	const problems = validateSite(out, { maxBytes: 10 }).join('\n');
+	assert.match(problems, /\/atlas\/next\/missing\/ does not exist/);
+	assert.match(problems, /leaves \/atlas\//);
+	assert.match(problems, /v0\.15\/escape: not a regular file/);
+	assert.match(problems, /GitHub Pages allows 10/);
+	rmSync(join(out, 'v0.15'), { recursive: true });
+	assert.match(validateSite(out).join('\n'), /\/atlas\/v0\.15\/ has no index\.html/);
+
+	// Builds that carry symlinks, reserved names or the wrong metadata are refused.
+	symlinkSync('/etc', join(next, 'escape'));
+	assert.throws(() => assemble({ plan, releasesDir: releases, out: join(work, 'site2'), nextDir: next, previewsDir: previews }), /symlinks/);
+	rmSync(join(next, 'escape'));
+	mkdirSync(join(releases, 'v0.16.1', 'root', 'next'));
+	assert.throws(() => assemble({ plan, releasesDir: releases, out: join(work, 'site3') }), /reserved top-level names: next/);
+	rmSync(join(releases, 'v0.16.1', 'root', 'next'), { recursive: true });
+	const wrongCommit = { ...plan, stable: { ...plan.stable, commit: OTHER } };
+	assert.throws(() => assemble({ plan: wrongCommit, releasesDir: releases, out: join(work, 'site4') }), /commit is/);
+});
+
+test('canonical and noindex rewrites leave unrelated tags alone', () => {
+	const pages = new Set(['guide/index.html']);
+	const html = `<link rel="stylesheet" href="${SITE_ORIGIN}/atlas/v0.15/guide/"><link href="${SITE_ORIGIN}/atlas/v0.15/guide/#x" rel="canonical">`;
+	assert.equal(
+		rewriteCanonical(html, '/atlas/v0.15/', pages),
+		`<link rel="stylesheet" href="${SITE_ORIGIN}/atlas/v0.15/guide/"><link href="${SITE_ORIGIN}/atlas/guide/" rel="canonical">`,
+	);
+	const indexed = '<html><head><meta name="robots" content="noindex"></head></html>';
+	assert.equal(ensureNoindex(indexed), indexed);
+	assert.equal(ensureNoindex('<html><head lang="en"></head></html>'), '<html><head lang="en"><meta name="robots" content="noindex, follow"></head></html>');
+});
+
+test('release asset upload waits for publication, is write-once and verifies what it finds', async (t) => {
+	const good = tempDir(t, 'asset-good');
+	const archive = makeArchive(t);
+	writeFileSync(join(good, ARCHIVE_NAME), archive);
+	writeFileSync(join(good, CHECKSUM_NAME), checksumLine(archive));
+	const bad = tempDir(t, 'asset-bad');
+	writeFileSync(join(bad, ARCHIVE_NAME), archive);
+	writeFileSync(join(bad, CHECKSUM_NAME), `${'0'.repeat(64)}  ${ARCHIVE_NAME}\n`);
+
+	/** Fake gh: `views` are successive release states (null = not found); `remote` is what download returns. */
+	const fake = ({ views, remote = good, uploadFails = false }) => {
+		const calls = [];
+		let i = 0;
+		const gh = (args) => {
+			calls.push(args.join(' '));
+			if (args[1] === 'view') {
+				const state = views[Math.min(i++, views.length - 1)];
+				if (state === null) throw Object.assign(new Error('x'), { stderr: 'release not found' });
+				return JSON.stringify(state);
+			}
+			if (args[1] === 'download') {
+				const dest = args[args.indexOf('--dir') + 1];
+				for (const name of [ARCHIVE_NAME, CHECKSUM_NAME]) copyFileSync(join(remote, name), join(dest, name));
+				return '';
+			}
+			if (args[1] === 'upload' && uploadFails) throw Object.assign(new Error('x'), { stderr: 'already exists' });
+			return '';
+		};
+		return { gh, calls };
+	};
+	const published = (assets = [], extra = {}) => ({ isDraft: false, isPrerelease: false, assets: assets.map((name) => ({ name })), ...extra });
+	const both = [ARCHIVE_NAME, CHECKSUM_NAME];
+	const run = (gh, extra = {}) => publishReleaseAsset({
+		repo: 'example-org/atlas', tag: 'v0.15.0', commit: COMMIT, dir: good, gh, log: () => {}, wait: async () => {}, pollMs: 1, waitMs: 1000, ...extra,
+	});
+
+	let f = fake({ views: [null, { ...published(), isDraft: true }, published()] });
+	assert.deepEqual(await run(f.gh), { uploaded: true, reason: 'uploaded' });
+	assert.equal(f.calls.filter((c) => c.startsWith('release view')).length, 3);
+	assert.ok(f.calls.some((c) => c.startsWith('release upload') && !c.includes('--clobber')));
+
+	f = fake({ views: [{ ...published(), isDraft: true }] });
+	await assert.rejects(run(f.gh, { waitMs: 0 }), /not published within/);
+	assert.ok(!f.calls.some((c) => c.startsWith('release upload')));
+
+	f = fake({ views: [published([], { isPrerelease: true })] });
+	assert.deepEqual(await run(f.gh), { uploaded: false, reason: 'prerelease' });
+
+	f = fake({ views: [published(both)] });
+	assert.deepEqual(await run(f.gh), { uploaded: false, reason: 'exists' });
+	assert.ok(!f.calls.some((c) => c.startsWith('release upload')));
+
+	await assert.rejects(run(fake({ views: [published(both)], remote: bad }).gh), /invalid.*sha256 mismatch/s);
+	await assert.rejects(run(fake({ views: [published([ARCHIVE_NAME])] }).gh), /only docs-site\.tar\.gz/);
+
+	f = fake({ views: [published(both)], remote: bad });
+	assert.deepEqual(await run(f.gh, { replace: true }), { uploaded: true, reason: 'replaced' });
+	assert.ok(f.calls.some((c) => c.startsWith('release upload') && c.includes('--clobber')));
+
+	assert.deepEqual(await run(fake({ views: [published()], uploadFails: true }).gh), { uploaded: false, reason: 'exists' });
+	await assert.rejects(run(fake({ views: [published()], uploadFails: true, remote: bad }).gh), /upload to v0\.15\.0 failed/);
+	// The local archive itself must verify before anything is contacted.
+	await assert.rejects(run(fake({ views: [published()] }).gh, { dir: bad }), /sha256 mismatch/);
+});
