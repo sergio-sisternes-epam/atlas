@@ -1,6 +1,6 @@
 ---
-// Shows an "older version" notice on snapshot builds, then the separate draft
-// notice (latest build only), then any page banner.
+// Channel notice first (historical, next or preview builds; stable builds show
+// none), then the separate draft notice, then any page banner.
 import DefaultBanner from '@astrojs/starlight/components/Banner.astro';
 import DraftNotice from './DraftNotice.astro';
 import { SITE_ROOT, resolveDocsEnv } from '../lib/versioning.mjs';
@@ -9,18 +9,70 @@ const docs = resolveDocsEnv(process.env);
 ---
 
 {
-	!docs.isLatest && (
-		<div class="atlas-outdated" role="note" data-pagefind-ignore>
-			You are viewing documentation for an older version ({docs.version}).{' '}
-			<a href={SITE_ROOT}>Go to the latest documentation</a>.
+	docs.channel === 'historical' && (
+		<atlas-version-notice
+			class="atlas-outdated"
+			role="note"
+			data-pagefind-ignore
+			data-manifest={`${SITE_ROOT}versions.json`}
+			data-version={docs.version}
+		>
+			<span data-older>
+				You are viewing documentation for an older version ({docs.version}).{' '}
+				<a href={SITE_ROOT}>Go to the latest documentation</a>.
+			</span>
+			<span data-current hidden>
+				You are viewing the permanent link for {docs.version}, the current stable release.{' '}
+				<a href={SITE_ROOT}>Go to the main documentation</a>.
+			</span>
+		</atlas-version-notice>
+	)
+}
+{
+	docs.channel === 'next' && (
+		<div class="atlas-outdated atlas-unreleased" role="note" data-pagefind-ignore>
+			Development preview: these pages describe unreleased changes on main and may change before the next
+			release. <a href={SITE_ROOT}>Go to the stable documentation</a>.
+		</div>
+	)
+}
+{
+	docs.channel === 'preview' && (
+		<div class="atlas-outdated atlas-unreleased" role="note" data-pagefind-ignore>
+			Release preview: these pages describe {docs.version}, which is not released yet.{' '}
+			<a href={SITE_ROOT}>Go to the stable documentation</a>.
 		</div>
 	)
 }
 <DraftNotice />
 <DefaultBanner />
 
+<script>
+	// The newest release is served at /atlas/ and also at its /atlas/vX.Y/
+	// permalink; only the published manifest knows which minor is current.
+	class AtlasVersionNotice extends HTMLElement {
+		connectedCallback() {
+			const url = this.dataset.manifest;
+			const version = this.dataset.version;
+			if (!url || !version) return;
+			fetch(url)
+				.then((res) => (res.ok ? res.json() : null))
+				.then((entries: { version: string; latest: boolean }[] | null) => {
+					if (!Array.isArray(entries)) return;
+					if (!entries.some((e) => e.latest && e.version === version)) return;
+					this.querySelector<HTMLElement>('[data-older]')?.setAttribute('hidden', '');
+					this.querySelector<HTMLElement>('[data-current]')?.removeAttribute('hidden');
+				})
+				.catch(() => {});
+		}
+	}
+
+	customElements.define('atlas-version-notice', AtlasVersionNotice);
+</script>
+
 <style>
 	.atlas-outdated {
+		display: block;
 		padding: var(--sl-nav-pad-y) var(--sl-nav-pad-x);
 		background-color: var(--sl-color-orange-low);
 		color: var(--sl-color-orange-high);
@@ -28,6 +80,12 @@ const docs = resolveDocsEnv(process.env);
 		line-height: var(--sl-line-height-headings);
 		text-align: center;
 		text-wrap: balance;
+	}
+
+	.atlas-unreleased {
+		background-color: var(--sl-color-accent-low);
+		color: var(--sl-color-accent-high);
+		border-bottom-color: var(--sl-color-accent);
 	}
 
 	.atlas-outdated a {

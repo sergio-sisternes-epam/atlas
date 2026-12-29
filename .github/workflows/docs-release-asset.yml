@@ -1,0 +1,185 @@
+name: Atlas docs release asset
+
+# Renders the docs of one stable release tag ONCE and attaches the result to
+# its GitHub Release as docs-site.tar.gz + docs-site.tar.gz.sha256:
+#   root/      the tag built for /atlas/      (used while it is the newest release)
+#   snapshot/  the tag built for /atlas/vX.Y/ (its permanent per-minor URL)
+#   metadata.json (format, tag, commit, version, bases)
+# docs.yml (the only Pages publisher) downloads and verifies these archives.
+#
+# - Docs content, config, lockfile and Astro toolchain come from the tag; the
+#   packing scripts come from this workflow's checkout (the tag on a tag push,
+#   main on a manual backfill dispatch). The write-enabled upload job always
+#   runs main's uploader and requires the tag commit to be reachable from main.
+# - Prerelease tags (vX.Y.Z-suffix) and prerelease releases are skipped: docs
+#   are published from stable releases only. Release branches can be previewed
+#   through previewBranches in .apm/docs/release-channels.json instead.
+# - Tags without .apm/docs/astro.config.mjs are skipped with a notice.
+# - Write-once: an existing verified asset is left alone unless replace=true.
+# - The build job is read-only; only the upload job can write release assets,
+#   and only after release.yml has published the release (bounded wait).
+# - After an upload, docs.yml is dispatched on main (releases created with
+#   GITHUB_TOKEN do not trigger release: published workflows). The deploy
+#   itself stays gated by vars.ATLAS_DOCS_PUBLISH in docs.yml.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package, for example v0.15.0 (backfill)
+        required: true
+        type: string
+      replace:
+        description: Replace an existing docs-site.tar.gz on the release (explicit rebuild only)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atlas-docs-release-asset-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Render release docs once
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      skip: ${{ steps.tag.outputs.skip || steps.docs.outputs.skip }}
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.docs.outputs.commit }}
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice title=Docs not packaged::'$tag' is not a stable vX.Y.Z tag (prereleases are not published as docs)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the tag has a docs site
+        id: docs
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          # ls-tree errors fail the step; only an empty listing means "absent".
+          found="$(git ls-tree --name-only "$commit" -- .apm/docs/astro.config.mjs)"
+          if [ "$found" != .apm/docs/astro.config.mjs ]; then
+            echo "::notice title=No docs site::$TAG has no .apm/docs/astro.config.mjs; nothing to package."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG commit=$commit" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Node.js
+        if: steps.tag.outputs.skip != 'true' && steps.docs.outputs.skip != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .apm/docs/.nvmrc
+
+      - name: Build and pack both renders
+        if: steps.tag.outputs.skip != 'true' && steps.docs.outputs.skip != 'true'
+        working-directory: .apm/docs
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          node scripts/build-docs-ref.mjs archive --tag "$TAG" --out "$RUNNER_TEMP/asset"
+          cat "$RUNNER_TEMP/asset/docs-site.tar.gz.sha256" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload archive for the publish job
+        if: steps.tag.outputs.skip != 'true' && steps.docs.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: docs-release-asset
+          path: ${{ runner.temp }}/asset
+          if-no-files-found: error
+          retention-days: 7
+
+  upload:
+    name: Attach to the GitHub Release
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    # release.yml validates before it creates the release; wait up to 20 minutes for it.
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+      REPLACE: ${{ github.event_name == 'workflow_dispatch' && inputs.replace }}
+    steps:
+      - name: Checkout main
+        # The write-enabled job runs main's uploader, never scripts from the tag.
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Tag commit is reachable from main
+        run: |
+          tag_commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          if [ "$tag_commit" != "$COMMIT" ]; then
+            echo "::error title=Tag moved::$TAG now points at $tag_commit, but $COMMIT was built."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" HEAD; then
+            echo "::error title=Tag not on main::$TAG ($COMMIT) is not reachable from main; refusing to publish its docs."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .apm/docs/.nvmrc
+
+      - name: Download archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: docs-release-asset
+          path: ${{ runner.temp }}/asset
+
+      - name: Verify and attach (write-once)
+        id: publish
+        working-directory: .apm/docs
+        run: |
+          node scripts/publish-release-asset.mjs --repo "$REPO" --tag "$TAG" --commit "$COMMIT" \
+            --dir "$RUNNER_TEMP/asset" --replace "$REPLACE" --wait-minutes 20
+
+      - name: Dispatch the docs deploy on main
+        # Also after a verified existing asset, so re-running a job whose
+        # dispatch failed still refreshes Pages.
+        if: steps.publish.outputs.publishable == 'true' && vars.ATLAS_DOCS_PUBLISH == 'true'
+        run: |
+          gh workflow run docs.yml --repo "$REPO" --ref main -f dry_run=false
+          echo "dispatched=docs.yml@main" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -6,11 +6,14 @@ import starlightLinksValidator from 'starlight-links-validator';
 import starlightLlmsTxt from 'starlight-llms-txt';
 import { SITE_ORIGIN, rebaseLinksIntegration, resolveDocsEnv } from './src/lib/versioning.mjs';
 
-// Versioned builds: DOCS_BASE (default /atlas/), DOCS_VERSION (default v0.15)
-// and DOCS_IS_LATEST (default true). /atlas/ serves the latest docs; release
-// snapshots build into /atlas/<version>/ with DOCS_IS_LATEST=false. See
-// src/lib/versioning.mjs and the Contributing page.
+// Versioned builds: DOCS_CHANNEL (stable, historical, next or preview),
+// DOCS_VERSION (default v0.15), DOCS_BASE (derived from the channel) and the
+// legacy DOCS_IS_LATEST. /atlas/ serves the newest release; /atlas/vX.Y/,
+// /atlas/next/ and /atlas/preview/vX.Y/ are separate builds assembled into one
+// Pages site. See src/lib/versioning.mjs and the Versioned docs page.
 const docs = resolveDocsEnv(process.env);
+// Unreleased channels must not compete with the stable docs in search engines.
+const unreleased = docs.channel === 'next' || docs.channel === 'preview';
 
 // The site lives under .apm/docs on purpose: APM never copies .apm/ into a
 // consumer when it installs the Atlas skill, so the docs cannot leak.
@@ -33,6 +36,7 @@ export default defineConfig({
 				replacesTitle: false,
 			},
 			favicon: '/favicon.svg',
+			head: unreleased ? [{ tag: 'meta', attrs: { name: 'robots', content: 'noindex, follow' } }] : [],
 			defaultLocale: 'root',
 			locales: {
 				root: { label: 'English', lang: 'en-GB' },
@@ -181,6 +185,7 @@ export default defineConfig({
 					items: [
 						{ label: 'Changelog', slug: 'project/changelog' },
 						{ label: 'Contributing', slug: 'project/contributing' },
+						{ label: 'Versioned docs', slug: 'project/versioned-docs' },
 						{ label: 'Licence and credits', slug: 'project/licence-and-credits' },
 					],
 				},

@@ -1,8 +1,9 @@
 // Shared helpers for the dependency-free docs checks.
-import { readdirSync, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveDocsEnv } from '../src/lib/versioning.mjs';
+import { assertRealDir, realDirIfPresent } from './real-dir.mjs';
 
 export const SITE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DIST_DIR = join(SITE_DIR, 'dist');
@@ -12,16 +13,11 @@ export const TEXT_EXT = /\.(md|mdx|astro|ts|mjs|js|css|json|svg|html|txt|xml|yml
 
 /** Every regular file under `dir`, skipping dependency and build caches. */
 export function walk(dir, skip = new Set(['node_modules', '.astro', 'dist'])) {
+	const root = assertRealDir(dir);
 	const out = [];
-	let entries = [];
-	try {
-		entries = readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return out;
-	}
-	for (const entry of entries) {
+	for (const entry of readdirSync(root, { withFileTypes: true })) {
 		if (skip.has(entry.name)) continue;
-		const full = join(dir, entry.name);
+		const full = join(root, entry.name);
 		if (entry.isDirectory()) out.push(...walk(full, skip));
 		else if (entry.isFile()) out.push(full);
 	}
@@ -41,11 +37,11 @@ export function lineOf(text, index) {
 
 export function requireDist() {
 	try {
-		if (statSync(DIST_DIR).isDirectory()) return;
-	} catch {
-		// fall through
+		if (realDirIfPresent(DIST_DIR)) return;
+		console.error(`dist not found at ${DIST_DIR}; run "npm run build" first.`);
+	} catch (error) {
+		console.error(/** @type {Error} */ (error).message);
 	}
-	console.error(`dist not found at ${DIST_DIR}; run "npm run build" first.`);
 	process.exit(2);
 }
 

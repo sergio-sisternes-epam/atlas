@@ -196,7 +196,9 @@ npm run dev          # local development server; open the /atlas/ path it prints
 | `npm run build` | Production build (the Starlight links validator fails on any broken internal link), then the output checks: every internal link and `#anchor` resolves, sanitisation, banned domains. |
 | `npm run preview` | Serve the built `dist/`. |
 | `npm run test:scripts` | Unit tests for the check scripts and the versioning logic. |
-| `npm run build:snapshots` | After `build`, rebuild each older version from its release tag into `dist/<version>/`. |
+| `npm run build:next` | Build the `next` channel (`/atlas/next/`) into `dist/`. |
+| `npm run build:release-archive -- --tag vX.Y.Z --out DIR` | Render a release tag twice and pack `docs-site.tar.gz` (see [Versioned docs](/atlas/project/versioned-docs/)). |
+| `npm run assemble -- --plan FILE --releases DIR --out DIR --next DIR` | Assemble and validate the multi-version site from verified builds. |
 
 `node_modules/`, `dist/` and `.astro/` are ignored both by `.apm/docs/.gitignore`
 and by anchored entries in the root `.gitignore`.
@@ -226,74 +228,64 @@ and by anchored entries in the root `.gitignore`.
 ### Building and publishing in CI
 
 The **Atlas docs (Astro)** workflow (`.github/workflows/docs.yml`) runs on
-pull requests and pushes to `main` that touch `.apm/docs/**` or the workflow
-file itself, and on manual dispatch: it installs with `npm ci`, runs
-`test:scripts`, `check` and `build`, and uploads the built site as a preview
-artefact on pull requests. It has `contents: read`
-only. The deploy job is opt-in: it runs only on a manual dispatch from `main`
-with `publish` set **and** the repository variable `ATLAS_DOCS_PUBLISH` set to
-`true`, and only that job receives `pages: write` and `id-token: write`.
+pull requests and pushes to `main` or `release/**` that touch `.apm/docs/**`
+or the workflow file itself, and on manual dispatch. It installs with
+`npm ci`, runs `test:scripts`, `check` and `build`, builds the `next` channel,
+then assembles every published version into one site and validates it. Pull
+requests and dry runs upload the assembled site as the `atlas-docs-site`
+artefact. It is the only workflow that deploys GitHub Pages: the deploy job
+runs only on `main`, for a push or a dispatch with `dry_run` turned off, and
+only while the repository variable `ATLAS_DOCS_PUBLISH` is `true`; only that
+job receives `pages: write` and `id-token: write`.
 
 ### Versioned documentation
 
-`/atlas/` always serves the latest documentation, built from `main`. Each
-older release is a **snapshot** served from `/atlas/<version>/` (for example
-`/atlas/v0.15/`), and the version menu in the top bar switches between them.
+`/atlas/` serves the newest release, `/atlas/vX.Y/` each retained minor,
+`/atlas/next/` the unreleased `main`, and `/atlas/latest/` redirects to
+`/atlas/`. Each release is rendered once by
+`.github/workflows/docs-release-asset.yml` into a checksummed
+`docs-site.tar.gz` release asset, and the version menu reads the generated
+`/atlas/versions.json` at runtime. [Versioned docs](/atlas/project/versioned-docs/)
+explains the design, the security checks, backfill and rollout.
 
-- **One manifest.** `.apm/docs/public/versions.json` lists every published
-  version: `label`, `version` (such as `v0.15`), `path` and `latest`. The
-  latest entry uses `/atlas/` and has no `ref`; every older entry uses
-  `/atlas/<version>/` and a release tag `ref` (such as `v0.15.0`).
-  `npm run check` validates it, and the version menu on every published version
-  reads the latest copy, so older snapshots also list newer releases.
-- **Three build variables.** `astro.config.mjs` reads `DOCS_BASE` (default
-  `/atlas/`), `DOCS_VERSION` (default `v0.15`) and `DOCS_IS_LATEST` (default
-  `true`); the defaults live in `src/lib/versioning.mjs`. A build with `DOCS_IS_LATEST=false` shows a banner saying that the
-  reader is viewing an older version, with a link to the latest docs. Content
-  links stay written as `/atlas/...`; snapshot builds rewrite them to their
-  own base.
-- **A separate draft notice.** While the latest docs describe an untagged
-  release, `DOCS_DRAFT_RELEASE` (default in `src/lib/versioning.mjs`; empty
-  since `v0.15.0` was tagged) makes the latest build show a small draft notice,
-  such as `v0.15.1 draft` (`src/components/DraftNotice.astro`). It is
-  independent of the older-version banner: snapshot builds never show it, and
-  an empty value turns it off. The value must belong to `DOCS_VERSION`.
-- **No copied Markdown.** `npm run build:snapshots` checks out each older
-  entry's tag in a temporary Git worktree, builds its `.apm/docs` with that
-  entry's base, and copies the result into `dist/<version>/`. The workflow
-  runs it after the latest build, with full history so that tags are
-  available. Permissions and the publish gate stay the same.
-
-To cut a release, move the old latest entry into a snapshot entry and add the
-new latest. For example, when v0.16 ships:
-
-```json
-[
-  { "label": "v0.16 (latest)", "version": "v0.16", "path": "/atlas/", "latest": true },
-  { "label": "v0.15", "version": "v0.15", "path": "/atlas/v0.15/", "latest": false, "ref": "v0.15.0" }
-]
-```
+- **Build variables.** `astro.config.mjs` reads `DOCS_CHANNEL` (`stable`,
+  `historical`, `next` or `preview`), `DOCS_VERSION` (default `v0.15`),
+  `DOCS_BASE` (derived from the channel) and the legacy `DOCS_IS_LATEST`; the
+  defaults live in `src/lib/versioning.mjs`. Content links stay written as
+  `/atlas/...`; non-root builds rewrite them to their own base.
+- **A separate draft notice.** While `main` describes an untagged release,
+  `DOCS_DRAFT_RELEASE` (default in `src/lib/versioning.mjs`; empty since
+  `v0.15.0` was tagged) makes stable and next builds show a small draft
+  notice, such as `v0.15.1 draft` (`src/components/DraftNotice.astro`).
+  Release archives are always built with it empty. The value must belong to
+  `DOCS_VERSION`.
+- **Fallback manifest.** `.apm/docs/public/versions.json` lists the stable
+  entry this checkout describes; it only fills the menu before the runtime
+  manifest loads. `npm run check` validates it.
+- **Retention and previews.** `.apm/docs/release-channels.json` sets how many
+  minors stay online (`maxMinors`) and which release branches are published
+  as previews (`previewBranches`, empty by default).
 
 Release checklist for the documentation site:
 
 1. Before tagging a release, set the `DOCS_DRAFT_RELEASE` default in
-   `src/lib/versioning.mjs` to `''` so the tagged sources (and the snapshot
-   later built from them) carry no draft notice.
-2. Make sure the release tag contains `.apm/docs/astro.config.mjs`;
-   `npm run build:snapshots` fails for a tag without the site.
-3. When the next line starts, update the manifest as above and the
-   `DOCS_VERSION` default in `src/lib/versioning.mjs`; `npm run test:scripts`
-   and `npm run check` fail until it matches the latest entry. Update the
-   default-version assertions in `scripts/checks.test.mjs`, which hard-code
-   the current line (`v0.15`), and set `DOCS_DRAFT_RELEASE` to the next
-   untagged release if the latest docs describe one.
+   `src/lib/versioning.mjs` to `''`.
+2. Make sure the release tag contains `.apm/docs/astro.config.mjs`; tags
+   without it are skipped with a notice.
+3. When the next line starts, update the `DOCS_VERSION` default in
+   `src/lib/versioning.mjs` and the stable entry in `public/versions.json`;
+   `npm run test:scripts` and `npm run check` fail until they match. Update
+   the default-version assertions in `scripts/checks.test.mjs` and
+   `scripts/versioned.test.mjs`, which hard-code the current line (`v0.15`).
 
 ## Sources
 
 `CONTRIBUTING.md`, `.github/workflows/ci.yml`, `.github/workflows/docs.yml`,
 `.github/workflows/docs-site.yml`, `.gitattributes`, `.gitignore`,
 `.apm/docs/package.json`, `.apm/docs/public/versions.json`,
-`.apm/docs/src/lib/versioning.mjs`, `.apm/docs/scripts/build-snapshots.mjs`,
+`.apm/docs/src/lib/versioning.mjs`, `.apm/docs/scripts/build-docs-ref.mjs`,
+`.apm/docs/scripts/assemble-site.mjs`, `.apm/docs/release-channels.json`,
+`.github/workflows/docs-release-asset.yml`,
 `.apm/docs/scripts/checks.test.mjs`, `.apm/docs/src/components/DraftNotice.astro`,
 `apm.yml`, `scripts/test_ci_activation.py`,
 `scripts/test_vally_evals.py`, `.github/workflows/rust-ci.yml`,

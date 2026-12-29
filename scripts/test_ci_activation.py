@@ -33,6 +33,7 @@ RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 RUST_RELEASE_WORKFLOW = ROOT / ".github/workflows/rust-release.yml"
 DOCS_SITE_WORKFLOW = ROOT / ".github/workflows/docs-site.yml"
 DOCS_WORKFLOW = ROOT / ".github/workflows/docs.yml"
+DOCS_ASSET_WORKFLOW = ROOT / ".github/workflows/docs-release-asset.yml"
 DOCS_SITE_ROOT = ROOT / ".apm/docs"
 GITATTRIBUTES = ROOT / ".gitattributes"
 
@@ -442,7 +443,13 @@ class DocsBranchGuardContractTests(unittest.TestCase):
         self.assertNotIn("uses:", text)
 
     def test_guarded_workflows_have_no_continue_on_error(self) -> None:
-        for workflow in (CI_WORKFLOW, RELEASE_WORKFLOW, DOCS_SITE_WORKFLOW, DOCS_WORKFLOW):
+        for workflow in (
+            CI_WORKFLOW,
+            RELEASE_WORKFLOW,
+            DOCS_SITE_WORKFLOW,
+            DOCS_WORKFLOW,
+            DOCS_ASSET_WORKFLOW,
+        ):
             with self.subTest(workflow=workflow.name):
                 self.assertNotIn(
                     "continue-on-error", workflow.read_text(encoding="utf-8")
@@ -481,29 +488,111 @@ class AstroDocsSiteContractTests(unittest.TestCase):
         triggers = workflow_triggers(workflow)
         for event in ("pull_request", "push"):
             self.assertIn(".apm/docs/**", triggers[event]["paths"])
-        self.assertEqual(["main"], triggers["push"]["branches"])
+        self.assertEqual(["main", "release/**"], triggers["push"]["branches"])
+        self.assertEqual(["published"], triggers["release"]["types"])
+        dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertIs(True, dispatch_inputs["dry_run"]["default"])
+        self.assertIs(False, dispatch_inputs["rebuild_all"]["default"])
         build = workflow["jobs"]["build"]
         self.assertNotIn("permissions", build)
         self.assertEqual(".apm/docs", build["defaults"]["run"]["working-directory"])
         runs = [step.get("run", "") for step in build["steps"]]
         for command in ("npm ci", "npm run test:scripts", "npm run check", "npm run build"):
             self.assertIn(command, runs)
-        deploy = workflow["jobs"]["deploy"]
-        self.assertEqual("build", deploy["needs"])
-        self.assertEqual({"pages": "write", "id-token": "write"}, deploy["permissions"])
-        for gate in (
-            "github.event_name == 'workflow_dispatch'",
+        self.assertNotIn("permissions", workflow["jobs"]["assemble"])
+        # Releases tagged off main are refused before assembly (fail closed).
+        select = workflow_step(DOCS_WORKFLOW, "assemble", "Select release versions")
+        self.assertIn("--main refs/remotes/origin/main", select["run"])
+        assemble_steps = [step.get("name") for step in workflow["jobs"]["assemble"]["steps"]]
+        self.assertLess(
+            assemble_steps.index("Select release versions"),
+            assemble_steps.index("Fetch, verify and extract release archives"),
+        )
+        for job in ("assemble", "backfill-release-assets"):
+            checkout = next(
+                step
+                for step in workflow["jobs"][job]["steps"]
+                if "actions/checkout@" in step.get("uses", "")
+            )
+            self.assertEqual(0, checkout["with"]["fetch-depth"])
+        deploy_gates = (
             "github.ref == 'refs/heads/main'",
-            "inputs.publish",
+            "github.event_name == 'push'",
+            "github.event_name == 'workflow_dispatch' && !inputs.dry_run",
             "vars.ATLAS_DOCS_PUBLISH == 'true'",
-        ):
+        )
+        deploy = workflow["jobs"]["deploy"]
+        self.assertEqual("assemble", deploy["needs"])
+        self.assertEqual({"pages": "write", "id-token": "write"}, deploy["permissions"])
+        self.assertEqual("github-pages", deploy["environment"]["name"])
+        for gate in deploy_gates:
             self.assertIn(gate, deploy["if"])
+        self.assertNotIn("pull_request", deploy["if"])
+        backfill = workflow["jobs"]["backfill-release-assets"]
+        self.assertEqual({"contents": "write"}, backfill["permissions"])
+        for gate in deploy_gates:
+            self.assertIn(gate, backfill["if"])
+        self.assertNotIn("--replace true", text)
+        self.assertNotIn("--clobber", text)
+        dispatch = workflow["jobs"]["dispatch-main"]
+        self.assertEqual({"actions": "write", "contents": "read"}, dispatch["permissions"])
+        self.assertIn("vars.ATLAS_DOCS_PUBLISH == 'true'", dispatch["if"])
+        # docs.yml is the only workflow that may deploy Pages.
         self.assertEqual(1, text.count("pages: write"))
-        external_use = re.compile(r"^\s*(?:-\s+)?uses:\s+(\S+)", re.MULTILINE)
-        refs = external_use.findall(text)
-        self.assertTrue(refs)
-        for ref in refs:
-            self.assertRegex(ref, r"^[^@\s]+@[0-9a-f]{40}$")
+        for other in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            if other != DOCS_WORKFLOW:
+                with self.subTest(workflow=other.name):
+                    other_doc = yaml.safe_load(other.read_text(encoding="utf-8"))
+                    scopes = [other_doc.get("permissions")] + [
+                        job.get("permissions") for job in other_doc.get("jobs", {}).values()
+                    ]
+                    for scope in scopes:
+                        if isinstance(scope, dict):
+                            self.assertNotEqual("write", scope.get("pages"))
+                    steps = [
+                        step
+                        for job in other_doc.get("jobs", {}).values()
+                        for step in job.get("steps", [])
+                    ]
+                    for step in steps:
+                        self.assertNotIn("deploy-pages@", step.get("uses", ""))
+        self.assertNotIn("actions/cache", text)
+        assert_pinned(self, text)
+
+    def test_docs_release_asset_workflow_builds_read_only_and_uploads_write_once(self) -> None:
+        text = DOCS_ASSET_WORKFLOW.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(text)
+        self.assertEqual({"contents": "read"}, workflow["permissions"])
+        triggers = workflow_triggers(workflow)
+        self.assertEqual(["v*"], triggers["push"]["tags"])
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertTrue(inputs["tag"]["required"])
+        self.assertIs(False, inputs["replace"]["default"])
+        build = workflow["jobs"]["build"]
+        self.assertNotIn("permissions", build)
+        upload = workflow["jobs"]["upload"]
+        self.assertEqual("build", upload["needs"])
+        self.assertEqual({"contents": "write", "actions": "write"}, upload["permissions"])
+        checkout = next(step for step in upload["steps"] if "actions/checkout@" in step.get("uses", ""))
+        self.assertEqual("main", checkout["with"]["ref"])
+        runs = "\n".join(step.get("run", "") for step in upload["steps"])
+        self.assertIn('git merge-base --is-ancestor "$COMMIT" HEAD', runs)
+        self.assertIn("scripts/publish-release-asset.mjs", runs)
+        self.assertIn("--wait-minutes 20", runs)
+        self.assertIn("gh workflow run docs.yml", runs)
+        self.assertIn("--ref main", runs)
+        self.assertNotIn("--clobber", text)
+        # release.yml keeps its guards; this workflow never edits it.
+        self.assertNotIn("docs-site.tar.gz", RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+        assert_pinned(self, text)
+
+
+def assert_pinned(case: unittest.TestCase, text: str) -> None:
+    external_use = re.compile(r"^\s*(?:-\s+)?uses:\s+(\S+)", re.MULTILINE)
+    refs = external_use.findall(text)
+    case.assertTrue(refs)
+    for ref in refs:
+        case.assertRegex(ref, r"^[^@\s]+@[0-9a-f]{40}$")
 
 
 def workflow_step(workflow: Path, job: str, name: str) -> dict:
@@ -861,6 +950,63 @@ class WorkflowStepExecutionTests(unittest.TestCase):
                         "docs_confinement=pass\n", self.summary.read_text(encoding="utf-8")
                     )
                 shutil.rmtree(repo)
+
+    def test_docs_backfill_upload_refuses_tags_off_main(self) -> None:
+        step = workflow_step(
+            DOCS_WORKFLOW, "backfill-release-assets", "Attach missing archives (write-once)"
+        )
+        repo = self._repo((".apm/docs/astro.config.mjs",))
+        self._git(repo, "tag", "v0.15.0")
+        on_main = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self._git(repo, "checkout", "-q", "-b", "hotfix")
+        (repo / "fix.md").write_text("fix\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "off main")
+        self._git(repo, "tag", "v0.15.1")
+        off_main = self._git(repo, "rev-parse", "HEAD")
+        self._stub("node", "exit 0\n")
+        runner_temp = self.temp / "runner"
+        env = {
+            "GITHUB_WORKSPACE": str(repo),
+            "RUNNER_TEMP": str(runner_temp),
+            "REPO": "example-org/atlas",
+        }
+
+        def run(*tags: str) -> subprocess.CompletedProcess:
+            shutil.rmtree(runner_temp, ignore_errors=True)
+            for tag in tags:
+                (runner_temp / "backfill" / tag).mkdir(parents=True)
+            self.log.write_text("", encoding="utf-8")
+            return self._run(step, env, cwd=repo)
+
+        # One off-main tag fails the step before anything is uploaded.
+        result = run("v0.15.0", "v0.15.1")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::error title=Tag not on main::v0.15.1 ({off_main})", result.stdout)
+        self.assertEqual([], self._calls("node"))
+
+        result = run("v0.15.0")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(
+            [[
+                "scripts/publish-release-asset.mjs",
+                "--repo", "example-org/atlas",
+                "--tag", "v0.15.0",
+                "--commit", on_main,
+                "--dir", str(runner_temp / "backfill" / "v0.15.0"),
+                "--replace", "false",
+                "--wait-minutes", "0",
+            ]],
+            self._calls("node"),
+        )
+
+        # Without a main ref to check against, the guard fails closed.
+        self._git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+        result = run("v0.15.0")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("::error title=Tag not on main::v0.15.0", result.stdout)
+        self.assertEqual([], self._calls("node"))
 
     def test_docs_stub_guard_passes_for_repository_stub(self) -> None:
         result = self._run(self._stub_step(), {})

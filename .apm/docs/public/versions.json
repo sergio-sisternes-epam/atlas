@@ -1,3 +1,3 @@
 [
-	{ "label": "v0.15 (latest)", "version": "v0.15", "path": "/atlas/", "latest": true }
+	{ "label": "v0.15 (latest)", "version": "v0.15", "path": "/atlas/", "latest": true, "channel": "stable" }
 ]
