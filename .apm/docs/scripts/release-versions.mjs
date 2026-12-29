@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Chooses which releases the assembled Pages site serves.
 //
-//   node scripts/release-versions.mjs select --releases FILE --out FILE [--repo DIR] [--config FILE]
+//   node scripts/release-versions.mjs select --releases FILE --out FILE --main REF [--repo DIR] [--config FILE]
 //
 // --releases is the output of `gh api --paginate --slurp repos/OWNER/REPO/releases`
 // (an array of pages, or one flat array). Published, non-draft, non-prerelease
@@ -9,6 +9,8 @@
 // each minor that has a docs site (.apm/docs/astro.config.mjs) at its tag
 // wins. Minors are taken newest first until `maxMinors` (from
 // release-channels.json) are selected. The newest becomes /atlas/ (stable); the rest are historical.
+// Every selected tag commit must be reachable from --main (the main branch
+// ref); otherwise the run fails rather than publish an off-main release.
 // A git error while checking a tag fails the run: an error is never "absent".
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -149,11 +151,43 @@ export function tagHasDocs(repo, tag) {
 	return out.trim() === DOCS_MARKER;
 }
 
+/**
+ * True when `commit` is reachable from `ref`, false when it is not; any other
+ * git failure (unknown ref or commit) throws. @param {string} repo @param {string} commit @param {string} ref
+ */
+export function isAncestor(repo, commit, ref) {
+	try {
+		execFileSync('git', ['-C', repo, 'merge-base', '--is-ancestor', commit, ref], { stdio: ['ignore', 'ignore', 'pipe'] });
+		return true;
+	} catch (error) {
+		if (/** @type {{ status?: number }} */ (error).status === 1) return false;
+		throw new Error(`cannot check ${commit} against ${ref}: ${String(/** @type {any} */ (error).stderr ?? error).trim()}`);
+	}
+}
+
+/**
+ * Fail closed unless every selected release commit is reachable from main.
+ * docs-release-asset.yml only publishes archives of tags on main; this keeps a
+ * manually published release of an off-main tag from being deployed or backfilled.
+ * @param {{ tag: string, commit: string }[]} selected
+ * @param {(commit: string) => boolean} onMain
+ * @param {string} mainRef shown in the error
+ */
+export function assertOnMain(selected, onMain, mainRef) {
+	const off = selected.filter((s) => !onMain(s.commit));
+	if (off.length) {
+		throw new Error(
+			`${off.map((s) => `${s.tag} (${s.commit})`).join(', ')} not reachable from ${mainRef}; ` +
+				'refusing to publish docs of a release tagged off main (mark it a prerelease or retag it on main)',
+		);
+	}
+}
+
 function main() {
 	const [command, ...rest] = process.argv.slice(2);
-	if (command !== 'select') throw new Error('usage: release-versions.mjs select --releases FILE --out FILE');
+	if (command !== 'select') throw new Error('usage: release-versions.mjs select --releases FILE --out FILE --main REF');
 	const args = parseArgs(rest);
-	need(args, ['releases', 'out']);
+	need(args, ['releases', 'out', 'main']);
 	const repo = args.repo ?? '.';
 	const config = readChannelsConfig(args.config ?? CHANNELS_FILE);
 	const releases = flattenReleases(JSON.parse(readFileSync(args.releases, 'utf8')));
@@ -163,6 +197,7 @@ function main() {
 	});
 	if (selected.length === 0) throw new Error('no published release has a docs site; nothing can serve /atlas/');
 	const withCommits = selected.map((s) => ({ ...s, commit: tagCommit(repo, s.tag) }));
+	assertOnMain(withCommits, (commit) => isAncestor(repo, commit, args.main), args.main);
 	const plan = {
 		stable: withCommits[0],
 		historical: withCommits.slice(1),

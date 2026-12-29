@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+	copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import {
 	ARCHIVE_NAME,
 	CHECKSUM_NAME,
+	LIMITS,
 	checksumLine,
 	extractArchive,
+	loadArchiveDir,
 	packArchive,
 	parseChecksum,
 	readArchive,
@@ -17,11 +23,14 @@ import {
 } from './docs-archive.mjs';
 import { checkChannelsConfig, flattenReleases, selectReleases } from './release-versions.mjs';
 import { publishReleaseAsset } from './publish-release-asset.mjs';
-import { assemble, ensureNoindex, rewriteCanonical, validateSite } from './assemble-site.mjs';
+import { assemble, ensureNoindex, htmlRefs, rewriteCanonical, validateSite } from './assemble-site.mjs';
 import { SITE_ORIGIN, resolveDocsEnv, resolveDraftRelease, validateManifest } from '../src/lib/versioning.mjs';
+import { createVersionSwitch } from '../src/lib/version-switch.mjs';
 
 const COMMIT = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
+const ARCHIVE_SCRIPT = fileURLToPath(new URL('./docs-archive.mjs', import.meta.url));
+const SELECT_SCRIPT = fileURLToPath(new URL('./release-versions.mjs', import.meta.url));
 
 function tempDir(t, label) {
 	const dir = mkdtempSync(join(tmpdir(), `atlas-docs-${label}-`));
@@ -158,6 +167,60 @@ test('release selection keeps the newest patch per minor, caps minors and skips 
 	assert.throws(() => flattenReleases([{ tag_name: 'v1.0.0' }]), /draft\/prerelease/);
 });
 
+test('release selection fails closed unless every selected tag commit is on main', (t) => {
+	const repo = tempDir(t, 'select-repo');
+	const git = (...args) => execFileSync('git', [
+		'-c', 'user.name=Atlas Test', '-c', 'user.email=atlas-test@example.invalid',
+		'-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', '-C', repo, ...args,
+	], { encoding: 'utf8' }).trim();
+	git('init', '-q', '-b', 'main');
+	mkdirSync(join(repo, '.apm', 'docs'), { recursive: true });
+	writeFileSync(join(repo, '.apm', 'docs', 'astro.config.mjs'), '');
+	git('add', '-A');
+	git('commit', '-q', '-m', 'docs site');
+	git('tag', 'v0.15.0');
+	const onMain = git('rev-parse', 'HEAD');
+	// A stable release tagged on a side branch that never reached main.
+	git('checkout', '-q', '-b', 'hotfix');
+	writeFileSync(join(repo, 'fix.md'), 'fix\n');
+	git('add', '-A');
+	git('commit', '-q', '-m', 'off main');
+	git('tag', 'v0.16.0');
+	const offMain = git('rev-parse', 'HEAD');
+	git('checkout', '-q', 'main');
+
+	const work = tempDir(t, 'select-work');
+	const config = join(work, 'channels.json');
+	writeFileSync(config, JSON.stringify({ maxMinors: 5, previewBranches: [] }));
+	const plan = join(work, 'plan.json');
+	const rel = (tag, prerelease = false) => ({ tag_name: tag, draft: false, prerelease });
+	const select = (releases, main = 'refs/heads/main') => {
+		rmSync(plan, { force: true });
+		writeFileSync(join(work, 'releases.json'), JSON.stringify([releases]));
+		return spawnSync(process.execPath, [
+			SELECT_SCRIPT, 'select', '--releases', join(work, 'releases.json'), '--repo', repo, '--out', plan, '--config', config,
+			...(main ? ['--main', main] : []),
+		], { encoding: 'utf8' });
+	};
+
+	let run = select([rel('v0.15.0')]);
+	assert.equal(run.status, 0, run.stderr);
+	assert.deepEqual(JSON.parse(readFileSync(plan, 'utf8')).stable, { tag: 'v0.15.0', version: 'v0.15', commit: onMain });
+	// The off-main release would become /atlas/: refused, and no plan is written.
+	run = select([rel('v0.15.0'), rel('v0.16.0')]);
+	assert.equal(run.status, 1);
+	assert.match(run.stderr, new RegExp(`v0\\.16\\.0 \\(${offMain}\\) not reachable from refs/heads/main`));
+	assert.equal(existsSync(plan), false);
+	// A main ref that cannot be resolved is an error, never "on main".
+	run = select([rel('v0.15.0')], 'refs/remotes/origin/main');
+	assert.equal(run.status, 1);
+	assert.match(run.stderr, /cannot check .* against refs\/remotes\/origin\/main/);
+	assert.match(select([rel('v0.15.0')], null).stderr, /--main is required/);
+	// Marking the off-main release a prerelease takes it out of the selection.
+	run = select([rel('v0.15.0'), rel('v0.16.0', true)]);
+	assert.equal(run.status, 0, run.stderr);
+});
+
 test('channels config accepts only release branches as previews', () => {
 	assert.deepEqual(checkChannelsConfig({ maxMinors: 5, previewBranches: ['release/0.16.0'] }), {
 		maxMinors: 5, previewBranches: ['release/0.16.0'],
@@ -183,6 +246,58 @@ test('release archives round-trip with checksum and metadata checks', (t) => {
 	assert.throws(() => verifyArchive({ archive, checksumText, tag: 'v0.15.0', commit: OTHER }), /commit is/);
 	assert.throws(() => parseChecksum(`${'0'.repeat(64)}  other.tar.gz\n`), /names other\.tar\.gz/);
 	assert.throws(() => parseChecksum('not a checksum'), new RegExp(CHECKSUM_NAME.replace(/\./g, '\\.')));
+});
+
+test('extraction refuses a symlinked or non-directory destination before writing', (t) => {
+	const parsed = readArchive(makeArchive(t));
+	const work = tempDir(t, 'extract-dest');
+	const outside = join(work, 'outside');
+	mkdirSync(outside);
+	const link = join(work, 'link');
+	symlinkSync(outside, link);
+	assert.throws(() => extractArchive(parsed, link), /is a symlink/);
+	symlinkSync(join(work, 'nowhere'), join(work, 'dangling'));
+	assert.throws(() => extractArchive(parsed, join(work, 'dangling')), /is a symlink/);
+	writeFileSync(join(work, 'file'), '');
+	assert.throws(() => extractArchive(parsed, join(work, 'file')), /is not a directory/);
+	// The CLI refuses the destination before it reads the (here missing) archive.
+	const cli = spawnSync(process.execPath, [
+		ARCHIVE_SCRIPT, 'extract', '--dir', join(work, 'no-archive'), '--tag', 'v0.15.0', '--commit', COMMIT, '--dest', link,
+	], { encoding: 'utf8' });
+	assert.equal(cli.status, 1);
+	assert.match(cli.stderr, /is a symlink/);
+	assert.deepEqual(readdirSync(outside), []);
+	assert.equal(existsSync(join(work, 'nowhere')), false);
+});
+
+test('oversized archives are refused before they are read or hashed', async (t) => {
+	const dir = tempDir(t, 'oversized');
+	// Sparse: one byte over the limit without writing 256 MiB. Its checksum is
+	// wrong, so reading and hashing it first would report a mismatch instead.
+	writeFileSync(join(dir, ARCHIVE_NAME), '');
+	truncateSync(join(dir, ARCHIVE_NAME), LIMITS.compressed + 1);
+	writeFileSync(join(dir, CHECKSUM_NAME), `${'0'.repeat(64)}  ${ARCHIVE_NAME}\n`);
+	const tooBig = new RegExp(`is ${LIMITS.compressed + 1} bytes; limit ${LIMITS.compressed}`);
+	assert.throws(() => loadArchiveDir(dir), tooBig);
+	const calls = [];
+	await assert.rejects(
+		publishReleaseAsset({ repo: 'example-org/atlas', tag: 'v0.15.0', commit: COMMIT, dir, gh: (args) => (calls.push(args), ''), log: () => {} }),
+		tooBig,
+	);
+	assert.deepEqual(calls, [], 'nothing is contacted');
+	const cli = spawnSync(process.execPath, [ARCHIVE_SCRIPT, 'verify', '--dir', dir, '--tag', 'v0.15.0', '--commit', COMMIT], { encoding: 'utf8' });
+	assert.equal(cli.status, 1);
+	assert.match(cli.stderr, tooBig);
+	// The checksum file is bounded as well, and both must be regular files.
+	const archive = makeArchive(t);
+	writeFileSync(join(dir, ARCHIVE_NAME), archive);
+	writeFileSync(join(dir, CHECKSUM_NAME), 'x'.repeat(2048));
+	assert.throws(() => loadArchiveDir(dir), /limit 1024/);
+	writeFileSync(join(dir, CHECKSUM_NAME), checksumLine(archive));
+	assert.equal(verifyArchive({ ...loadArchiveDir(dir), tag: 'v0.15.0', commit: COMMIT }).files.size > 0, true);
+	rmSync(join(dir, ARCHIVE_NAME));
+	mkdirSync(join(dir, ARCHIVE_NAME));
+	assert.throws(() => loadArchiveDir(dir), /not a regular file/);
 });
 
 test('archive reader rejects traversal, links, special files, duplicates and oversized content', () => {
@@ -298,6 +413,28 @@ test('the assembler refuses symlinked input roots before reading, copying or rew
 	assert.equal(run(join(work, 'site-ok')).length, 4);
 });
 
+test('a 404 page keeps its unserved canonical link whatever the attribute order', (t) => {
+	const canonical = `${SITE_ORIGIN}/atlas/404/`;
+	const links = [
+		`<link rel="canonical" href="${canonical}">`,
+		`<link href="${canonical}" rel="canonical">`,
+		`<link href="${canonical}" data-note="a > b" rel='canonical'/>`,
+	];
+	for (const link of links) {
+		assert.deepEqual(htmlRefs(`<head>${link}</head><a href="/atlas/">Home</a>`, '404.html'), ['/atlas/'], link);
+		// Only 404 pages are exempt.
+		assert.deepEqual(htmlRefs(`<head>${link}</head>`, 'guide/index.html'), [canonical], link);
+	}
+	// End to end: a stable 404.html with rel after href assembles cleanly.
+	const work = tempDir(t, 'assemble-404');
+	const { plan, releases, next, previews } = makeSiteInputs(work);
+	writeFileSync(join(releases, 'v0.16.1', 'root', '404.html'), `<html><head>${links[1]}</head><body><a href="/atlas/">Home</a></body></html>`);
+	const out = join(work, 'site');
+	assemble({ plan, releasesDir: releases, out, nextDir: next, nextRef: OTHER, previewsDir: previews });
+	assert.match(readFileSync(join(out, '404.html'), 'utf8'), /\/atlas\/404\/" rel="canonical"/);
+	assert.deepEqual(validateSite(out), []);
+});
+
 test('canonical and noindex rewrites leave unrelated tags alone', () => {
 	const pages = new Set(['guide/index.html']);
 	const html = `<link rel="stylesheet" href="${SITE_ORIGIN}/atlas/v0.15/guide/"><link href="${SITE_ORIGIN}/atlas/v0.15/guide/#x" rel="canonical">`;
@@ -373,4 +510,46 @@ test('release asset upload waits for publication, is write-once and verifies wha
 	await assert.rejects(run(fake({ views: [published()], uploadFails: true, remote: bad }).gh), /upload to v0\.15\.0 failed/);
 	// The local archive itself must verify before anything is contacted.
 	await assert.rejects(run(fake({ views: [published()] }).gh, { dir: bad }), /sha256 mismatch/);
+});
+
+test('the version switcher follows only the reader\'s last choice', async () => {
+	const location = { pathname: '/atlas/v0.15/guide/', hash: '#top' };
+	const base = '/atlas/v0.15/';
+	const setup = (fetch) => {
+		const visits = [];
+		return { visits, switchTo: createVersionSwitch({ fetch, navigate: (url) => visits.push(url), location }) };
+	};
+
+	// A server that ignores the abort: the superseded probe still answers, last.
+	const probes = [];
+	let s = setup((url, init) => new Promise((resolve) => probes.push({ url, signal: init.signal, resolve })));
+	const first = s.switchTo('/atlas/v0.14/', base);
+	const second = s.switchTo('/atlas/next/', base);
+	assert.deepEqual(probes.map((p) => [p.url, p.signal.aborted]), [['/atlas/v0.14/guide/', true], ['/atlas/next/guide/', false]]);
+	probes[1].resolve({ ok: true });
+	await second;
+	probes[0].resolve({ ok: true });
+	await first;
+	assert.deepEqual(s.visits, ['/atlas/next/guide/#top']);
+
+	// A fetch that rejects on abort does not fall back to the superseded version's home.
+	const answers = [];
+	s = setup((_url, init) => new Promise((resolve, reject) => {
+		init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+		answers.push(resolve);
+	}));
+	const older = s.switchTo('/atlas/v0.14/', base);
+	const newer = s.switchTo('/atlas/next/', base);
+	await older;
+	answers[1]({ ok: false });
+	await newer;
+	assert.deepEqual(s.visits, ['/atlas/next/']);
+
+	// A single choice: missing page -> version home; offline -> version home.
+	s = setup(async () => ({ ok: false }));
+	await s.switchTo('/atlas/v0.14/', base);
+	assert.deepEqual(s.visits, ['/atlas/v0.14/']);
+	s = setup(async () => { throw new Error('offline'); });
+	await s.switchTo('/atlas/v0.14/', base);
+	assert.deepEqual(s.visits, ['/atlas/v0.14/']);
 });

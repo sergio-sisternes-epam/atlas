@@ -26,37 +26,21 @@ const options = entries.map((entry) => ({
 </atlas-version-switcher>
 
 <script>
+	import { createVersionSwitch } from '../lib/version-switch.mjs';
+
 	type Entry = { label: string; version: string; path: string; aliases?: string[] };
-
-	/** The page path inside the current build, for example "concepts/jdex/". */
-	function innerPath(base: string): string {
-		const path = window.location.pathname;
-		return path.startsWith(base) ? path.slice(base.length) : '';
-	}
-
-	/** Open the same page in another version when it exists there, else that version's home. */
-	async function switchTo(target: string, base: string) {
-		const inner = innerPath(base);
-		if (inner) {
-			const candidate = target + inner;
-			try {
-				const res = await fetch(candidate, { method: 'HEAD' });
-				if (res.ok) {
-					window.location.assign(candidate + window.location.hash);
-					return;
-				}
-			} catch {
-				// Fall back to the version home below.
-			}
-		}
-		window.location.assign(target);
-	}
 
 	class AtlasVersionSwitcher extends HTMLElement {
 		connectedCallback() {
 			const select = this.querySelector('select');
 			if (!select) return;
 			const base = this.dataset.base ?? '/';
+			// A newer choice aborts the previous page probe, so a stale answer never navigates.
+			const switchTo = createVersionSwitch({
+				fetch: (url, init) => fetch(url, init),
+				navigate: (url) => window.location.assign(url),
+				location: window.location,
+			});
 			select.addEventListener('change', () => {
 				if (select.value) void switchTo(select.value, base);
 			});

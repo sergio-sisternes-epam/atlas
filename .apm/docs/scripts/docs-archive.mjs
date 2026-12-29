@@ -19,7 +19,7 @@
 //   node scripts/docs-archive.mjs verify --dir DIR --tag vX.Y.Z --commit SHA
 //   node scripts/docs-archive.mjs extract --dir DIR --tag vX.Y.Z --commit SHA --dest DIR
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { SITE_ROOT, tagMinor, versionPath } from '../src/lib/versioning.mjs';
@@ -37,6 +37,8 @@ export const LIMITS = Object.freeze({
 const TOP_LEVEL = new Set(['root', 'snapshot']);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const BLOCK = 512;
+// One "<sha256>  docs-site.tar.gz" line is 82 bytes.
+const CHECKSUM_MAX = 1024;
 
 // ---------------------------------------------------------------- writing
 
@@ -303,14 +305,72 @@ export function verifyArchive({ archive, checksumText, tag, commit, limits }) {
 }
 
 /**
+ * Read a regular file of at most `max` bytes. The size is checked on the open
+ * descriptor before any buffer is allocated, and a file that grows while it is
+ * read is refused. @param {string} path @param {number} max
+ */
+export function readBoundedFile(path, max) {
+	const fd = openSync(path, 'r');
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) throw new Error(`${path} is not a regular file`);
+		if (stat.size > max) throw new Error(`${path} is ${stat.size} bytes; limit ${max}`);
+		const data = Buffer.alloc(stat.size);
+		let read = 0;
+		while (read < data.length) {
+			const n = readSync(fd, data, read, data.length - read, read);
+			if (n === 0) break;
+			read += n;
+		}
+		if (read !== stat.size || readSync(fd, Buffer.alloc(1), 0, 1, read) !== 0) {
+			throw new Error(`${path} changed while it was read`);
+		}
+		return data;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Load DIR/docs-site.tar.gz and DIR/docs-site.tar.gz.sha256 within their size
+ * limits, so an oversized download is refused before it is read or hashed.
+ * @param {string} dir @param {typeof LIMITS} [limits]
+ */
+export function loadArchiveDir(dir, limits = LIMITS) {
+	return {
+		archive: readBoundedFile(join(dir, ARCHIVE_NAME), limits.compressed),
+		checksumText: readBoundedFile(join(dir, CHECKSUM_NAME), CHECKSUM_MAX).toString('utf8'),
+	};
+}
+
+/**
+ * Throw unless `dest` is absent or an empty real directory. Uses lstat, so a
+ * symlink (even to an empty directory) is refused instead of followed.
+ * @param {string} dest
+ */
+export function assertExtractDest(dest) {
+	const root = resolve(dest);
+	let stat;
+	try {
+		stat = lstatSync(root);
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return root;
+		throw error;
+	}
+	if (stat.isSymbolicLink()) throw new Error(`${root} is a symlink; refusing to extract into it`);
+	if (!stat.isDirectory()) throw new Error(`${root} is not a directory`);
+	if (readdirSync(root).length > 0) throw new Error(`${root} is not empty`);
+	return root;
+}
+
+/**
  * Write a verified archive into an empty or new directory. Only directories
  * and regular files are created, never over an existing path.
  * @param {{ files: Map<string, Buffer>, dirs: Set<string> }} parsed
  * @param {string} dest
  */
 export function extractArchive({ files, dirs }, dest) {
-	const root = resolve(dest);
-	if (existsSync(root) && readdirSync(root).length > 0) throw new Error(`${root} is not empty`);
+	const root = assertExtractDest(dest);
 	mkdirSync(root, { recursive: true });
 	const inside = (/** @type {string} */ path) => {
 		const target = resolve(root, ...path.split('/'));
@@ -346,9 +406,7 @@ export function need(args, names) {
 
 function loadAndVerify(args) {
 	need(args, ['dir', 'tag', 'commit']);
-	const archive = readFileSync(join(args.dir, ARCHIVE_NAME));
-	const checksumText = readFileSync(join(args.dir, CHECKSUM_NAME), 'utf8');
-	return verifyArchive({ archive, checksumText, tag: args.tag, commit: args.commit });
+	return verifyArchive({ ...loadArchiveDir(args.dir), tag: args.tag, commit: args.commit });
 }
 
 function main() {
@@ -376,6 +434,8 @@ function main() {
 		console.log(`docs-archive: ${args.tag} verified (${files.size} files)`);
 	} else if (command === 'extract') {
 		need(args, ['dest']);
+		// Refuse a bad destination before the archive is even read.
+		assertExtractDest(args.dest);
 		const parsed = loadAndVerify(args);
 		extractArchive(parsed, args.dest);
 		console.log(`docs-archive: ${args.tag} extracted ${parsed.files.size} files into ${args.dest}`);

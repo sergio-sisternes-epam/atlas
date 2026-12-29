@@ -16,7 +16,9 @@ name: Atlas docs (Astro)
 #
 # Releases are rendered once by docs-release-asset.yml into a verified
 # docs-site.tar.gz release asset; this workflow downloads, verifies and
-# extracts them, building a missing asset from its tag (backfill).
+# extracts them, building a missing asset from its tag (backfill). Like
+# docs-release-asset.yml, it refuses a selected release whose tag commit is
+# not reachable from main (before assembly, and again before a backfill upload).
 #
 # Deploys happen only from main, only on push or on a dispatch with
 # dry_run=false, and only while vars.ATLAS_DOCS_PUBLISH == 'true'. Pull
@@ -167,7 +169,8 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          # Full history brings the release tags that archives are verified against and backfilled from.
+          # Full history brings the release tags that archives are verified
+          # against and backfilled from, and origin/main for the ancestry guard.
           fetch-depth: 0
 
       - name: Setup Node.js
@@ -184,10 +187,14 @@ jobs:
           path: ${{ runner.temp }}/next
 
       - name: Select release versions
+        # Fails closed unless every selected tag commit is reachable from main
+        # (the same guard docs-release-asset.yml applies before an upload), so
+        # an off-main release is never assembled, deployed or backfilled.
         run: |
           gh api --paginate --slurp "repos/$REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           node scripts/release-versions.mjs select \
-            --releases "$RUNNER_TEMP/releases.json" --repo "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/plan.json"
+            --releases "$RUNNER_TEMP/releases.json" --repo "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/plan.json" \
+            --main refs/remotes/origin/main
           {
             echo '### Selected versions'
             echo '```json'
@@ -343,6 +350,10 @@ jobs:
       - name: Attach missing archives (write-once)
         run: |
           set -euo pipefail
+          # Check every entry before the first upload, repeating the
+          # main-ancestry guard of the assemble job; a git error counts as
+          # "not on main".
+          tags=(); commits=()
           for dir in "$RUNNER_TEMP"/backfill/*/; do
             tag="$(basename "$dir")"
             if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -350,9 +361,16 @@ jobs:
               exit 1
             fi
             commit="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify "refs/tags/$tag^{commit}")"
+            if ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+              echo "::error title=Tag not on main::$tag ($commit) is not reachable from main; refusing to attach its docs."
+              exit 1
+            fi
+            tags+=("$tag"); commits+=("$commit")
+          done
+          for i in "${!tags[@]}"; do
             # Never --replace here: an existing verified asset wins.
-            node scripts/publish-release-asset.mjs --repo "$REPO" --tag "$tag" --commit "$commit" \
-              --dir "$dir" --replace false --wait-minutes 0
+            node scripts/publish-release-asset.mjs --repo "$REPO" --tag "${tags[$i]}" --commit "${commits[$i]}" \
+              --dir "$RUNNER_TEMP/backfill/${tags[$i]}" --replace false --wait-minutes 0
           done
 
   dispatch-main:

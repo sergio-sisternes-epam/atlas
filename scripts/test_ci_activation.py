@@ -500,6 +500,21 @@ class AstroDocsSiteContractTests(unittest.TestCase):
         for command in ("npm ci", "npm run test:scripts", "npm run check", "npm run build"):
             self.assertIn(command, runs)
         self.assertNotIn("permissions", workflow["jobs"]["assemble"])
+        # Releases tagged off main are refused before assembly (fail closed).
+        select = workflow_step(DOCS_WORKFLOW, "assemble", "Select release versions")
+        self.assertIn("--main refs/remotes/origin/main", select["run"])
+        assemble_steps = [step.get("name") for step in workflow["jobs"]["assemble"]["steps"]]
+        self.assertLess(
+            assemble_steps.index("Select release versions"),
+            assemble_steps.index("Fetch, verify and extract release archives"),
+        )
+        for job in ("assemble", "backfill-release-assets"):
+            checkout = next(
+                step
+                for step in workflow["jobs"][job]["steps"]
+                if "actions/checkout@" in step.get("uses", "")
+            )
+            self.assertEqual(0, checkout["with"]["fetch-depth"])
         deploy_gates = (
             "github.ref == 'refs/heads/main'",
             "github.event_name == 'push'",
@@ -935,6 +950,63 @@ class WorkflowStepExecutionTests(unittest.TestCase):
                         "docs_confinement=pass\n", self.summary.read_text(encoding="utf-8")
                     )
                 shutil.rmtree(repo)
+
+    def test_docs_backfill_upload_refuses_tags_off_main(self) -> None:
+        step = workflow_step(
+            DOCS_WORKFLOW, "backfill-release-assets", "Attach missing archives (write-once)"
+        )
+        repo = self._repo((".apm/docs/astro.config.mjs",))
+        self._git(repo, "tag", "v0.15.0")
+        on_main = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self._git(repo, "checkout", "-q", "-b", "hotfix")
+        (repo / "fix.md").write_text("fix\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "off main")
+        self._git(repo, "tag", "v0.15.1")
+        off_main = self._git(repo, "rev-parse", "HEAD")
+        self._stub("node", "exit 0\n")
+        runner_temp = self.temp / "runner"
+        env = {
+            "GITHUB_WORKSPACE": str(repo),
+            "RUNNER_TEMP": str(runner_temp),
+            "REPO": "example-org/atlas",
+        }
+
+        def run(*tags: str) -> subprocess.CompletedProcess:
+            shutil.rmtree(runner_temp, ignore_errors=True)
+            for tag in tags:
+                (runner_temp / "backfill" / tag).mkdir(parents=True)
+            self.log.write_text("", encoding="utf-8")
+            return self._run(step, env, cwd=repo)
+
+        # One off-main tag fails the step before anything is uploaded.
+        result = run("v0.15.0", "v0.15.1")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::error title=Tag not on main::v0.15.1 ({off_main})", result.stdout)
+        self.assertEqual([], self._calls("node"))
+
+        result = run("v0.15.0")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(
+            [[
+                "scripts/publish-release-asset.mjs",
+                "--repo", "example-org/atlas",
+                "--tag", "v0.15.0",
+                "--commit", on_main,
+                "--dir", str(runner_temp / "backfill" / "v0.15.0"),
+                "--replace", "false",
+                "--wait-minutes", "0",
+            ]],
+            self._calls("node"),
+        )
+
+        # Without a main ref to check against, the guard fails closed.
+        self._git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+        result = run("v0.15.0")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("::error title=Tag not on main::v0.15.0", result.stdout)
+        self.assertEqual([], self._calls("node"))
 
     def test_docs_stub_guard_passes_for_repository_stub(self) -> None:
         result = self._run(self._stub_step(), {})

@@ -130,6 +130,12 @@ with `dry_run` (default `true`) and `rebuild_all` (default `false`).
      its tag, and takes minors newest first until `maxMinors` (in
      `.apm/docs/release-channels.json`, default 5) are selected. Every tag is pinned to its commit SHA. A
      Git or API error fails the run: an error is never treated as "absent".
+   - **Main-ancestry guard.** Every selected tag commit must be reachable
+     from `main` (`--main refs/remotes/origin/main`), the rule
+     `docs-release-asset.yml` applies before an upload. A manually published
+     stable release of an off-main tag fails the run before anything is
+     fetched, assembled, deployed or backfilled. Mark such a release as a
+     prerelease (or retag it on `main`) to unblock deploys.
    - **Fetch and verify.** For each selected tag it downloads
      `docs-site.tar.gz` and its `.sha256`, checks the digest, checks that
      `metadata.json` names the expected tag, commit and bases, and extracts
@@ -147,7 +153,9 @@ with `dry_run` (default `true`) and `rebuild_all` (default `false`).
      release's `/atlas/vX.Y/` alias, has its own Pagefind index (the
      `/atlas/latest/` redirect has none);
      every same-origin `href` and `src` in every HTML page and every `url()` in
-     CSS resolves inside the assembled tree; no symlinks or special files;
+     CSS resolves inside the assembled tree (the canonical link of a `404.html`
+     page, whatever its attribute order, is the one exception: Pages never
+     serves `/atlas/404/`); no symlinks or special files;
      total size under 1 GB.
    - Dry runs and pull requests upload the assembled tree as the
      `atlas-docs-site` artefact. Production runs upload the **contents** of
@@ -157,7 +165,8 @@ with `dry_run` (default `true`) and `rebuild_all` (default `false`).
    only on `main`, only for a push or a dispatch with `dry_run: false`, and
    only while `vars.ATLAS_DOCS_PUBLISH == 'true'`.
 4. `backfill-release-assets` (`contents: write`): same gate as `deploy`;
-   attaches archives that were missing and had to be backfilled. Additive
+   attaches archives that were missing and had to be backfilled. It repeats
+   the main-ancestry guard for every archive before the first upload. Additive
    only: it never replaces an asset, and a verified asset uploaded
    concurrently wins.
 5. `dispatch-main` (`actions: write`): on `release: published`, or on a push to
@@ -185,13 +194,17 @@ reader rejects:
 - symlinks, hardlinks, device files, FIFOs and every other entry type except
   regular files and directories;
 - duplicate entries and paths that are both a file and a directory;
-- archives over 256 MB compressed, 768 MB uncompressed, 40,000 entries or a
-  single file over 64 MB (decompression is capped, so a gzip bomb stops early);
+- archives over 256 MB compressed (checked on the file before it is read or
+  hashed, by the assembler and the uploader alike), 768 MB uncompressed,
+  40,000 entries or a single file over 64 MB (decompression is capped, so a
+  gzip bomb stops early);
 - a bad header checksum, truncated data or a missing end-of-archive marker;
 - a missing `metadata.json`, `root/index.html` or `snapshot/index.html`.
 
 Extraction writes only directories and regular files, into an empty
-directory, never over an existing path. The assembler refuses symlinks in any
+directory, never over an existing path. An existing destination must be a
+real directory: a symlink (even to an empty directory) or a file is refused
+before the archive is read. The assembler refuses symlinks in any
 input build, requires every input root (`--releases` and each release,
 `--next`, `--previews` and each preview) to be a real directory rather than a
 symlink before it reads or copies anything, and refuses a stable build whose
@@ -220,7 +233,8 @@ rebuilt. Entries keep the original fields (`label`, `version`, `path`,
 `version` is the unique switcher key (`next` and `vX.Y-preview` for the
 unreleased channels). When the reader switches version, the switcher checks
 whether the same page exists in the target version and opens it, falling back
-to the target version's home page. The committed `public/versions.json` is
+to the target version's home page. A newer choice aborts the previous check,
+so a late answer never navigates to an earlier selection. The committed `public/versions.json` is
 only the build-time fallback shown before the runtime manifest loads; the
 assembler drops each build's copy so only the generated manifest is served.
 

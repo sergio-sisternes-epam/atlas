@@ -14,10 +14,10 @@
 //   - a concurrent uploader winning the race is accepted after verification.
 // Writes uploaded=true|false and publishable=true|false to $GITHUB_OUTPUT when it is set.
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ARCHIVE_NAME, CHECKSUM_NAME, need, parseArgs, verifyArchive } from './docs-archive.mjs';
+import { ARCHIVE_NAME, CHECKSUM_NAME, loadArchiveDir, need, parseArgs, verifyArchive } from './docs-archive.mjs';
 
 /** @typedef {(args: string[]) => string} Gh */
 
@@ -32,14 +32,12 @@ function stderrOf(error) {
 	return String(e.stderr ?? e.message ?? error);
 }
 
-/** Verify DIR/docs-site.tar.gz against DIR/docs-site.tar.gz.sha256 and the expected tag and commit. */
+/**
+ * Verify DIR/docs-site.tar.gz against DIR/docs-site.tar.gz.sha256 and the
+ * expected tag and commit. Oversized files are refused before they are read.
+ */
 function verifyDir(dir, tag, commit) {
-	verifyArchive({
-		archive: readFileSync(join(dir, ARCHIVE_NAME)),
-		checksumText: readFileSync(join(dir, CHECKSUM_NAME), 'utf8'),
-		tag,
-		commit,
-	});
+	verifyArchive({ ...loadArchiveDir(dir), tag, commit });
 }
 
 /**

@@ -33,11 +33,30 @@ import { need, parseArgs, validateMetadata } from './docs-archive.mjs';
 
 export const MAX_SITE_BYTES = 1024 * 1024 * 1024;
 const RESERVED = /^(next|latest|preview|versions\.json|v\d+\.\d+)$/;
-const ATTR = /<(a|img|link|script|source|iframe)\b[^>]*?\s(href|src)\s*=\s*(["'])(.*?)\3/gi;
+// A complete start tag (quoted values may contain ">"), so attributes that
+// follow href/src, such as rel="canonical", are part of the match.
+const URL_TAG = /<(?:a|img|link|script|source|iframe)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+const URL_ATTR = /\s(?:href|src)\s*=\s*(["'])(.*?)\1/i;
 const CSS_URL = /url\(\s*(["']?)([^)"']+)\1\s*\)/gi;
 const CANONICAL = /\srel\s*=\s*(["'])canonical\1/i;
 // Starlight gives 404 pages a canonical URL (/404/) that Pages never serves.
 const isNotFound = (/** @type {string} */ rel) => rel === '404.html' || rel.endsWith('/404.html');
+
+/**
+ * The same-origin candidates of an HTML page: the first href or src of every
+ * linking tag. A 404 page's canonical link is skipped wherever rel appears.
+ * @param {string} html @param {string} rel site-relative path of the page
+ */
+export function htmlRefs(html, rel) {
+	const refs = [];
+	for (const [tag] of html.matchAll(URL_TAG)) {
+		const m = URL_ATTR.exec(tag);
+		if (!m) continue;
+		if (isNotFound(rel) && CANONICAL.test(tag)) continue;
+		refs.push(m[2]);
+	}
+	return refs;
+}
 
 /**
  * Throw unless `dir` is itself a directory. Uses lstat, so a symlink to a
@@ -327,9 +346,7 @@ export function validateSite(out, { maxBytes = MAX_SITE_BYTES } = {}) {
 		if (!isHtml && !rel.endsWith('.css')) continue;
 		const text = readFileSync(join(out, rel), 'utf8');
 		const pageUrl = origin.origin + urlOf(rel);
-		const refs = isHtml
-			? [...text.matchAll(ATTR)].filter((m) => !(isNotFound(rel) && CANONICAL.test(m[0]))).map((m) => m[4])
-			: [...text.matchAll(CSS_URL)].map((m) => m[2]);
+		const refs = isHtml ? htmlRefs(text, rel) : [...text.matchAll(CSS_URL)].map((m) => m[2]);
 		for (const raw of refs) {
 			const href = raw.replace(/&amp;/g, '&').trim();
 			if (!href || href.startsWith('data:')) continue;
