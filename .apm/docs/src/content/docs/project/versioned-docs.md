@@ -143,7 +143,9 @@ with `dry_run` (default `true`) and `rebuild_all` (default `false`).
      `404.html` when the stable build has none, the SEO rewrites, and
      `versions.json` last.
    - **Validation** (fails closed): manifest schema; every manifest path and
-     alias has an `index.html`; every version has its own Pagefind index;
+     alias has an `index.html`; every version, including the newest
+     release's `/atlas/vX.Y/` alias, has its own Pagefind index (the
+     `/atlas/latest/` redirect has none);
      every same-origin `href` and `src` in every HTML page and every `url()` in
      CSS resolves inside the assembled tree; no symlinks or special files;
      total size under 1 GB.
@@ -190,8 +192,11 @@ reader rejects:
 
 Extraction writes only directories and regular files, into an empty
 directory, never over an existing path. The assembler refuses symlinks in any
-input build and refuses a stable build whose top-level names would collide
-with `next`, `latest`, `preview` or a `vX.Y` directory.
+input build, requires every input root (`--releases` and each release,
+`--next`, `--previews` and each preview) to be a real directory rather than a
+symlink before it reads or copies anything, and refuses a stable build whose
+top-level names would collide with `next`, `latest`, `preview` or a `vX.Y`
+directory.
 
 ## Version switcher
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -53,6 +53,27 @@ function makeArchive(t, tag = 'v0.15.0') {
 	makeBuild(join(dir, 'root'), '/atlas/');
 	makeBuild(join(dir, 'snapshot'), `/atlas/${version}/`);
 	return packArchive({ rootDir: join(dir, 'root'), snapshotDir: join(dir, 'snapshot'), metadata: metadata(tag) });
+}
+
+/** Assembler inputs: releases v0.16.1 (stable) and v0.15.0, next, and a v0.17 preview. */
+function makeSiteInputs(work) {
+	const releases = join(work, 'releases');
+	for (const [tag, version] of [['v0.16.1', 'v0.16'], ['v0.15.0', 'v0.15']]) {
+		makeBuild(join(releases, tag, 'root'), '/atlas/');
+		makeBuild(join(releases, tag, 'snapshot'), `/atlas/${version}/`, { extra: version === 'v0.15' ? '<a href="/atlas/v0.15/only-old/">Old</a>' : '' });
+		writeFileSync(join(releases, tag, 'metadata.json'), JSON.stringify(metadata(tag)));
+	}
+	mkdirSync(join(releases, 'v0.15.0', 'snapshot', 'only-old'));
+	writeFileSync(join(releases, 'v0.15.0', 'snapshot', 'only-old', 'index.html'), `<html><head><link rel="canonical" href="${SITE_ORIGIN}/atlas/v0.15/only-old/"></head></html>`);
+	const next = makeBuild(join(work, 'next'), '/atlas/next/');
+	const previews = join(work, 'previews');
+	makeBuild(join(previews, 'v0.17'), '/atlas/preview/v0.17/');
+	const plan = {
+		stable: { tag: 'v0.16.1', version: 'v0.16', commit: COMMIT },
+		historical: [{ tag: 'v0.15.0', version: 'v0.15', commit: COMMIT }],
+		previews: [{ branch: 'release/0.17.0', version: 'v0.17' }],
+	};
+	return { plan, releases, next, previews };
 }
 
 const META = { path: 'metadata.json', data: Buffer.from(JSON.stringify(metadata('v0.15.0'))) };
@@ -193,22 +214,7 @@ test('archive reader rejects traversal, links, special files, duplicates and ove
 
 test('the assembler places versions, rewrites SEO tags and validates the tree', (t) => {
 	const work = tempDir(t, 'assemble');
-	const releases = join(work, 'releases');
-	for (const [tag, version] of [['v0.16.1', 'v0.16'], ['v0.15.0', 'v0.15']]) {
-		makeBuild(join(releases, tag, 'root'), '/atlas/');
-		makeBuild(join(releases, tag, 'snapshot'), `/atlas/${version}/`, { extra: version === 'v0.15' ? '<a href="/atlas/v0.15/only-old/">Old</a>' : '' });
-		writeFileSync(join(releases, tag, 'metadata.json'), JSON.stringify(metadata(tag)));
-	}
-	mkdirSync(join(releases, 'v0.15.0', 'snapshot', 'only-old'));
-	writeFileSync(join(releases, 'v0.15.0', 'snapshot', 'only-old', 'index.html'), `<html><head><link rel="canonical" href="${SITE_ORIGIN}/atlas/v0.15/only-old/"></head></html>`);
-	const next = makeBuild(join(work, 'next'), '/atlas/next/');
-	const previews = join(work, 'previews');
-	makeBuild(join(previews, 'v0.17'), '/atlas/preview/v0.17/');
-	const plan = {
-		stable: { tag: 'v0.16.1', version: 'v0.16', commit: COMMIT },
-		historical: [{ tag: 'v0.15.0', version: 'v0.15', commit: COMMIT }],
-		previews: [{ branch: 'release/0.17.0', version: 'v0.17' }],
-	};
+	const { plan, releases, next, previews } = makeSiteInputs(work);
 	const out = join(work, 'site');
 	const manifest = assemble({ plan, releasesDir: releases, out, nextDir: next, nextRef: OTHER, previewsDir: previews });
 	assert.deepEqual(manifest.map((e) => [e.path, e.channel, e.ref]), [
@@ -232,6 +238,11 @@ test('the assembler places versions, rewrites SEO tags and validates the tree', 
 	assert.ok(existsSync(join(out, '404.html')));
 	assert.deepEqual(validateSite(out), []);
 
+	// The stable minor's permanent alias (/atlas/v0.16/) needs its own Pagefind
+	// index; the /atlas/latest/ redirect does not.
+	rmSync(join(out, 'v0.16', 'pagefind'), { recursive: true });
+	assert.deepEqual(validateSite(out), ['/atlas/v0.16/: missing its own Pagefind index (pagefind/pagefind.js)']);
+
 	// Validation fails closed on broken links, symlinks, size and missing roots.
 	writeFileSync(join(out, 'next', 'broken.html'), '<a href="/atlas/next/missing/">x</a><a href="/elsewhere/">y</a>');
 	symlinkSync('/etc', join(out, 'v0.15', 'escape'));
@@ -252,6 +263,39 @@ test('the assembler places versions, rewrites SEO tags and validates the tree', 
 	rmSync(join(releases, 'v0.16.1', 'root', 'next'), { recursive: true });
 	const wrongCommit = { ...plan, stable: { ...plan.stable, commit: OTHER } };
 	assert.throws(() => assemble({ plan: wrongCommit, releasesDir: releases, out: join(work, 'site4') }), /commit is/);
+});
+
+test('the assembler refuses symlinked input roots before reading, copying or rewriting them', (t) => {
+	const work = tempDir(t, 'assemble-links');
+	const { plan, releases, next, previews } = makeSiteInputs(work);
+	const run = (out) => assemble({ plan, releasesDir: releases, out, nextDir: next, nextRef: OTHER, previewsDir: previews });
+	const snapshot = join(releases, 'v0.15.0', 'snapshot');
+	const cases = [
+		[next, /next is a symlink/],
+		[snapshot, /snapshot is a symlink/],
+		[join(releases, 'v0.16.1'), /v0\.16\.1 is a symlink/],
+		[join(previews, 'v0.17'), /v0\.17 is a symlink/],
+		[previews, /previews is a symlink/],
+		[releases, /releases is a symlink/],
+	];
+	cases.forEach(([dir, pattern], i) => {
+		renameSync(dir, `${dir}-real`);
+		symlinkSync(`${dir}-real`, dir);
+		const out = join(work, `site${i}`);
+		assert.throws(() => run(out), pattern);
+		assert.equal(existsSync(out), false, `${dir}: nothing is written`);
+		rmSync(dir);
+		renameSync(`${dir}-real`, dir);
+	});
+	// The link targets were never mutated: their versions.json survives, no
+	// noindex was added and historical canonicals were not rewritten.
+	for (const dir of [next, snapshot, join(previews, 'v0.17')]) {
+		assert.ok(existsSync(join(dir, 'versions.json')), `${dir}/versions.json`);
+		assert.doesNotMatch(readFileSync(join(dir, 'index.html'), 'utf8'), /noindex/);
+	}
+	assert.match(readFileSync(join(snapshot, 'guide', 'index.html'), 'utf8'), new RegExp(`canonical" href="${SITE_ORIGIN}/atlas/v0.15/guide/"`));
+	// With real directories restored, the same inputs assemble cleanly.
+	assert.equal(run(join(work, 'site-ok')).length, 4);
 });
 
 test('canonical and noindex rewrites leave unrelated tags alone', () => {

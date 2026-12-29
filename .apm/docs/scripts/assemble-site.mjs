@@ -40,17 +40,41 @@ const CANONICAL = /\srel\s*=\s*(["'])canonical\1/i;
 const isNotFound = (/** @type {string} */ rel) => rel === '404.html' || rel.endsWith('/404.html');
 
 /**
- * Every file under `dir` with its kind; never follows symlinks.
+ * Throw unless `dir` is itself a directory. Uses lstat, so a symlink to a
+ * directory is refused instead of followed: copying it would copy the link,
+ * and later rewrites would then mutate the link's target. @param {string} dir
+ */
+export function assertRealDir(dir) {
+	let stat;
+	try {
+		stat = lstatSync(dir);
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') throw new Error(`${dir} does not exist`);
+		throw error;
+	}
+	if (stat.isSymbolicLink()) throw new Error(`${dir} is a symlink; inputs must be real directories`);
+	if (!stat.isDirectory()) throw new Error(`${dir} is not a directory`);
+}
+
+/**
+ * Every file under `dir` with its kind; never follows symlinks, including at
+ * `dir` itself, which must be a real directory.
  * @param {string} dir
  * @returns {{ path: string, kind: 'file' | 'dir' | 'symlink' | 'other', size: number }[]}
  */
 export function walkTree(dir) {
+	assertRealDir(dir);
+	return walk(dir);
+}
+
+/** @param {string} dir @returns {{ path: string, kind: 'file' | 'dir' | 'symlink' | 'other', size: number }[]} */
+function walk(dir) {
 	const out = [];
 	for (const name of readdirSync(dir).sort()) {
 		const full = join(dir, name);
 		const stat = lstatSync(full);
 		if (stat.isSymbolicLink()) out.push({ path: full, kind: 'symlink', size: 0 });
-		else if (stat.isDirectory()) out.push({ path: full, kind: 'dir', size: 0 }, ...walkTree(full));
+		else if (stat.isDirectory()) out.push({ path: full, kind: 'dir', size: 0 }, ...walk(full));
 		else if (stat.isFile()) out.push({ path: full, kind: 'file', size: stat.size });
 		else out.push({ path: full, kind: 'other', size: 0 });
 	}
@@ -58,11 +82,12 @@ export function walkTree(dir) {
 }
 
 /**
- * Copy a build into the site, refusing symlinks and special files. The build's
- * own versions.json (a build-time fallback) is dropped: only the generated
- * /atlas/versions.json is published. @param {string} from @param {string} to
+ * Copy a build into the site, refusing a symlinked root, symlinks and special
+ * files. The build's own versions.json (a build-time fallback) is dropped:
+ * only the generated /atlas/versions.json is published. @param {string} from @param {string} to
  */
 function copyBuild(from, to) {
+	assertRealDir(from);
 	if (!existsSync(join(from, 'index.html'))) throw new Error(`${from} has no index.html`);
 	const bad = walkTree(from).filter((e) => e.kind === 'symlink' || e.kind === 'other');
 	if (bad.length) throw new Error(`${from} contains symlinks or special files: ${bad.map((e) => e.path).join(', ')}`);
@@ -183,9 +208,18 @@ export function buildManifest(plan) {
  * @param {{ plan: any, releasesDir: string, out: string, nextDir?: string, nextRef?: string, previewsDir?: string }} input
  */
 export function assemble({ plan, releasesDir, out, nextDir, nextRef, previewsDir }) {
+	const releases = [plan.stable, ...plan.historical];
+	const previews = plan.previews ?? [];
+	// Every input root must be a real directory before anything is read, copied or rewritten.
+	const inputs = [
+		releasesDir,
+		...releases.flatMap((r) => [join(releasesDir, r.tag), join(releasesDir, r.tag, 'root'), join(releasesDir, r.tag, 'snapshot')]),
+		...(nextDir ? [nextDir] : []),
+		...(previewsDir && previews.length ? [previewsDir, ...previews.map((p) => join(previewsDir, p.version))] : []),
+	];
+	for (const dir of inputs) assertRealDir(dir);
 	if (existsSync(out) && readdirSync(out).length) throw new Error(`${out} must be empty`);
 	mkdirSync(out, { recursive: true });
-	const releases = [plan.stable, ...plan.historical];
 	for (const release of releases) {
 		const dir = join(releasesDir, release.tag);
 		const metadata = JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8'));
@@ -213,7 +247,6 @@ export function assemble({ plan, releasesDir, out, nextDir, nextRef, previewsDir
 		copyBuild(nextDir, join(out, 'next'));
 		rewriteHtml(join(out, 'next'), ensureNoindex);
 	}
-	const previews = plan.previews ?? [];
 	for (const p of previews) {
 		if (!previewsDir) throw new Error('--previews is required when the plan lists previews');
 		const target = join(out, 'preview', p.version);
@@ -264,11 +297,15 @@ export function validateSite(out, { maxBytes = MAX_SITE_BYTES } = {}) {
 	problems.push(...validateManifest(manifest, { assembled: true }).map((p) => `versions.json: ${p}`));
 	const relOf = (/** @type {string} */ path) => path.slice(SITE_ROOT.length);
 	for (const entry of Array.isArray(manifest) ? manifest : []) {
-		for (const path of [entry.path, ...(entry.aliases ?? [])]) {
+		const aliases = Array.isArray(entry.aliases) ? entry.aliases : [];
+		for (const path of [entry.path, ...aliases]) {
 			if (typeof path !== 'string' || !files.has(`${relOf(path)}index.html`)) problems.push(`versions.json: ${path} has no index.html`);
 		}
-		if (typeof entry.path === 'string' && !files.has(`${relOf(entry.path)}pagefind/pagefind.js`)) {
-			problems.push(`${entry.path}: missing its own Pagefind index (pagefind/pagefind.js)`);
+		// A per-minor alias (/atlas/vX.Y/) is a full build that needs its own index; /atlas/latest/ is only a redirect.
+		for (const path of [entry.path, ...aliases.filter((alias) => alias !== LATEST_ALIAS)]) {
+			if (typeof path === 'string' && !files.has(`${relOf(path)}pagefind/pagefind.js`)) {
+				problems.push(`${path}: missing its own Pagefind index (pagefind/pagefind.js)`);
+			}
 		}
 	}
 
