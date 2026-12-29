@@ -27,7 +27,7 @@ export const DEFAULTS = Object.freeze({
 	DOCS_DRAFT_RELEASE: '',
 });
 
-const VERSION_RE = /^v\d+\.\d+$/;
+export const VERSION_RE = /^v\d+\.\d+$/;
 const TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
 const BRANCH_RE = /^release\/(\d+)\.(\d+)(?:\.\d+)?$/;
 const SHA_RE = /^[0-9a-f]{40}$/;

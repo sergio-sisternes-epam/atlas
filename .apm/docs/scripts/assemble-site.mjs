@@ -25,7 +25,10 @@ import {
 	NEXT_PATH,
 	SITE_ORIGIN,
 	SITE_ROOT,
+	VERSION_RE,
+	branchMinor,
 	previewPath,
+	tagMinor,
 	validateManifest,
 	versionPath,
 } from '../src/lib/versioning.mjs';
@@ -173,7 +176,7 @@ const NOT_FOUND = `<!doctype html>
 /**
  * Build the manifest for the assembled site.
  * @param {{ stable: { tag: string, version: string }, historical: { tag: string, version: string }[],
- *   next?: { ref: string } | null, previews?: { branch: string, version: string }[] }} plan
+ *   next?: { ref: string } | null, previews?: { branch?: string, version: string }[] }} plan
  */
 export function buildManifest(plan) {
 	return [
@@ -193,7 +196,7 @@ export function buildManifest(plan) {
 			path: previewPath(p.version),
 			latest: false,
 			channel: 'preview',
-			ref: p.branch,
+			ref: p.branch ?? `release/${p.version.slice(1)}`,
 		})),
 		...plan.historical.map((h) => ({
 			label: h.version,
@@ -206,13 +209,61 @@ export function buildManifest(plan) {
 	];
 }
 
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function isObject(value) {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** @param {string} field @param {unknown} value @param {string} expected @returns {never} */
+function invalidPlan(field, value, expected) {
+	throw new Error(`invalid plan: ${field} must be ${expected}, got ${JSON.stringify(value)}`);
+}
+
+/** Validate all standalone --plan inputs before using any of them as paths. @param {unknown} plan */
+function validatePlan(plan) {
+	if (!isObject(plan)) invalidPlan('plan', plan, 'an object');
+	if (!isObject(plan.stable)) invalidPlan('stable', plan.stable, 'an object');
+	if (!Array.isArray(plan.historical)) invalidPlan('historical', plan.historical, 'an array');
+	if (plan.previews !== undefined && !Array.isArray(plan.previews)) invalidPlan('previews', plan.previews, 'an array');
+
+	const releases = [plan.stable, ...plan.historical];
+	const tags = new Set();
+	const versions = new Set();
+	for (const [i, release] of releases.entries()) {
+		const at = i === 0 ? 'stable' : `historical[${i - 1}]`;
+		if (!isObject(release)) invalidPlan(at, release, 'an object');
+		const { tag, version } = release;
+		const minor = typeof tag === 'string' ? tagMinor(tag) : null;
+		if (!minor) invalidPlan(`${at}.tag`, tag, 'a stable release tag (vX.Y.Z)');
+		if (version !== minor) invalidPlan(`${at}.version`, version, `${minor} for tag ${tag}`);
+		if (tags.has(tag)) invalidPlan(`${at}.tag`, tag, 'unique across releases');
+		if (versions.has(version)) invalidPlan(`${at}.version`, version, 'unique across releases');
+		tags.add(tag);
+		versions.add(version);
+	}
+
+	const previews = plan.previews ?? [];
+	const previewVersions = new Set();
+	for (const [i, preview] of previews.entries()) {
+		const at = `previews[${i}]`;
+		if (!isObject(preview)) invalidPlan(at, preview, 'an object');
+		const { version, branch } = preview;
+		if (typeof version !== 'string' || !VERSION_RE.test(version)) invalidPlan(`${at}.version`, version, 'a minor version (vX.Y)');
+		if (branch !== undefined && (typeof branch !== 'string' || branchMinor(branch) !== version)) {
+			invalidPlan(`${at}.branch`, branch, `a release branch of ${version}`);
+		}
+		if (previewVersions.has(version)) invalidPlan(`${at}.version`, version, 'unique across previews');
+		previewVersions.add(version);
+	}
+	return { releases, previews };
+}
+
 /**
  * Assemble the site. Throws on any problem; the caller must not deploy then.
  * @param {{ plan: any, releasesDir: string, out: string, nextDir?: string, nextRef?: string, previewsDir?: string }} input
  */
 export function assemble({ plan, releasesDir, out, nextDir, nextRef, previewsDir }) {
-	const releases = [plan.stable, ...plan.historical];
-	const previews = plan.previews ?? [];
+	const { releases, previews } = validatePlan(plan);
 	// Every input root must be a real directory before anything is read, copied or rewritten.
 	releasesDir = assertRealDir(releasesDir);
 	for (const release of releases) {

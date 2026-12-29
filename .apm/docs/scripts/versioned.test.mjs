@@ -462,6 +462,58 @@ test('the assembler places versions, rewrites SEO tags and validates the tree', 
 	assert.throws(() => assemble({ plan: wrongCommit, releasesDir: releases, out: join(work, 'site4') }), /commit is/);
 });
 
+test('invalid plans cannot create the site or copy builds outside it', (t) => {
+	const work = tempDir(t, 'assemble-plan');
+	const { plan, releases, previews } = makeSiteInputs(join(work, 'inputs'));
+	// Keep both levels above --out inside this test's private directory.
+	const out = join(work, 'stage', 'site');
+	const tree = () => readdirSync(work, { recursive: true }).sort();
+	const before = tree();
+	const reject = (badPlan, field, value) => {
+		assert.throws(() => assemble({ plan: badPlan, releasesDir: releases, previewsDir: previews, out }), (error) => {
+			assert.ok(error.message.startsWith(`invalid plan: ${field} `), error.message);
+			assert.ok(error.message.includes(`got ${JSON.stringify(value)}`), error.message);
+			return true;
+		});
+		assert.equal(existsSync(out), false);
+		assert.deepEqual(tree(), before);
+	};
+	for (const version of ['../../escaped', 'v0.15/../../escaped2', join(work, 'absolute'), 'v0.14']) {
+		reject({ ...plan, historical: [{ ...plan.historical[0], version }] }, 'historical[0].version', version);
+	}
+	reject({ ...plan, stable: { ...plan.stable, tag: '../x' } }, 'stable.tag', '../x');
+	reject({ ...plan, previews: [{ version: '../../pv' }] }, 'previews[0].version', '../../pv');
+	reject({ historical: [] }, 'stable', undefined);
+});
+
+test('the entire plan is checked before looking up even the releases directory', (t) => {
+	const work = tempDir(t, 'plan-first');
+	const stable = { tag: 'v0.16.1', version: 'v0.16' };
+	const plan = { stable, historical: [] };
+	const run = (input) => assemble({ plan: input, releasesDir: join(work, 'missing'), out: join(work, 'site') });
+	assert.throws(() => run(null), /invalid plan: plan/);
+	assert.throws(() => run({ stable }), /invalid plan: historical/);
+	assert.throws(() => run({ ...plan, previews: null }), /invalid plan: previews/);
+	assert.throws(() => run({ ...plan, historical: [null] }), /historical\[0\] must be an object/);
+	assert.throws(() => run({ ...plan, historical: [stable] }), /historical\[0\]\.tag must be unique/);
+	assert.throws(() => run({ ...plan, historical: [{ ...stable, tag: 'v0.16.2' }] }), /historical\[0\]\.version must be unique/);
+	const preview = { version: 'v0.17' };
+	assert.throws(() => run({ ...plan, previews: [preview, preview] }), /previews\[1\]\.version must be unique/);
+	for (const branch of ['main', 'release/0.18', ['release/0.17']]) {
+		assert.throws(() => run({ ...plan, previews: [{ ...preview, branch }] }), /invalid plan: previews\[0\]\.branch/);
+	}
+});
+
+test('a version-only preview uses the minor release branch in the manifest', (t) => {
+	const work = tempDir(t, 'preview-minor');
+	const { plan, releases, previews } = makeSiteInputs(work);
+	const manifest = assemble({
+		plan: { ...plan, previews: [{ version: 'v0.17' }] },
+		releasesDir: releases, previewsDir: previews, out: join(work, 'site'),
+	});
+	assert.equal(manifest.find((entry) => entry.channel === 'preview').ref, 'release/0.17');
+});
+
 test('the assembler refuses symlinked input roots before reading, copying or rewriting them', (t) => {
 	const work = tempDir(t, 'assemble-links');
 	const { plan, releases, next, previews } = makeSiteInputs(work);
