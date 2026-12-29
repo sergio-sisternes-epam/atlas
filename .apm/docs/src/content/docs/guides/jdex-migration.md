@@ -29,9 +29,11 @@ shorthand from [Install](/atlas/getting-started/install/#a-shorter-command).
 ## Before you start
 
 - **Contract support.** Every reader and writer of the store must understand
-  capabilities. `--apply` sets the capability stamp in `atlas_release` and
-  writes `capabilities.jdex`, which a reader without capability support
-  rejects. See [Upgrade a store](/atlas/guides/upgrade-a-store/).
+  capabilities. `--apply` sets the
+  [capability stamp](/atlas/reference/contract/#atlas_release-stamps) `0.14.0`
+  (a contract stamp, not an Atlas release) in `atlas_release` and writes
+  `capabilities.jdex`, which a reader without capability support rejects. See
+  [Upgrade a store](/atlas/guides/upgrade-a-store/).
 - **Host deployment.** The host `deployment.json` must pin the official JDex
   checker under `jdex_checker` (`path`, `version` `0.1.1`, `sha256`); planning
   fails with `JD018` without it. A coordinated apply also needs
@@ -458,7 +460,8 @@ entries:
   migration_id: 01MAR2MSN3YSBAKSRVNQGB28EZ
 ```
 
-Excerpt of `CONTRACT.json`:
+Excerpt of `CONTRACT.json`. `atlas_release` now carries the capability stamp
+`0.14.0`, a contract stamp rather than an Atlas release:
 
 ```json
 {

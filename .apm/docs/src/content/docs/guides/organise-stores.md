@@ -189,7 +189,7 @@ mkdir -p atlas && atlas init --root atlas
 atlas compile --root atlas
 ```
 
-A fresh contract carries the base stamp in `atlas_release` and `schema_version: "1.0"`. It takes `atlas_id` from the folder name, so set the real `host/org/repo` id before you share the store. `atlas store init` stamps the id for you.
+A fresh contract carries the [base stamp](/atlas/reference/contract/#atlas_release-stamps) in `atlas_release` and `schema_version: "1.0"`. It takes `atlas_id` from the folder name, so set the real `host/org/repo` id before you share the store. `atlas store init` stamps the id for you.
 
 ## Step 5: Lay out folders
 

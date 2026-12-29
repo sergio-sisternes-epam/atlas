@@ -16,10 +16,11 @@ apm install atlas@atlas
 
 The `--name atlas` flag is required: the dependency on `okf@atlas` resolves through that catalogue name. Public GitHub consumers need no personal access token for either command.
 
-Contributors checking a release can install an immutable tag directly once it exists:
+Contributors checking a release can install its immutable tag directly, for
+example the current release:
 
 ```bash
-apm install sergio-sisternes-epam/atlas#vX.Y.Z
+apm install sergio-sisternes-epam/atlas#v0.15.0
 ```
 
 The package manifest (`apm.yml`) declares, in excerpt (metadata such as

@@ -65,7 +65,7 @@ test -d "$store/.git"
 No CLI command enables `capabilities.raw`. A human steward activates raw evidence by editing `CONTRACT.json` in a reviewed change and then running `atlas compile`. This is the one supported exception to the rule that a contract changes only through the CLI: agents never hand-edit `CONTRACT.json`, and an agent that needs raw evidence stops and asks the steward. A CLI writer for this step is a planned follow-up before general availability.
 :::
 
-The steward sets `atlas_release` to the capability stamp `"0.14.0"` and adds a `capabilities.raw` block. Excerpt of `CONTRACT.json`; every other key stays as it is:
+The steward sets `atlas_release` to the [capability stamp](/atlas/reference/contract/#atlas_release-stamps) `"0.14.0"` and adds a `capabilities.raw` block. Excerpt of `CONTRACT.json`; every other key stays as it is:
 
 ```json
 {
@@ -81,7 +81,7 @@ The steward sets `atlas_release` to the capability stamp `"0.14.0"` and adds a `
 }
 ```
 
-`"0.14.0"` is the version of the store contract's shape, not the version of the Atlas CLI. `security_domain` must equal the domain that the deployment grants for this store.
+`"0.14.0"` is a contract stamp, the version of the store contract's shape, not an Atlas release. `security_domain` must equal the domain that the deployment grants for this store.
 
 :::caution[Readers first]
 Do not add a `capabilities` block or take the capability stamp until every reader and CI job understands capabilities. A reader that does not rejects the stamp with critical `schema_v2` / `stamp_shape` findings. The reverse also fails: a `capabilities` block without the capability stamp gives `[stamp_shape] CONTRACT.json: a capabilities block requires atlas_release '0.14.0' (found '0.13.0'); restamp required`.

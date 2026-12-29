@@ -20,15 +20,16 @@ lists them and how to move a store to `CONTRACT.json`.
 
 ## Stamps and shapes
 
-The `atlas_release` field stamps which contract shape the file follows. It is
-a version of the contract format, not the Atlas product version: a store
-written by `atlas, version 0.15.0` is stamped `0.13.0`. Compile checks the
+The `atlas_release` field holds the [contract stamp](/atlas/reference/contract/#atlas_release-stamps),
+which names the contract shape the file follows. It is a version of the
+contract format, not an Atlas release: a store written by
+`atlas, version 0.15.0` carries the base stamp `0.13.0`. Compile checks the
 stamp against the memory layers and the presence of a `capabilities` block,
 and fails with the critical finding `stamp_shape` when they disagree.
 
 | Stamp | Shape | Written by |
 | --- | --- | --- |
-| `0.13.0` | `CONTRACT.json` without a `capabilities` block, SCHEMA 1.0 or 2.0 | `atlas init`, `atlas memory-migrate apply` |
+| `0.13.0`, the base stamp | `CONTRACT.json` without a `capabilities` block, SCHEMA 1.0 or 2.0 | `atlas init`, `atlas memory-migrate apply` |
 | `0.14.0`, the capability stamp | `CONTRACT.json` with a `capabilities` block (also valid without one) | `atlas jdex migrate --apply`, or a steward enabling raw evidence |
 
 A few older stamps are still accepted on read; the
@@ -75,7 +76,7 @@ separate `schema install` on a store you name.
 
 The contract defines one optional block. A store that carries it must also
 carry the capability stamp `"0.14.0"`; like every stamp, that is a contract
-format version, not a product version:
+format version, not an Atlas release:
 
 ```json
 {

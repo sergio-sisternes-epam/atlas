@@ -7,8 +7,8 @@ Every Atlas store has exactly one contract file at its root: `CONTRACT.json`. It
 
 The conceptual background is in [the store contract](/atlas/concepts/store-contract/). This page is the key-by-key reference.
 
-:::note[Stamps are contract-format versions]
-`atlas_release` records the contract format, not the Atlas product version that `atlas --version` prints. `atlas init` writes `"0.13.0"`. A contract with a `capabilities` block must carry `"0.14.0"`, the capability stamp, which only tooling that also writes a `capabilities` block sets. See [atlas_release stamps](#atlas_release-stamps).
+:::note[Contract stamps are not Atlas releases]
+`atlas_release` holds a [contract stamp](#atlas_release-stamps), the version of the `CONTRACT.json` format, not the Atlas release that `atlas --version` prints. The current release writes the base stamp `0.13.0`, and the capability stamp `0.14.0` together with a `capabilities` block.
 :::
 
 ## The contract file
@@ -105,7 +105,7 @@ The table says whether the CLI acts on each key. A **descriptive** key is writte
 | `atlas_id` | string | the folder name | yes | Store identity: `host/org/repo` for a mounted store. It must not be empty (`schema_shape`). |
 | `title` | string | `"New Atlas"` | no | Human title. |
 | `description` | string | no | no | Optional human description. |
-| `atlas_release` | string | `"0.13.0"` | yes | The stamp that, together with `memory.layers` and the `capabilities` block, picks the contract shape. See [stamps](#atlas_release-stamps). |
+| `atlas_release` | string | `"0.13.0"`, the base stamp | yes | The contract stamp, not the Atlas release. Together with `memory.layers` and the `capabilities` block, it picks the contract shape. See [stamps](#atlas_release-stamps). |
 | `structure` | object | yes | partly | Layout settings; see [structure](#structure). |
 | `compile` | object | yes | partly | Compile gate settings; see [compile](#compile). |
 | `templates` | object | yes | yes | `directory` (descriptive) and `by_type`, the per-type frontmatter contract. |
@@ -264,7 +264,7 @@ No other keys are allowed (`unevaluatedProperties: false`). See [atlas recall](/
 | `migrated_at` | `YYYY-MM-DD` | none | Set by `atlas jdex migrate --apply`. If present, `migration_receipt` is required. |
 | `migration_receipt` | `^\.atlas/jdex-migration/<ULID>\.json$` | none | The migration receipt. `<ULID>` is 26 Crockford base32 characters. |
 
-`atlas jdex migrate --apply` is the only command that writes `capabilities`. It merges `enabled: true`, `profile`, `registry`, `redirects`, `migrated_at` and `migration_receipt` into `capabilities.jdex`, and sets `atlas_release` to `"0.14.0"`. `atlas jdex migrate --rollback` puts back the `jdex` block that was there before the migration, or removes it. `atlas schema upgrade --apply` keeps an existing `capabilities` block unchanged.
+`atlas jdex migrate --apply` is the only command that writes `capabilities`. It merges `enabled: true`, `profile`, `registry`, `redirects`, `migrated_at` and `migration_receipt` into `capabilities.jdex`, and sets `atlas_release` to the capability stamp `"0.14.0"`. `atlas jdex migrate --rollback` puts back the `jdex` block that was there before the migration, or removes it. `atlas schema upgrade --apply` keeps an existing `capabilities` block unchanged.
 
 :::caution[Raw activation is a human steward action]
 No CLI command enables `capabilities.raw`. A human steward activates raw evidence by editing `CONTRACT.json` in a reviewed change and then running `atlas compile`. This is the one supported exception to the rule that a contract changes only through the CLI: agents never hand-edit `CONTRACT.json`, and an agent that needs raw evidence stops and asks the steward. A CLI writer for this step is a planned follow-up before general availability.
@@ -276,11 +276,21 @@ The contract decides only whether a store is technically valid. All four raw/JDe
 
 ## atlas_release stamps
 
-`atlas_release` names a version of the contract format. It is not the Atlas product version: the product that reads these stamps reports `atlas, version 0.15.0` from `atlas --version`. The stamp is checked against `memory.layers` and the `capabilities` block, and a mismatch is critical `stamp_shape`.
+`atlas_release` holds a **contract stamp**: the version of the `CONTRACT.json` format that the file follows. A contract stamp is not an Atlas release. The two are separate version sequences whose numbers look alike, so never compare one with the other:
+
+| Term | Value | What it versions | Where it appears |
+|---|---|---|---|
+| Atlas release | `0.15.0` (Git tag `v0.15.0`) | The Atlas package and its CLI | `atlas --version` (`atlas, version 0.15.0`), `apm.yml`, the CI `atlas_ref` pin |
+| Base stamp | `0.13.0` | The contract format without a `capabilities` block | `atlas_release` written by `atlas init` and `atlas memory-migrate apply` |
+| Capability stamp | `0.14.0` | The same format plus the optional `capabilities` block, also called store contract 0.14.0 | `atlas_release` written by `atlas jdex migrate --apply` or by a steward enabling raw evidence |
+
+The current release writes both stamps and reads every stamp in the table below. To find out whether an Atlas install understands the capability stamp, check for a `capabilities` key in its `atlas compile --json` output rather than comparing its release number with the stamp.
+
+The stamp is checked against `memory.layers` and the `capabilities` block, and a mismatch is critical `stamp_shape`.
 
 | `atlas_release` | `memory.layers` | Result |
 |---|---|---|
-| `"0.13.0"` (written by `atlas init` and by `atlas memory-migrate apply`) | `[schema, gist, memory]` | valid |
+| `"0.13.0"`, the base stamp (written by `atlas init` and by `atlas memory-migrate apply`) | `[schema, gist, memory]` | valid |
 | `"0.13.0-beta.3"`, `"0.13.0-beta.4"`, `"0.13.0-beta.7"` | `[schema, gist, memory]` | valid on read, never written; `atlas memory-migrate apply --batch restamp` moves them to `"0.13.0"` |
 | `"0.14.0"`, the capability stamp (required with a `capabilities` block) | `[schema, gist, memory]` | valid, with or without a `capabilities` block |
 | anything else, or other layers | any | `stamp_shape`: an unknown stamp always fails closed |
@@ -299,7 +309,7 @@ To turn capabilities on:
 | Starting point | Command | Result |
 |---|---|---|
 | A store adopting JDex | `atlas jdex migrate --dry-run`, then `--apply` | Adds `capabilities.jdex` and sets the capability stamp. |
-| A store enabling raw evidence | a human steward edits `capabilities.raw` in a reviewed change (see the caution above) | The steward must also set `atlas_release` to `"0.14.0"`. |
+| A store enabling raw evidence | a human steward edits `capabilities.raw` in a reviewed change (see the caution above) | The steward must also set `atlas_release` to the capability stamp `"0.14.0"`. |
 
 See [upgrade a store](/atlas/guides/upgrade-a-store/).
 
@@ -317,7 +327,7 @@ See [upgrade a store](/atlas/guides/upgrade-a-store/).
 | Page frontmatter | read with a lenient line parser, so `title: Retry: policy` stays one string | parsed as safe YAML (at most 1,000,000 bytes, 20,000 events and nesting depth 32): no aliases, merge keys or custom tags, `true` and dates stay strings, and a duplicate key fails `frontmatter` |
 | Errors | `schema_shape`, `schema_contract` | also `schema_v2`, for example `$.recall.version: …` |
 
-`atlas schema upgrade --to 2.0` previews the change. The preview refuses (`ok=False`, exit `2`) when the contract has a root key that SCHEMA 2.0 does not know (listed under `unknown_keys`), or when the upgraded contract would fail the 2.0 store schema, the capabilities check or the installed overlays (listed under `target_errors` in `--json` output). A `capabilities` block is a known key: an empty block or configured raw and JDex limits pass through unchanged, while invalid capabilities or a `capabilities` block without the `"0.14.0"` stamp refuse the upgrade. With `--apply`, after the same checks pass, it:
+`atlas schema upgrade --to 2.0` previews the change. The preview refuses (`ok=False`, exit `2`) when the contract has a root key that SCHEMA 2.0 does not know (listed under `unknown_keys`), or when the upgraded contract would fail the 2.0 store schema, the capabilities check or the installed overlays (listed under `target_errors` in `--json` output). A `capabilities` block is a known key: an empty block or configured raw and JDex limits pass through unchanged, while invalid capabilities or a `capabilities` block without the capability stamp `"0.14.0"` refuse the upgrade. With `--apply`, after the same checks pass, it:
 
 - sets `schema_version` to `"2.0"`, and keeps every other key, including `atlas_release` and `capabilities`;
 - adds a disabled `recall` block, or forces `enabled: false` on an existing one;
@@ -353,7 +363,7 @@ Receipts are checked too. A missing or unreadable receipt, or one whose `written
 
 ## A complete example
 
-A SCHEMA 2.0 store that has adopted both capabilities and set its memory rung to `warn`, shortened in `templates.by_type`. Every value passes `store-v2.schema.json`, `capabilities-v1.schema.json` and the stamp check. `"0.14.0"` is the capability stamp, not a product version:
+A SCHEMA 2.0 store that has adopted both capabilities and set its memory rung to `warn`, shortened in `templates.by_type`. Every value passes `store-v2.schema.json`, `capabilities-v1.schema.json` and the stamp check. `"0.14.0"` is the capability stamp, a contract stamp rather than an Atlas release:
 
 ```json
 {

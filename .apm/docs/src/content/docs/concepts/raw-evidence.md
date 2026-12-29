@@ -21,8 +21,10 @@ itself, held in the host's [deployment file](/atlas/reference/deployment/).
 No CLI command enables `capabilities.raw`. A human steward activates raw evidence by editing `CONTRACT.json` in a reviewed change and then running `atlas compile`. This is the one supported exception to the rule that a contract changes only through the CLI: agents never hand-edit `CONTRACT.json`, and an agent that needs raw evidence stops and asks the steward. A CLI writer for this step is a planned follow-up before general availability.
 :::
 
-The steward's change sets the capability stamp in `atlas_release`, adds
-`capabilities.raw` (`enabled`, `security_domain`, `activated_at`) and adds the
+The steward's change sets the
+[capability stamp](/atlas/reference/contract/#atlas_release-stamps) in
+`atlas_release`, adds `capabilities.raw` (`enabled`, `security_domain`,
+`activated_at`) and adds the
 raw lines to the root `.gitattributes`. Every reader of the store must
 understand capabilities first. Activation in the store is not enough to
 ingest: the host's deployment must also grant the store and its security

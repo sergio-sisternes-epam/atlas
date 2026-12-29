@@ -136,7 +136,10 @@ Commands:
   critical
 ```
 
-Run `atlas <command> --help` for a command's options.
+Run `atlas <command> --help` for a command's options. In the `memory-migrate`
+line, `0.13.0` is the base
+[contract stamp](/atlas/reference/contract/#atlas_release-stamps) that the
+migration writes, not an Atlas release.
 
 ## What the package ships
 
