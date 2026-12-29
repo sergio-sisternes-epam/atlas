@@ -24,6 +24,7 @@ import {
 import { checkChannelsConfig, flattenReleases, selectReleases } from './release-versions.mjs';
 import { publishReleaseAsset } from './publish-release-asset.mjs';
 import { assemble, ensureNoindex, htmlRefs, rewriteCanonical, validateSite } from './assemble-site.mjs';
+import { copyDist, siteDirOf } from './build-docs-ref.mjs';
 import { SITE_ORIGIN, resolveDocsEnv, resolveDraftRelease, validateManifest } from '../src/lib/versioning.mjs';
 import { createVersionSwitch } from '../src/lib/version-switch.mjs';
 
@@ -268,6 +269,72 @@ test('extraction refuses a symlinked or non-directory destination before writing
 	assert.match(cli.stderr, /is a symlink/);
 	assert.deepEqual(readdirSync(outside), []);
 	assert.equal(existsSync(join(work, 'nowhere')), false);
+});
+
+test('packing and loading refuse symlinked or non-directory roots', (t) => {
+	const work = tempDir(t, 'pack-roots');
+	const root = makeBuild(join(work, 'root'), '/atlas/');
+	const snapshot = makeBuild(join(work, 'snapshot'), '/atlas/v0.15/');
+	// An unrelated tree that a followed root link would pull into the archive.
+	const outside = makeBuild(join(work, 'outside'), '/atlas/');
+	writeFileSync(join(outside, 'unrelated.txt'), 'not docs');
+	symlinkSync(outside, join(work, 'root-link'));
+	symlinkSync(outside, join(work, 'snapshot-link'));
+	writeFileSync(join(work, 'file'), '');
+	const pack = (rootDir, snapshotDir) => packArchive({ rootDir, snapshotDir, metadata: metadata('v0.15.0') });
+	assert.throws(() => pack(join(work, 'root-link'), snapshot), /root-link is a symlink/);
+	assert.throws(() => pack(root, join(work, 'snapshot-link')), /snapshot-link is a symlink/);
+	assert.throws(() => pack(join(work, 'file'), snapshot), /file is not a directory/);
+	assert.throws(() => pack(root, join(work, 'missing')), /missing does not exist/);
+	// The CLI refuses before writing anything to --out.
+	const out = join(work, 'out');
+	const cli = spawnSync(process.execPath, [
+		ARCHIVE_SCRIPT, 'pack', '--root', join(work, 'root-link'), '--snapshot', snapshot, '--tag', 'v0.15.0', '--commit', COMMIT, '--out', out,
+	], { encoding: 'utf8' });
+	assert.equal(cli.status, 1);
+	assert.match(cli.stderr, /root-link is a symlink/);
+	assert.equal(existsSync(out), false);
+	// Real roots still pack, and the archive directory read back must be real too.
+	const archive = pack(root, snapshot);
+	assert.ok(readArchive(archive).files.has('root/index.html'));
+	const assets = join(work, 'assets');
+	mkdirSync(assets);
+	writeFileSync(join(assets, ARCHIVE_NAME), archive);
+	writeFileSync(join(assets, CHECKSUM_NAME), checksumLine(archive));
+	symlinkSync(assets, join(work, 'assets-link'));
+	assert.throws(() => loadArchiveDir(join(work, 'assets-link')), /assets-link is a symlink/);
+	assert.equal(verifyArchive({ ...loadArchiveDir(assets), tag: 'v0.15.0', commit: COMMIT }).metadata.tag, 'v0.15.0');
+});
+
+test('ref builds refuse a symlinked .apm, .apm/docs or dist/', (t) => {
+	const work = tempDir(t, 'ref-dirs');
+	const tree = join(work, 'tree');
+	mkdirSync(tree);
+	assert.equal(siteDirOf(tree), null, 'no .apm');
+	mkdirSync(join(tree, '.apm'));
+	assert.equal(siteDirOf(tree), null, 'no .apm/docs');
+	const outside = join(work, 'outside');
+	mkdirSync(join(outside, 'docs', 'dist'), { recursive: true });
+	writeFileSync(join(outside, 'docs', 'dist', 'index.html'), '<html></html>');
+	symlinkSync(join(outside, 'docs'), join(tree, '.apm', 'docs'));
+	assert.throws(() => siteDirOf(tree), /docs is a symlink/);
+	rmSync(join(tree, '.apm'), { recursive: true });
+	symlinkSync(outside, join(tree, '.apm'));
+	assert.throws(() => siteDirOf(tree), /\.apm is a symlink/);
+	rmSync(join(tree, '.apm'));
+	mkdirSync(join(tree, '.apm', 'docs'), { recursive: true });
+	const site = siteDirOf(tree);
+	assert.equal(site, join(tree, '.apm', 'docs'));
+	// A symlinked dist/ is refused before the target is touched.
+	symlinkSync(join(outside, 'docs', 'dist'), join(site, 'dist'));
+	const target = join(work, 'target');
+	assert.throws(() => copyDist(site, target), /dist is a symlink/);
+	assert.equal(existsSync(target), false);
+	rmSync(join(site, 'dist'));
+	makeBuild(join(site, 'dist'), '/atlas/');
+	copyDist(site, target);
+	assert.ok(existsSync(join(target, 'index.html')));
+	assert.ok(existsSync(join(outside, 'docs', 'dist', 'index.html')), 'link target untouched');
 });
 
 test('oversized archives are refused before they are read or hashed', async (t) => {

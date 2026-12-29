@@ -12,13 +12,15 @@
 // Content, config and the Astro toolchain come from the ref; only packing and
 // verification use this checkout's scripts. Release tags built before the
 // channel variables existed understand DOCS_IS_LATEST, so both are passed.
+// The ref's .apm/, .apm/docs/ and dist/ must be real directories: a symlink
+// would build, copy or pack files from outside the checked-out ref.
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SITE_ROOT, branchMinor, previewPath, tagMinor, versionPath } from '../src/lib/versioning.mjs';
 import { SITE_DIR } from './lib.mjs';
-import { ARCHIVE_NAME, CHECKSUM_NAME, need, parseArgs } from './docs-archive.mjs';
+import { ARCHIVE_NAME, CHECKSUM_NAME, assertRealDir, need, parseArgs } from './docs-archive.mjs';
 import { tagCommit } from './release-versions.mjs';
 
 const NO_DOCS_EXIT = 3;
@@ -31,12 +33,32 @@ function git(repo, args) {
 	return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
 }
 
-/** Check out `ref` into a temporary worktree, run `fn(siteDir)`, always clean up. */
+/**
+ * The docs site directory of a checked-out ref, or null when the ref has none.
+ * `.apm` and `.apm/docs` are checked with lstat and must be real directories.
+ * @param {string} worktree
+ */
+export function siteDirOf(worktree) {
+	const apm = join(worktree, '.apm');
+	const site = join(apm, 'docs');
+	for (const dir of [apm, site]) {
+		try {
+			lstatSync(dir);
+		} catch (error) {
+			if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return null;
+			throw error;
+		}
+		assertRealDir(dir);
+	}
+	return site;
+}
+
+/** Check out `ref` into a temporary worktree, run `fn(siteDir | null)`, always clean up. */
 function withWorktree(repo, ref, label, fn) {
 	const worktree = mkdtempSync(join(tmpdir(), `atlas-docs-${label}-`));
 	try {
 		run('git', ['-C', repo, 'worktree', 'add', '--detach', worktree, ref]);
-		return fn(join(worktree, '.apm', 'docs'));
+		return fn(siteDirOf(worktree));
 	} finally {
 		try {
 			execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', worktree], { stdio: 'ignore' });
@@ -46,6 +68,18 @@ function withWorktree(repo, ref, label, fn) {
 	}
 }
 
+/**
+ * Replace `target` with a copy of the site's dist/. cpSync would copy a
+ * symlinked dist/ as a link that packing then follows, so dist/ must be a real
+ * directory. @param {string} siteDir @param {string} target
+ */
+export function copyDist(siteDir, target) {
+	const dist = join(siteDir, 'dist');
+	assertRealDir(dist);
+	rmSync(target, { recursive: true, force: true });
+	cpSync(dist, target, { recursive: true });
+}
+
 /** npm ci once, then one `npm run build` per render, copying dist/ out each time. */
 function render(siteDir, renders) {
 	const base = { ...process.env, ASTRO_TELEMETRY_DISABLED: '1', DOCS_DRAFT_RELEASE: '' };
@@ -53,8 +87,7 @@ function render(siteDir, renders) {
 	for (const { env, target } of renders) {
 		rmSync(join(siteDir, 'dist'), { recursive: true, force: true });
 		run('npm', ['run', 'build'], { cwd: siteDir, env: { ...base, ...env } });
-		rmSync(target, { recursive: true, force: true });
-		cpSync(join(siteDir, 'dist'), target, { recursive: true });
+		copyDist(siteDir, target);
 	}
 }
 
@@ -68,7 +101,7 @@ function archive(repo, args) {
 	const stage = mkdtempSync(join(tmpdir(), `atlas-docs-stage-${version}-`));
 	try {
 		const built = withWorktree(repo, commit, version, (siteDir) => {
-			if (!existsSync(join(siteDir, 'astro.config.mjs'))) return false;
+			if (!siteDir || !existsSync(join(siteDir, 'astro.config.mjs'))) return false;
 			render(siteDir, [
 				{
 					env: { DOCS_BASE: SITE_ROOT, DOCS_VERSION: version, DOCS_IS_LATEST: 'true', DOCS_CHANNEL: 'stable' },
@@ -106,7 +139,7 @@ function preview(repo, args) {
 	if (!version) throw new Error(`${args.branch} is not a release branch (release/X.Y or release/X.Y.Z)`);
 	const commit = git(repo, ['rev-parse', '--verify', `refs/remotes/origin/${args.branch}^{commit}`]);
 	withWorktree(repo, commit, `preview-${version}`, (siteDir) => {
-		if (!existsSync(join(siteDir, 'astro.config.mjs'))) throw new Error(`${args.branch} has no .apm/docs site`);
+		if (!siteDir || !existsSync(join(siteDir, 'astro.config.mjs'))) throw new Error(`${args.branch} has no .apm/docs site`);
 		render(siteDir, [
 			{
 				env: { DOCS_BASE: previewPath(version), DOCS_VERSION: version, DOCS_IS_LATEST: 'false', DOCS_CHANNEL: 'preview' },
@@ -126,9 +159,11 @@ function main() {
 	else throw new Error('usage: build-docs-ref.mjs archive --tag vX.Y.Z --out DIR | preview --branch release/X.Y --out DIR');
 }
 
-try {
-	main();
-} catch (error) {
-	console.error(`build-docs-ref: ${/** @type {Error} */ (error).message}`);
-	process.exit(1);
+if (import.meta.url === `file://${process.argv[1]}`) {
+	try {
+		main();
+	} catch (error) {
+		console.error(`build-docs-ref: ${/** @type {Error} */ (error).message}`);
+		process.exit(1);
+	}
 }

@@ -29,7 +29,7 @@ import {
 	validateManifest,
 	versionPath,
 } from '../src/lib/versioning.mjs';
-import { need, parseArgs, validateMetadata } from './docs-archive.mjs';
+import { assertRealDir, need, parseArgs, validateMetadata } from './docs-archive.mjs';
 
 export const MAX_SITE_BYTES = 1024 * 1024 * 1024;
 const RESERVED = /^(next|latest|preview|versions\.json|v\d+\.\d+)$/;
@@ -56,23 +56,6 @@ export function htmlRefs(html, rel) {
 		refs.push(m[2]);
 	}
 	return refs;
-}
-
-/**
- * Throw unless `dir` is itself a directory. Uses lstat, so a symlink to a
- * directory is refused instead of followed: copying it would copy the link,
- * and later rewrites would then mutate the link's target. @param {string} dir
- */
-export function assertRealDir(dir) {
-	let stat;
-	try {
-		stat = lstatSync(dir);
-	} catch (error) {
-		if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') throw new Error(`${dir} does not exist`);
-		throw error;
-	}
-	if (stat.isSymbolicLink()) throw new Error(`${dir} is a symlink; inputs must be real directories`);
-	if (!stat.isDirectory()) throw new Error(`${dir} is not a directory`);
 }
 
 /**

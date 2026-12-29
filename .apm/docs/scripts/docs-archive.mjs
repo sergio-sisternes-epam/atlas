@@ -106,8 +106,27 @@ export function tarBuffer(entries) {
 }
 
 /**
+ * Throw unless `dir` is itself a directory. Uses lstat, so a symlink to a
+ * directory is refused instead of followed: reading, packing, copying or
+ * rewriting through it would act on whatever the link points at.
+ * @param {string} dir
+ */
+export function assertRealDir(dir) {
+	let stat;
+	try {
+		stat = lstatSync(dir);
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') throw new Error(`${dir} does not exist`);
+		throw error;
+	}
+	if (stat.isSymbolicLink()) throw new Error(`${dir} is a symlink; inputs must be real directories`);
+	if (!stat.isDirectory()) throw new Error(`${dir} is not a directory`);
+}
+
+/**
  * Regular files and directories under `dir`, as sorted archive entries below
- * `prefix`. Symlinks and special files fail the pack.
+ * `prefix`. Symlinks and special files fail the pack; `dir` itself must be a
+ * real directory (see packArchive).
  * @param {string} dir @param {string} prefix
  */
 function collect(dir, prefix) {
@@ -127,12 +146,16 @@ function collect(dir, prefix) {
 }
 
 /**
- * Deterministic gzip'd archive of two builds and their metadata.
+ * Deterministic gzip'd archive of two builds and their metadata. Both build
+ * roots must be real directories, so a symlinked root cannot pull unrelated
+ * files into the archive.
  * @param {{ rootDir: string, snapshotDir: string, metadata: Record<string, unknown> }} input
  */
 export function packArchive({ rootDir, snapshotDir, metadata }) {
 	const problems = validateMetadata(metadata);
 	if (problems.length) throw new Error(`invalid metadata: ${problems.join('; ')}`);
+	assertRealDir(rootDir);
+	assertRealDir(snapshotDir);
 	const entries = [
 		{ path: 'metadata.json', type: '0', data: Buffer.from(`${JSON.stringify(metadata, null, 2)}\n`) },
 		...collect(rootDir, 'root'),
@@ -334,9 +357,11 @@ export function readBoundedFile(path, max) {
 /**
  * Load DIR/docs-site.tar.gz and DIR/docs-site.tar.gz.sha256 within their size
  * limits, so an oversized download is refused before it is read or hashed.
+ * DIR must be a real directory.
  * @param {string} dir @param {typeof LIMITS} [limits]
  */
 export function loadArchiveDir(dir, limits = LIMITS) {
+	assertRealDir(dir);
 	return {
 		archive: readBoundedFile(join(dir, ARCHIVE_NAME), limits.compressed),
 		checksumText: readBoundedFile(join(dir, CHECKSUM_NAME), CHECKSUM_MAX).toString('utf8'),
