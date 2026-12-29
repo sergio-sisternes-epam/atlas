@@ -65,6 +65,8 @@ Commands:
   critical
 ```
 
+In the `memory-migrate` line, `0.13.0` is the base [contract stamp](/atlas/reference/contract/#atlas_release-stamps) that the migration writes, not an Atlas release.
+
 ### Experimental native engine
 
 The repository also contains `atlas-rs`, an experimental native port of this CLI under `rust/`. It accepts the same commands, options, output and exit codes, and reports the same version. The Python CLI stays the default; `scripts/atlas.py` hands over to the binary only when `ATLAS_CLI_ENGINE=rust` (or `ATLAS_EXPERIMENTAL_RUST=1`) is set, and `ATLAS_CLI_ENGINE=parallel` runs both engines and reports differences while returning the Python result. See [Install](/atlas/getting-started/install/#optional-the-experimental-native-cli) and [Environment variables](/atlas/reference/environment/#experimental-native-engine).

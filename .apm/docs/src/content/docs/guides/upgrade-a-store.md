@@ -7,6 +7,10 @@ A store records its shape in one contract file at its root: `CONTRACT.json` on c
 
 For the contract itself, read [Store contract](/atlas/concepts/store-contract/) and [Contract reference](/atlas/reference/contract/).
 
+:::note[Which steps apply to your store]
+Steps 1 to 3 upgrade **older stores**, created by earlier Atlas releases, that still use `SCHEMA.json` or carry a beta contract stamp. A store created by `atlas init` in the current release is already current: `assess` reports `lineage: current` with the base stamp `0.13.0`, so go straight to [Step 4](#step-4-move-to-schema-20-and-turn-on-ranked-recall). Steps 4 to 6 are opt-in upgrades for any store.
+:::
+
 | Upgrade | Command | Changes |
 | --- | --- | --- |
 | Pre-beta or eligible in-beta → current contract | `atlas memory-migrate --operation apply --batch contract-file` | `SCHEMA.json` → `CONTRACT.json`, `atlas_release` `0.13.0`, `memory.layers`, schema pages for gist folders |
@@ -35,7 +39,11 @@ Compile reads more contract shapes than current Atlas writes. The contract file 
 | `CONTRACT.json` | any other stamp, or other layers | any | Critical `stamp_shape`. | Nothing |
 | Both files present | — | — | Critical `schema_present`. | Nothing |
 
-`atlas_release` is a contract-format stamp, not the Atlas product version: the package that reads all of these reports `atlas, version 0.15.0`. Released Atlas v0.14.x packages, such as a CI job still pinned to `v0.14.2`, do not understand `capabilities` or the `0.14.0` stamp.
+:::note[Contract stamps are not Atlas releases]
+`atlas_release` holds a [contract stamp](/atlas/reference/contract/#atlas_release-stamps), the version of the `CONTRACT.json` format, not the Atlas release that `atlas --version` prints. The current release writes the base stamp `0.13.0`, and the capability stamp `0.14.0` together with a `capabilities` block.
+:::
+
+The current release (`atlas, version 0.15.0`) reads every shape in this table. The numbers can mislead: released Atlas v0.14.x packages, such as a CI job still pinned to `v0.14.2`, do not understand `capabilities` or the capability stamp `0.14.0`. v0.15.0 is the first release that reads it.
 
 ## Step 1: Assess the store
 
@@ -148,7 +156,7 @@ note: already at current stamp; no-op write
 Restamp refuses with `restamp_not_byte_safe` (duplicate or escaped keys, or a nested key with the same stamp) or `restamp_not_eligible`, and writes nothing.
 
 :::caution[Readers first]
-Restamp only once every reader of the store, including CI pinned through `atlas_ref`, runs Atlas 0.13.0 or later. Older packages fail closed on the new stamp with `stamp_shape`.
+Restamp only once every reader of the store, including CI pinned through `atlas_ref`, runs Atlas release 0.13.0 or later; the current release qualifies. Older packages fail closed on the new stamp with `stamp_shape`. In this caution and in the `note:` line above (`an Atlas 0.13.0 package`), `0.13.0` is a release number. In `atlas_release: 0.13.0` it is the base contract stamp.
 :::
 
 ## Step 4: Move to SCHEMA 2.0 and turn on ranked recall
@@ -239,7 +247,7 @@ At `warn` these findings exit 1, and at `error` they exit 2. Before you raise th
 
 ## Step 6: Turn on v0.15.0 capabilities
 
-The two contract capabilities, raw evidence and JDex, need the contract stamp `0.14.0`. Like every `atlas_release` value, `0.14.0` names a contract format, not a product version: the package that understands it reports `atlas, version 0.15.0`.
+The two contract capabilities, raw evidence and JDex, need the [capability stamp](/atlas/reference/contract/#atlas_release-stamps) `0.14.0`. Like every `atlas_release` value, `0.14.0` names a contract format, not an Atlas release: the package that understands it reports `atlas, version 0.15.0`.
 
 JDex has a CLI writer: `atlas jdex migrate --apply` writes `capabilities.jdex` and the stamp for you. See [Migrate to JDex](/atlas/guides/jdex-migration/).
 

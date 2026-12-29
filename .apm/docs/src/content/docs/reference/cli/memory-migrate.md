@@ -7,6 +7,10 @@ description: Assess a store's contract and, only when you name a batch explicitl
 
 Stores created by earlier Atlas releases, and the batches that upgrade them, are covered in [Upgrade a store](/atlas/guides/upgrade-a-store/). Content migration toward `schema`/`gist`/`memory` pages is a separate, agent-led procedure; see [Memory layers](/atlas/concepts/memory-layers/).
 
+:::note[Contract stamps are not Atlas releases]
+`atlas_release` holds a [contract stamp](/atlas/reference/contract/#atlas_release-stamps), the version of the `CONTRACT.json` format, not the Atlas release that `atlas --version` prints. The current release writes the base stamp `0.13.0`, and the capability stamp `0.14.0` together with a `capabilities` block.
+:::
+
 ## Synopsis
 
 ```text
@@ -30,7 +34,7 @@ atlas memory-migrate --operation [assess|inventory|apply] [--batch contract-file
 **apply** takes the store writer lock `.atlas-upgrade.lock` (exit `2` if it is held, tag `memory-migrate-apply`). It then works as follows:
 
 - Any batch other than `contract-file` or `restamp` (a typo such as `restmap`, for example) exits `2` before anything else is checked.
-- `--batch restamp` on a store stamped `0.13.0-beta.3`, `0.13.0-beta.4` or `0.13.0-beta.7` rewrites only the `atlas_release` value to `0.13.0`, inside the original bytes, and replaces the file atomically. It refuses with `restamp_not_byte_safe` when the replacement cannot be proven safe (for example a duplicate or escaped `atlas_release` key), and with `restamp_not_eligible` on any other store, including a store that is not current. On a store already stamped `0.13.0` or `0.14.0` it is a no-op that exits `0`.
+- `--batch restamp` on a store stamped `0.13.0-beta.3`, `0.13.0-beta.4` or `0.13.0-beta.7` (older contract stamps) rewrites only the `atlas_release` value to the base stamp `0.13.0`, inside the original bytes, and replaces the file atomically. It refuses with `restamp_not_byte_safe` when the replacement cannot be proven safe (for example a duplicate or escaped `atlas_release` key), and with `restamp_not_eligible` on any other store, including a store that is not current. On a store already stamped `0.13.0` or `0.14.0` (the base or capability stamp) it is a no-op that exits `0`.
 - On a current store, `--batch contract-file` or no batch is a no-op that exits `0`.
 - A store that needs a contract-file upgrade is refused with `batch_required` unless you name the batch. What that batch changes, and the stores it accepts, is in [Upgrade a store](/atlas/guides/upgrade-a-store/#step-2-migrate-the-contract-file).
 
@@ -59,7 +63,7 @@ The text header is `atlas memory-migrate — ok|FAIL`, followed by the error if 
 
 ## Examples
 
-Real output from a store fresh from `atlas init` (the `atlas_release` line prints the store's stamp):
+Real output from a store fresh from `atlas init`. The `atlas_release` line prints the store's contract stamp, here the base stamp `0.13.0`. In the error message, `0.13.0` is the same stamp, and `pre-beta` and `empty beta.2 init` are the store lineages that the `contract-file` batch accepts:
 
 ```text
 $ atlas memory-migrate --operation assess

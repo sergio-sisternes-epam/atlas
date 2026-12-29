@@ -78,7 +78,8 @@ remote and is not confidential-local-only).
 
 `atlas compile` (an alias of `atlas validate`) runs one ordered pipeline:
 
-1. **Contract.** Find the single contract file, check its stamp and shape,
+1. **Contract.** Find the single contract file, check its
+   [contract stamp](/atlas/reference/contract/#atlas_release-stamps) and shape,
    merge the overlays and validate the result against the contract schema
    (and the SCHEMA 2.0 store schema).
 2. **Focus and memory layers.** Resolve `--type`/`--path`, check the memory

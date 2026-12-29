@@ -150,7 +150,7 @@ Related contract and schema findings:
 | Id | Example message | Fix |
 | --- | --- | --- |
 | `schema_present` | The contract file is missing or ambiguous; `CONTRACT.json is a symlink; refusing to use it as the contract file`; `invalid JSON in CONTRACT.json: …` | Keep one regular `CONTRACT.json` at the root. |
-| `stamp_shape` | `a capabilities block requires atlas_release '<capability stamp>' (found '<base stamp>'); restamp required`; `CONTRACT.json atlas_release=… layers=… does not match the current contract shape …` | Fix the stamp or layers. See [Upgrade a store](/atlas/guides/upgrade-a-store/). |
+| `stamp_shape` | `a capabilities block requires atlas_release '<capability stamp>' (found '<base stamp>'); restamp required`; `CONTRACT.json atlas_release=… layers=… does not match the current contract shape …` | Fix the [contract stamp](/atlas/reference/contract/#atlas_release-stamps) or layers. See [Upgrade a store](/atlas/guides/upgrade-a-store/). |
 | `schema_contract`, `schema_v2` | JSON Schema errors in the contract or `capabilities` block | Correct the field named in the message. |
 | `schema_shape` | `SCHEMA.templates must be an object` | Restore the object shape from a fresh `atlas init`. |
 | `schema_type_contract` (warning) | `recommended type 'runbook' has no templates.by_type frontmatter.required and is not types.unconstrained` | Add a required list or mark the type unconstrained. |

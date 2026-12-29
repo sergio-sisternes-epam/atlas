@@ -209,7 +209,7 @@ Each `atlas compile` run that is not `--dry-run` and has no critical findings wr
 | `historical_extra` | Historical pages that are not exit pages. Added by `--include-archived`. |
 | `exits_extra` | Exit pages, each with `historical` set when it is also historical. Added by `--include-exits`; a historical exit page also needs `--include-archived`. |
 | `excluded_counts` | How many files were kept out of `default`, by reason. `raw` counts envelopes and payloads. `closed_id` and `archive` count historical pages, so an exit page inside an archive slot counts under both `archive` and `exits`. |
-| `contract_digest`, `policy_digest`, `registry_digest`, `store_revision`, `rules_version` | What the manifest was computed from. `policy_digest` is `null` when no fleet policy is available, and `registry_digest` is `null` when no JDex registry applies. |
+| `contract_digest`, `policy_digest`, `registry_digest`, `store_revision`, `rules_version` | What the manifest was computed from. `policy_digest` is `null` when no fleet policy is available, and `registry_digest` is `null` when no JDex registry applies. `rules_version` is the store contract version whose rules Atlas applied, `0.14.0` whatever the store's own [contract stamp](/atlas/reference/contract/#atlas_release-stamps); it is not an Atlas release. |
 | `digest` | A SHA-256 over the manifest without `generated_at` and `digest`. |
 
 Recall computes eligibility afresh for every query and uses the stored manifest only when its `digest` equals the fresh result. A stale or missing manifest never widens what recall can return.
