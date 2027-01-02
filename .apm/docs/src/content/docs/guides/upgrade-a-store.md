@@ -290,6 +290,31 @@ atlas compile --root .
 atlas compile --root . --json   # check the "capabilities" block
 ```
 
+## Upgrading from v0.14: legacy `*.raw.md` pages
+
+Atlas v0.15.0 reserves the suffix `*.raw.md` for admitted raw evidence envelopes. Before v0.15 the suffix was free, so some stores hold ordinary pages (for example `type: memory`) with that name. Those stores fail compile on v0.15.0 with `RAW-CAPABILITY-DISABLED`, `RAW-ATTRIBUTES`, `page_contract` and `SELECTOR-INVALID`, and with `RAW-MUTATED` for history commits that changed or moved them.
+
+Atlas now treats such a file as a **legacy page**, an ordinary page, when all of these hold:
+
+- The repository history is complete (not a shallow clone).
+- The path was present, continuously along the first-parent history of `HEAD`, from a commit before raw capture was first enabled. The cut-off is the oldest first-parent commit whose `SCHEMA.json`, `CONTRACT.json` or `schema.d` overlay carries `capabilities.raw.enabled: true`. If no commit ever enabled raw capture, the whole history predates it.
+- No admission receipt names the file (including through a redirect), and its frontmatter does not say `type: raw`.
+
+`atlas compile` reports each one as a non-blocking `[RAW-LEGACY-PAGE]` finding naming the file, and applies the ordinary page checks. `relates_to` entries and links that point at a legacy page are checked as ordinary paths, with no selector requirement.
+
+Why this is safe: the cut-off comes from Git ancestry, which is append-only, not from editable configuration or commit dates, so a backdated commit cannot move a real raw file before the cut-off. A `*.raw.md` file first added at or after the cut-off, or deleted and added again after it, is never legacy. Disabling raw capture later, renaming the contract file, or enabling raw on a side branch cannot move the cut-off later, and replace refs and grafts are ignored. Real admitted raw files keep immutability: modifying one is still `RAW-MUTATED`.
+
+In a shallow clone the cut-off cannot be established, so nothing is exempt and the v0.15.0 behaviour applies. Fetch the full history (`git fetch --unshallow`) in CI.
+
+To finish the migration, rename each legacy page to the documented `.memory.md` suffix and update references:
+
+```bash
+atlas mv --root . notes/old.raw.md notes/old.memory.md   # or: git mv, then fix links
+atlas compile --root .
+```
+
+Renaming or deleting a legacy page does not raise `RAW-MUTATED`. Until you rename a legacy page, recall, the eligibility projection and `atlas jdex migrate` still exclude it by suffix, so run the rename before a JDex migration and before you expect the page in recall.
+
 ## The writer lock
 
 These commands take the store writer lock `.atlas-upgrade.lock` while they change the store:

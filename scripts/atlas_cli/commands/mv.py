@@ -413,7 +413,7 @@ def plan_move(
     captures = store_raw_captures(root)
     pages = [
         f for f in safe_files
-        if f.endswith(".md") and not raw.is_raw_path(f) and not raw_alias(root, root / f, captures)
+        if f.endswith(".md") and not raw.is_raw_path(f, root) and not raw_alias(root, root / f, captures)
     ]
     # Exclusive raw payloads travel with their envelope (same-folder rule).
     owners = _payload_owners(root, safe_files)
@@ -455,7 +455,7 @@ def plan_move(
         if (root / new).exists():
             raise MvError(3, f"destination {new} already exists")
         plan.moves.append(
-            {"from": old, "to": new, "raw": raw.is_raw_path(old), "blob_oid": gitcmd.blob_oid_head(root, old)}
+            {"from": old, "to": new, "raw": raw.is_raw_path(old, root), "blob_oid": gitcmd.blob_oid_head(root, old)}
         )
     plan.mapping = mapping
     # A detached migration checkout still uses its live store's mesh.

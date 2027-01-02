@@ -25,6 +25,7 @@ pub mod ingest_workspace;
 pub mod jdex;
 pub mod jsonschema;
 pub mod jsonutil;
+pub mod legacy_raw;
 pub mod markdown_links;
 pub mod mesh;
 pub mod mesh_recall;

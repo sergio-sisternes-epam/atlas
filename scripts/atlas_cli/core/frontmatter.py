@@ -234,44 +234,49 @@ def read_header(path: Path, schema_version: str = "1.0") -> dict:
         note_skipped_symlink(path, "page")
         raise OSError(f"mesh scope skipped symlink page: {path}")
     with path.open("rb", buffering=0) as stream:
-        marker = stream.read(3)
-        if marker != b"---":
-            return {}
-        ending = stream.read(1)
-        if ending not in (b"\n", b"\r"):
-            return {}
-        data = bytearray(marker + ending)
-        start = len(data)
-        while len(data) <= MAX_FRONTMATTER_BYTES + start:
-            # Consume the optional LF of the previous CR, charging it to
-            # that line rather than treating it as another newline.
-            first = b""
-            if data.endswith(b"\r"):
-                first = stream.read(1)
-                if first == b"\n":
-                    if len(data) == start:
-                        start += 1
-                    data.extend(first)
-                    first = b""
-            remaining = MAX_FRONTMATTER_BYTES + start - len(data)
-            if remaining < 0:
-                raise FrontmatterError("frontmatter exceeds size limit")
-            line = _header_line(stream, remaining + 5, first)
-            if not line:
-                raise FrontmatterError("unterminated frontmatter")
-            data.extend(line)
-            if line.rstrip(b"\r\n") == b"---":
-                if line.endswith(b"\r"):
-                    # Distinguish CRLF from CR with one byte of lookahead.
-                    # Leave the stream at the end of the delimiter in either case.
-                    following = stream.read(1)
-                    if following == b"\n":
-                        data.extend(following)
-                    elif following:
-                        stream.seek(-1, 1)
-                break
-        else:
+        return read_header_stream(stream, schema_version)
+
+
+def read_header_stream(stream: BinaryIO, schema_version: str = "1.0") -> dict:
+    """Classify a header read from an already open binary stream (for example a committed blob)."""
+    marker = stream.read(3)
+    if marker != b"---":
+        return {}
+    ending = stream.read(1)
+    if ending not in (b"\n", b"\r"):
+        return {}
+    data = bytearray(marker + ending)
+    start = len(data)
+    while len(data) <= MAX_FRONTMATTER_BYTES + start:
+        # Consume the optional LF of the previous CR, charging it to
+        # that line rather than treating it as another newline.
+        first = b""
+        if data.endswith(b"\r"):
+            first = stream.read(1)
+            if first == b"\n":
+                if len(data) == start:
+                    start += 1
+                data.extend(first)
+                first = b""
+        remaining = MAX_FRONTMATTER_BYTES + start - len(data)
+        if remaining < 0:
             raise FrontmatterError("frontmatter exceeds size limit")
+        line = _header_line(stream, remaining + 5, first)
+        if not line:
+            raise FrontmatterError("unterminated frontmatter")
+        data.extend(line)
+        if line.rstrip(b"\r\n") == b"---":
+            if line.endswith(b"\r"):
+                # Distinguish CRLF from CR with one byte of lookahead.
+                # Leave the stream at the end of the delimiter in either case.
+                following = stream.read(1)
+                if following == b"\n":
+                    data.extend(following)
+                elif following:
+                    stream.seek(-1, 1)
+            break
+    else:
+        raise FrontmatterError("frontmatter exceeds size limit")
     try:
         text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as e:

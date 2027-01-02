@@ -249,8 +249,13 @@ def raw_alias(root: Path, path: Path, captures=None) -> bool:
     ``captures`` (an ``xref.RawCaptures``) lets one walk share an inventory;
     by default store scope inventories ``root`` and its permitted mesh members.
     """
-    if path.resolve().name.endswith((".raw.md", ".raw.blob")):
-        return True
+    resolved = path.resolve()
+    if resolved.name.endswith((".raw.md", ".raw.blob")):
+        from .legacy_raw import legacy_rel
+
+        # A legacy page (predates the reserved suffix) is an ordinary page.
+        if not (resolved.name.endswith(".raw.md") and legacy_rel(root, resolved)):
+            return True
     info = path.stat()
     if info.st_nlink > 1:
         mesh_alias = _MESH_RAW_ALIAS.get()
@@ -296,22 +301,41 @@ def walk_tops(root: Path, staging_dir: str = DEFAULT_STAGING) -> list[Path]:
     return tops
 
 
-def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
+def _legacy_page(root: Path, path: Path) -> bool:
+    from .legacy_raw import legacy_rel
+
+    return legacy_rel(root, path) is not None
+
+
+def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING, store: Path | None = None):
     """Yield concept markdown files (skip staging, templates, mesh, index artifacts).
 
     Skipped directories are pruned before descent, so nothing inside them
     is listed or stat'ed. Symlinked directories are not followed. Mesh scope
     also skips symlinked files (``lstat`` before ``is_file``) and does not
     open a symlinked walk root.
+
+    ``store`` is the store root when ``root`` is a subfolder: legacy-page history
+    is established (and paths are mapped) relative to the repository root.
     """
     if skipping_symlinks() and is_symlink_entry(root):
         return
+    store = root if store is None else store
     root_res = root.resolve()
     staging = root / staging_dir
+    mesh = skipping_symlinks()
+    captures = store_raw_captures(store)
+    from .legacy_raw import pinned
+
+    # One legacy inventory per listing, not per raw-named file.
+    with pinned():
+        result = _concept_md(root, store, staging_dir, root_res, staging, captures, mesh)
+    yield from result
+
+
+def _concept_md(root, store, staging_dir, root_res, staging, captures, mesh):
     found: list[Path] = []
     top = True
-    mesh = skipping_symlinks()
-    captures = store_raw_captures(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if top:
@@ -321,7 +345,10 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         # Raw envelopes (*.raw.md) are evidence, never concept pages.
-        found.extend(here / name for name in filenames if name.endswith(".md") and not name.endswith(".raw.md"))
+        for name in filenames:
+            if name.endswith(".md") and (not name.endswith(".raw.md") or _legacy_page(store, here / name)):
+                found.append(here / name)
+    result = []
     for path in sorted(found):
         if mesh and is_symlink_entry(path):
             continue
@@ -331,9 +358,10 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             continue
         if _under_skip(root, path, staging_dir):
             continue
-        if path.name == SCHEMA_NAME or raw_alias(root, path, captures):
+        if path.name == SCHEMA_NAME or raw_alias(store, path, captures):
             continue
-        yield path
+        result.append(path)
+    return result
 
 
 def staging_files(root: Path, staging_dir: str = DEFAULT_STAGING) -> list[Path]:

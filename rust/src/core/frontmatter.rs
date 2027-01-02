@@ -289,10 +289,14 @@ pub fn read_header(path: &Path, schema_version: &str) -> Result<Meta, PageError>
         note_skipped_symlink(path, "page");
         return Err(PageError::Os(format!("mesh scope skipped symlink page: {}", s(path))));
     }
+    let file = std::fs::File::open(path).map_err(|e| PageError::Os(crate::core::jsonutil::oserror(&e, path)))?;
+    read_header_from(std::io::BufReader::new(file), path, schema_version)
+}
+
+/// `read_header` over an already open stream (for example a committed blob); `path` only labels errors.
+pub fn read_header_from(mut stream: impl Read, path: &Path, schema_version: &str) -> Result<Meta, PageError> {
     let os = |e: std::io::Error| PageError::Os(crate::core::jsonutil::oserror(&e, path));
     let fm = |m: &str| PageError::Frontmatter(FrontmatterError(m.to_string()));
-    let file = std::fs::File::open(path).map_err(os)?;
-    let mut stream = std::io::BufReader::new(file);
     let mut marker = Vec::new();
     while marker.len() < 3 {
         match read_byte(&mut stream).map_err(os)? {

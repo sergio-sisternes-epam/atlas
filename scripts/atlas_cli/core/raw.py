@@ -22,7 +22,7 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 
-from . import gitcmd
+from . import gitcmd, legacy_raw
 from .capabilities import (
     RAW_DEFAULTS,
     RAW_GITATTRIBUTES,
@@ -351,14 +351,19 @@ def credential_in_uri(uri: str) -> str | None:
     return None
 
 
-def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = "staging", *, check_type: bool = False) -> tuple[list[str], list[str]]:
-    """(envelopes, payloads) store-relative POSIX paths, sorted."""
+def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = "staging", *, check_type: bool = False, include_legacy: bool = False) -> tuple[list[str], list[str]]:
+    """(envelopes, payloads) store-relative POSIX paths, sorted.
+
+    Legacy ``*.raw.md`` pages (see ``legacy_raw``) are ordinary pages and are omitted
+    unless ``include_legacy`` is set.
+    """
     envelopes: list[str] = []
     payloads: list[str] = []
     root = Path(root)
     staging = Path(staging_dir)
     # Skip aliases of named evidence but still diagnose misnamed raw envelopes.
     captures = store_raw_captures(root, include_typed=False) if check_type else None
+    legacy = legacy_raw.legacy_pages(root) if not include_legacy else frozenset()
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         rel_dir = here.relative_to(root)
@@ -371,7 +376,8 @@ def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = 
         for name in filenames:
             rel = (rel_dir / name).as_posix()
             if name.endswith(".raw.md"):
-                envelopes.append(rel)
+                if rel not in legacy:
+                    envelopes.append(rel)
             elif name.endswith(".raw.blob"):
                 payloads.append(rel)
             elif captures is not None and name.endswith(".md"):
@@ -386,8 +392,11 @@ def iter_raw_files(root: Path, include_staging: bool = True, staging_dir: str = 
     return sorted(envelopes), sorted(payloads)
 
 
-def is_raw_path(path: str) -> bool:
+def is_raw_path(path: str, root: Path | None = None) -> bool:
+    """True for a raw name; with ``root`` a legacy ``*.raw.md`` page is an ordinary page."""
     name = path.rsplit("/", 1)[-1]
+    if name.endswith(".raw.md") and root is not None and path in legacy_raw.legacy_pages(Path(root)):
+        return False
     return name.endswith(".raw.md") or name.endswith(".raw.blob")
 
 
@@ -580,10 +589,12 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
     try:
         log = gitcmd.out(
             root,
+            "--no-replace-objects",
             "-c",
             "core.quotepath=off",
             "log",
             "--first-parent",
+            "--full-history",
             "-m",
             "--diff-merges=first-parent",
             "--format=@@%H",
@@ -592,6 +603,7 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
             "--diff-filter=MDRT",
             "--",
             *specs,
+            env=gitcmd.NO_GRAFTS,
         )
         # A worktree diff of smudged payloads runs the LFS clean filter. Compare
         # those pointers via the index and stat instead, never via git diff.
@@ -611,16 +623,23 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
                     problems.append((rel, "published raw pointer modified in working tree"))
     except gitcmd.GitError as e:
         return [(".", f"cannot read Git history for raw immutability: {e}")]
+    analysis = legacy_raw.analyse(root)
+    legacy = analysis.exempt_paths
     commit = ""
     for line in log.splitlines():
         if line.startswith("@@"):
-            commit = line[2:12]
+            commit = line[2:]
             continue
-        problems.extend(_status_problem(line, f"commit {commit}"))
-    for line in staged.splitlines():
-        problems.extend(_status_problem(line, "index"))
-    for line in wt.splitlines():
-        problems.extend(_status_problem(line, "working tree"))
+        path = line.split("\t")[1] if line.count("\t") else ""
+        if (commit, path) in analysis.scan.events and path in legacy:
+            continue  # history event on a legacy page: ordinary page, not raw evidence
+        problems.extend(_status_problem(line, f"commit {commit[:10]}"))
+    for where, text in (("index", staged), ("working tree", wt)):
+        for line in text.splitlines():
+            parts = line.split("\t")
+            if len(parts) > 1 and parts[1] in legacy and parts[1] in analysis.scan.live:
+                continue
+            problems.extend(_status_problem(line, where))
     return problems
 
 
@@ -1011,6 +1030,14 @@ def validate_store(
         return [(path, msg) for path, msg in found if not Path(path).is_relative_to(staging)]
 
     envelopes, payloads = iter_raw_files(root, include_staging=include_staging, staging_dir=staging_dir, check_type=True)
+    legacy = sorted(
+        p for p in legacy_raw.legacy_pages(root)
+        if include_staging or not Path(p).is_relative_to(Path(staging_dir))
+    )
+    if legacy:
+        message = legacy_raw.finding_message(root)
+        for path in legacy:
+            report.add(finding(legacy_raw.LEGACY_CODE, "warning", path, message, store_key, blocking=False))
     if not envelopes and not payloads and not caps["enabled"]:
         # Published raw history still binds: deleting every raw file must not hide RAW-MUTATED.
         for path, msg in mutations():

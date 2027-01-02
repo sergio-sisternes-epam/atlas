@@ -445,6 +445,7 @@ pub fn py_rglob(root: &Path, matches: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
 /// `_folders_needing_index(root, staging_dir)`.
 pub fn folders_needing_index(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
     let mut need = Vec::new();
+    let legacy = crate::core::legacy_raw::legacy_pages(root);
     let skip_top = [staging_dir, "templates", "mesh", ".atlas-index", ".atlas", "schema.d"];
     let mut all = py_rglob(root, &|_| true);
     all.sort();
@@ -467,7 +468,13 @@ pub fn folders_needing_index(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
         let has_leaf = std::fs::read_dir(&d).into_iter().flatten().flatten().any(|e| {
             let f = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            f.is_file() && py_suffix(&name) == ".md" && !RESERVED.contains(&name.as_str()) && !name.ends_with(".raw.md")
+            f.is_file()
+                && py_suffix(&name) == ".md"
+                && !RESERVED.contains(&name.as_str())
+                && (!name.ends_with(".raw.md")
+                    || f.strip_prefix(root)
+                        .map(|r| legacy.contains(&r.to_string_lossy().replace('\\', "/")))
+                        .unwrap_or(false))
         });
         if has_leaf && !d.join("index.md").is_file() {
             need.push(d);
@@ -720,7 +727,7 @@ pub fn finding_in_focus(
             } else {
                 vec![t]
             };
-            for page in iter_concept_md(&folder, staging_name) {
+            for page in paths::iter_concept_md_in(&folder, root, staging_name) {
                 if page.parent().map(paths::resolve) != Some(folder.clone()) || is_reserved(&page) {
                     continue;
                 }
@@ -740,7 +747,7 @@ pub fn finding_in_focus(
             return false;
         }
         if want_type.is_some() {
-            for page in iter_concept_md(&fpath, staging_name) {
+            for page in paths::iter_concept_md_in(&fpath, root, staging_name) {
                 if page.parent().map(paths::resolve) != Some(fpath.clone()) || is_reserved(&page) {
                     continue;
                 }
@@ -799,8 +806,15 @@ pub fn unknown_atlas_uri_warnings(root: &Path) -> Vec<Value> {
         _ => "1.0".to_string(),
     };
     let captures = paths::store_raw_captures(root, true);
+    let legacy = crate::core::legacy_raw::legacy_pages(root);
     for path in py_rglob(root, &|n| n.ends_with(".md")) {
-        if file_name(&path).ends_with(".raw.md") || raw_evidence_page(root, &path, &version, &captures) {
+        let legacy_page = path
+            .strip_prefix(root)
+            .map(|r| legacy.contains(&r.to_string_lossy().replace('\\', "/")))
+            .unwrap_or(false);
+        if (file_name(&path).ends_with(".raw.md") && !legacy_page)
+            || raw_evidence_page(root, &path, &version, &captures)
+        {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };

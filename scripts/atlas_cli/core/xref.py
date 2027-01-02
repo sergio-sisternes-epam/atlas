@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from . import legacy_raw
 from .identity import IdentityError, parse_pointer
 
 URI_RE = re.compile(r"atlas://[^\s)\]\"'<>`]+")
@@ -112,6 +113,7 @@ def _raw_inodes(
     it and are counted as evidence without a header read.
     """
     from .frontmatter import FrontmatterError, is_raw_type, read_header
+    from .legacy_raw import legacy_pages
     from .paths import has_symlink_component
     from .raw import RECEIPTS_DIR
     from .recall_config import schema_version
@@ -176,7 +178,10 @@ def _raw_inodes(
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                if name.endswith((".raw.md", ".raw.blob")):
+                if name.endswith((".raw.md", ".raw.blob")) and not (
+                    name.endswith(".raw.md")
+                    and (Path(folder) / name).relative_to(root).as_posix() in legacy_pages(root, forbidden)
+                ):
                     ids.add((st.st_dev, st.st_ino))
                 elif version is not None and st.st_nlink > 1:
                     key = (st.st_dev, st.st_ino)
@@ -308,10 +313,16 @@ def refs_in(
         )
     if raw_captures is None:
         raw_captures = RawCaptures(lambda: [base, *(m for _, m in members(base))])
+    legacy: frozenset[str] | None = None
     for path in sorted(paths):
         parts = path.relative_to(base).parts
-        if is_forbidden(path) or (parts and parts[0] in (".git", ".atlas")) or path.name.endswith(".raw.md"):
+        if is_forbidden(path) or (parts and parts[0] in (".git", ".atlas")):
             continue
+        if path.name.endswith(".raw.md"):
+            if legacy is None:
+                legacy = legacy_raw.legacy_pages(base, forbidden)
+            if path.relative_to(base).as_posix() not in legacy:
+                continue
         try:
             st = os.lstat(path)
             if not stat.S_ISREG(st.st_mode) or raw_captures.aliased_by(st):

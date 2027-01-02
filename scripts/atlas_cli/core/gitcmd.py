@@ -11,21 +11,33 @@ class GitError(RuntimeError):
     pass
 
 
-def _env() -> dict[str, str]:
+# Replace refs (--no-replace-objects) are not the only history rewrite: grafts
+# (.git/info/grafts, inherited GIT_GRAFT_FILE) change parents too.
+NO_GRAFTS = {"GIT_GRAFT_FILE": os.devnull}
+
+
+def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    env.update(extra or {})
     # Never let an LFS smudge download anything during plumbing reads.
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     return env
 
 
-def git(root: Path, *args: str, check: bool = True, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+def git(
+    root: Path,
+    *args: str,
+    check: bool = True,
+    input_bytes: bytes | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), *args],
             capture_output=True,
             input=input_bytes,
-            env=_env(),
+            env=_env(env),
             timeout=120,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -38,8 +50,8 @@ def git(root: Path, *args: str, check: bool = True, input_bytes: bytes | None = 
     return proc
 
 
-def out(root: Path, *args: str, check: bool = True) -> str:
-    return git(root, *args, check=check).stdout.decode("utf-8", "surrogateescape").strip()
+def out(root: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> str:
+    return git(root, *args, check=check, env=env).stdout.decode("utf-8", "surrogateescape").strip()
 
 
 def is_repo(root: Path) -> bool:

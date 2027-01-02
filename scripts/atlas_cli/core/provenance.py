@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from . import legacy_raw
 from .capabilities import finding
 from .frontmatter import legacy_entries, split_fm
 from .raw import DEFERRED, HASH_RE, Envelope, line_spans, load_yaml, read_envelope, representation_source, sha256_tag
@@ -110,7 +111,6 @@ def raw_edges(root: Path, page_rel: str, meta: dict[str, Any]) -> list[RawEdge]:
         target = str(item.get("path") or "").strip()
         if kind != "derived_from" or not target.split("#", 1)[0].endswith(".raw.md"):
             continue
-        ordinal += 1
         cross = target.startswith("atlas://") or "://" in target
         resolved = None if cross else resolve_target(root, page_rel, target)
         if resolved is None and not cross and not target.strip().replace("\\", "/").startswith("/"):
@@ -126,6 +126,9 @@ def raw_edges(root: Path, page_rel: str, meta: dict[str, Any]) -> list[RawEdge]:
                 if moved and (root / moved).resolve().is_relative_to(root.resolve()) and (root / moved).is_file():
                     resolved = moved
                     break
+        if resolved is not None and resolved in legacy_raw.legacy_pages(root):
+            continue  # an ordinary page, not raw provenance
+        ordinal += 1
         sel = item.get("selector")
         edges.append(
             RawEdge(

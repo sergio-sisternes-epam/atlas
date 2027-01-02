@@ -779,7 +779,7 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
     let captures = paths::store_raw_captures(root, true);
     let mut pages: Vec<String> = Vec::new();
     for f in &safe_files {
-        if !f.ends_with(".md") || raw::is_raw_path(f) {
+        if !f.ends_with(".md") || raw::is_raw_path_in(f, root) {
             continue;
         }
         let aliased = paths::raw_alias(root, &root.join(f), Some(&captures)).map_err(|e| match e {
@@ -883,7 +883,7 @@ pub fn plan_move(root: &Path, schema: &Obj, src: &str, dst: &str, o: &PlanOpts) 
         let mut m = Obj::new();
         m.insert("from".into(), json!(old));
         m.insert("to".into(), json!(new));
-        m.insert("raw".into(), json!(raw::is_raw_path(old)));
+        m.insert("raw".into(), json!(raw::is_raw_path_in(old, root)));
         m.insert("blob_oid".into(), json!(oid));
         plan.moves.push(m);
     }

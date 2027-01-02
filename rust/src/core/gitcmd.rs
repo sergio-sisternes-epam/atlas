@@ -151,13 +151,29 @@ fn configure_env(cmd: &mut Command) {
     }
 }
 
+/// Replace refs (`--no-replace-objects`) are not the only history rewrite: grafts
+/// (`.git/info/grafts`, inherited `GIT_GRAFT_FILE`) change parents too.
+pub const NO_GRAFTS: [(&str, &str); 1] = [("GIT_GRAFT_FILE", if cfg!(windows) { "NUL" } else { "/dev/null" })];
+
 /// `git(root, *args, check=..., input_bytes=...)`.
 pub fn git(root: &Path, args: &[&str], check: bool, input_bytes: Option<&[u8]>) -> Result<Output, GitError> {
+    git_env(root, args, check, input_bytes, &[])
+}
+
+/// `git` with extra environment variables (for example [`NO_GRAFTS`]).
+pub fn git_env(
+    root: &Path,
+    args: &[&str],
+    check: bool,
+    input_bytes: Option<&[u8]>,
+    env: &[(&str, &str)],
+) -> Result<Output, GitError> {
     let mut argv: Vec<String> = vec!["git".into(), "-C".into(), crate::core::paths::s(root)];
     argv.extend(args.iter().map(|a| a.to_string()));
     let mut cmd = Command::new("git");
     cmd.args(&argv[1..]);
     configure_env(&mut cmd);
+    cmd.envs(env.iter().copied());
     let head = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     let proc = match run_capture(
         &mut cmd,

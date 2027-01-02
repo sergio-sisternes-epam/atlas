@@ -51,6 +51,7 @@ NON_BLOCKING_CODES = frozenset(
         "JDEX-MIGRATION-PENDING",
         "JDEX-POLICY-UNKNOWN",
         "RAW-ORPHAN",
+        "RAW-LEGACY-PAGE",
         "SELECTOR-OVERLAP",
         "REDIRECT-CHAIN",
         "JDEX-RULE",
