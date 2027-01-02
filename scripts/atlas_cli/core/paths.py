@@ -307,22 +307,26 @@ def _legacy_page(root: Path, path: Path) -> bool:
     return legacy_rel(root, path) is not None
 
 
-def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
+def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING, store: Path | None = None):
     """Yield concept markdown files (skip staging, templates, mesh, index artifacts).
 
     Skipped directories are pruned before descent, so nothing inside them
     is listed or stat'ed. Symlinked directories are not followed. Mesh scope
     also skips symlinked files (``lstat`` before ``is_file``) and does not
     open a symlinked walk root.
+
+    ``store`` is the store root when ``root`` is a subfolder: legacy-page history
+    is established (and paths are mapped) relative to the repository root.
     """
     if skipping_symlinks() and is_symlink_entry(root):
         return
+    store = root if store is None else store
     root_res = root.resolve()
     staging = root / staging_dir
     found: list[Path] = []
     top = True
     mesh = skipping_symlinks()
-    captures = store_raw_captures(root)
+    captures = store_raw_captures(store)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if top:
@@ -333,7 +337,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         # Raw envelopes (*.raw.md) are evidence, never concept pages.
         for name in filenames:
-            if name.endswith(".md") and (not name.endswith(".raw.md") or _legacy_page(root, here / name)):
+            if name.endswith(".md") and (not name.endswith(".raw.md") or _legacy_page(store, here / name)):
                 found.append(here / name)
     for path in sorted(found):
         if mesh and is_symlink_entry(path):
@@ -344,7 +348,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
             continue
         if _under_skip(root, path, staging_dir):
             continue
-        if path.name == SCHEMA_NAME or raw_alias(root, path, captures):
+        if path.name == SCHEMA_NAME or raw_alias(store, path, captures):
             continue
         yield path
 

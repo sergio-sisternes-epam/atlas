@@ -516,6 +516,16 @@ mod tests {
     }
 
     #[test]
+    fn focused_subfolder_walk_keeps_legacy_pages_with_store_root() {
+        use crate::core::paths::{iter_concept_md, iter_concept_md_in};
+        let root = repo("legacy-subfolder", &[("n/old.raw.md", ORDINARY)]);
+        let folder = root.join("n");
+        let page = folder.join("old.raw.md");
+        assert!(!iter_concept_md(&folder, ".atlas-staging").contains(&page));
+        assert!(iter_concept_md_in(&folder, &root, ".atlas-staging").contains(&page));
+    }
+
+    #[test]
     fn excluded_member_pages_are_dropped_before_access() {
         let root = repo(
             "legacy-excluded",

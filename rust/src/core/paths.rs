@@ -731,13 +731,19 @@ pub fn walk_files(root: &Path, prune: &mut dyn FnMut(&Path, &str, bool) -> bool)
 
 /// `iter_concept_md(root, staging_dir)`.
 pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
+    iter_concept_md_in(root, root, staging_dir)
+}
+
+/// `iter_concept_md(root, staging_dir, store=store)`: `store` is the store root when
+/// `root` is a subfolder; legacy-page history is established relative to it.
+pub fn iter_concept_md_in(root: &Path, store: &Path, staging_dir: &str) -> Vec<PathBuf> {
     if skipping_symlinks() && is_symlink_entry(root) {
         return Vec::new();
     }
     let root_res = resolve(root);
     let staging = pure(&root.join(staging_dir));
     let mesh = skipping_symlinks();
-    let captures = store_raw_captures(root, true);
+    let captures = store_raw_captures(store, true);
     let mut found = walk_files(root, &mut |here, name, top| {
         if top && SKIP_DIRS.contains(&name) {
             return false;
@@ -752,7 +758,7 @@ pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        n.ends_with(".md") && (!n.ends_with(".raw.md") || crate::core::legacy_raw::legacy_rel(root, p).is_some())
+        n.ends_with(".md") && (!n.ends_with(".raw.md") || crate::core::legacy_raw::legacy_rel(store, p).is_some())
     });
     found.sort();
     found
@@ -766,7 +772,7 @@ pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
             }
             // Python raises the stat error out of the generator; a vanished page is not a concept.
             p.file_name().map(|n| n != SCHEMA_NAME).unwrap_or(true)
-                && !raw_alias(root, p, Some(&captures)).unwrap_or(true)
+                && !raw_alias(store, p, Some(&captures)).unwrap_or(true)
         })
         .collect()
 }

@@ -495,7 +495,7 @@ def _finding_in_focus(
             relevant_types = {want_type}
             if want_type in {"schema", "gist"}:
                 relevant_types = {"schema", "gist"}
-            for page in iter_concept_md(folder, staging_name):
+            for page in iter_concept_md(folder, staging_name, store=root):
                 if page.parent.resolve() != folder or page.name in RESERVED:
                     continue
                 try:
@@ -511,7 +511,7 @@ def _finding_in_focus(
             return False
         if want_type:
             # Folder findings apply to types present in their direct concept pages.
-            for page in iter_concept_md(fpath, staging_name):
+            for page in iter_concept_md(fpath, staging_name, store=root):
                 if page.parent.resolve() != fpath or page.name in RESERVED:
                     continue
                 try:

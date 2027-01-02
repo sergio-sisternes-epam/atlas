@@ -340,6 +340,14 @@ class ClassificationAndPathSafety(LegacyCase):
         self.assertFalse([c for c in calls if "/member/" in c], calls)
         self.assertIn("member/notes/old.raw.md", legacy_raw.legacy_pages(root))
 
+    def test_focused_subfolder_walk_keeps_legacy_pages_with_store_root(self) -> None:
+        from atlas_cli.core.paths import iter_concept_md
+
+        root = self.legacy_store()
+        folder = root / "notes"
+        self.assertNotIn(folder / "old.raw.md", list(iter_concept_md(folder)))
+        self.assertIn(folder / "old.raw.md", list(iter_concept_md(folder, store=root)))
+
 
 if __name__ == "__main__":
     unittest.main()

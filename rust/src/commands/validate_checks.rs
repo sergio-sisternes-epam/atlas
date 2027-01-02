@@ -727,7 +727,7 @@ pub fn finding_in_focus(
             } else {
                 vec![t]
             };
-            for page in iter_concept_md(&folder, staging_name) {
+            for page in paths::iter_concept_md_in(&folder, root, staging_name) {
                 if page.parent().map(paths::resolve) != Some(folder.clone()) || is_reserved(&page) {
                     continue;
                 }
@@ -747,7 +747,7 @@ pub fn finding_in_focus(
             return false;
         }
         if want_type.is_some() {
-            for page in iter_concept_md(&fpath, staging_name) {
+            for page in paths::iter_concept_md_in(&fpath, root, staging_name) {
                 if page.parent().map(paths::resolve) != Some(fpath.clone()) || is_reserved(&page) {
                     continue;
                 }
