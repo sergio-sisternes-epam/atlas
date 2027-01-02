@@ -8,6 +8,7 @@ pre-capture stays protected.
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from atlas_cli.core import legacy_raw  # noqa: E402
 from v015_testlib import (  # noqa: E402
     ENV,
     RAW_ATTRS,
@@ -55,8 +57,8 @@ class LegacyCase(TmpCase):
     def compile(self, root: Path) -> tuple[int, dict]:
         return atlas_json("compile", "--root", str(root))
 
-    def legacy_store(self) -> Path:
-        root = make_store(self.tmp, capabilities=False)
+    def legacy_store(self, base: Path | None = None) -> Path:
+        root = make_store(base or self.tmp, capabilities=False)
         write(root, LEGACY, page("Old memory"))
         write(root, "notes/index.md", INDEX)
         commit_all(root, "pre-v0.15 page named .raw.md")
@@ -255,6 +257,88 @@ class RealEvidenceStaysProtected(LegacyCase):
         code, data = self.compile(root)
         self.assertIn("RAW-MUTATED", codes(data))
         self.assertEqual(legacy_paths(data), [LEGACY])
+
+
+class ClassificationAndPathSafety(LegacyCase):
+    def test_supported_raw_header_spellings_are_not_legacy(self) -> None:
+        headers = {
+            "crlf": "---\r\ntype: raw\r\ntitle: T\r\n---\r\nbody\r\n",
+            "flow": "---\n{type: raw, title: T}\n---\nbody\n",
+            "block": "---\ntype: |\n  raw\ntitle: T\n---\nbody\n",
+            "unterminated": "---\ntype: memory\n",
+        }
+        for label, text in headers.items():
+            with self.subTest(label):
+                base = self.tmp / label
+                base.mkdir()
+                root = self.legacy_store(base)
+                write(root, LEGACY, text.encode())
+                commit_all(root, label)
+                self.assertNotIn(LEGACY, legacy_raw.legacy_pages(root))
+                self.assertNotIn(LEGACY, legacy_raw.analyse(root).exempt_paths)
+
+    def test_ordinary_header_and_deleted_page_stay_exempt(self) -> None:
+        root = self.legacy_store()
+        self.assertEqual(legacy_raw.legacy_pages(root), {LEGACY})
+        git(root, "rm", "-q", LEGACY)
+        commit_all(root, "delete")
+        self.assertIn(LEGACY, legacy_raw.analyse(root).exempt_paths)
+
+    def test_symlinked_candidate_is_not_read_or_exempt(self) -> None:
+        root = self.legacy_store()
+        outside = self.tmp / "outside.md"
+        outside.write_text(page("Outside"))
+        (root / LEGACY).unlink()
+        (root / LEGACY).symlink_to(outside)
+        with patch("atlas_cli.core.frontmatter.read_header", side_effect=AssertionError("read through symlink")):
+            analysis = legacy_raw.analyse(root)
+        self.assertNotIn(LEGACY, analysis.pages)
+        self.assertNotIn(LEGACY, analysis.exempt_paths)
+
+    def test_symlinked_parent_is_not_read_or_exempt(self) -> None:
+        root = self.legacy_store()
+        outside = self.tmp / "outside-dir"
+        outside.mkdir()
+        write(outside, "old.raw.md", page("Outside"))
+        for child in (root / "notes").iterdir():
+            child.unlink()
+        (root / "notes").rmdir()
+        (root / "notes").symlink_to(outside)
+        with patch("atlas_cli.core.frontmatter.read_header", side_effect=AssertionError("read through symlink")):
+            analysis = legacy_raw.analyse(root)
+        self.assertNotIn(LEGACY, analysis.pages)
+        self.assertNotIn(LEGACY, analysis.exempt_paths)
+
+    def test_symlinked_atlas_dir_is_not_traversed(self) -> None:
+        root = self.legacy_store()
+        outside = self.tmp / "outside-atlas"
+        write(outside, "receipts/x.receipt.json", '{"artifact_path": "notes/old.raw.md"}')
+        atlas_dir = root / ".atlas"
+        if atlas_dir.exists():
+            import shutil
+
+            shutil.rmtree(atlas_dir)
+        atlas_dir.symlink_to(outside)
+        self.assertEqual(legacy_raw._receipt_files(root), [])
+        self.assertEqual(legacy_raw._receipt_named(root), set())
+
+    def test_excluded_member_pages_are_not_opened(self) -> None:
+        root = self.legacy_store()
+        write(root, "member/notes/old.raw.md", page("Member"))
+        commit_all(root, "member page")
+        member = root / "member"
+        calls: list[str] = []
+        real = legacy_raw.typed_raw
+
+        def spy(path: Path, version: str = "1.0") -> bool:
+            calls.append(os.fspath(path))
+            return real(path, version)
+
+        with patch.object(legacy_raw, "typed_raw", spy):
+            pages = legacy_raw.legacy_pages(root, [member])
+        self.assertEqual(pages, {LEGACY})
+        self.assertFalse([c for c in calls if "/member/" in c], calls)
+        self.assertIn("member/notes/old.raw.md", legacy_raw.legacy_pages(root))
 
 
 if __name__ == "__main__":

@@ -179,7 +179,8 @@ def _raw_inodes(
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 if name.endswith((".raw.md", ".raw.blob")) and not (
-                    name.endswith(".raw.md") and (Path(folder) / name).relative_to(root).as_posix() in legacy_pages(root)
+                    name.endswith(".raw.md")
+                    and (Path(folder) / name).relative_to(root).as_posix() in legacy_pages(root, forbidden)
                 ):
                     ids.add((st.st_dev, st.st_ino))
                 elif version is not None and st.st_nlink > 1:
@@ -316,7 +317,7 @@ def refs_in(
         parts = path.relative_to(base).parts
         if is_forbidden(path) or (parts and parts[0] in (".git", ".atlas")):
             continue
-        if path.name.endswith(".raw.md") and path.relative_to(base).as_posix() not in legacy_raw.legacy_pages(base):
+        if path.name.endswith(".raw.md") and path.relative_to(base).as_posix() not in legacy_raw.legacy_pages(base, forbidden):
             continue
         try:
             st = os.lstat(path)

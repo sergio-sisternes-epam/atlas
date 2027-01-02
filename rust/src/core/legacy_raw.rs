@@ -5,23 +5,19 @@
 //! continuously since, and has neither an admission receipt nor a `type: raw`
 //! header is an ordinary page. See the Python module for the full design.
 
+use crate::core::frontmatter::{is_raw_type, read_header};
 use crate::core::gitcmd;
 use crate::core::paths::has_symlink_component;
-use regex::Regex;
+use crate::core::recall_config::schema_version;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 pub const LEGACY_CODE: &str = "RAW-LEGACY-PAGE";
 const RAW_GLOB: &str = ":(glob)**/*.raw.md";
 const CONTRACT_PATHS: [&str; 3] = ["SCHEMA.json", "CONTRACT.json", "schema.d"];
 const MAX_RECEIPT_SCAN: u64 = 1 << 20;
-
-static TYPE_RAW: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?im)^[ \t]*["']?type["']?[ \t]*:[ \t]*["']?raw["']?[ \t]*(#.*)?$"#).unwrap());
 
 #[derive(Clone, Debug, Default)]
 pub struct Scan {
@@ -225,6 +221,7 @@ fn scan_inner(root: &Path, head: &str) -> Result<Scan, gitcmd::GitError> {
     })
 }
 
+/// Receipt files under `.atlas/receipts`; a symlinked component is never entered.
 fn receipt_files(root: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -234,6 +231,7 @@ fn receipt_files(root: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.file_type().is_dir() => walk(&path, out),
+                Ok(m) if m.file_type().is_symlink() => {}
                 Ok(_) => {
                     if path
                         .file_name()
@@ -246,8 +244,11 @@ fn receipt_files(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    let base = root.join(".atlas").join("receipts");
     let mut out = Vec::new();
+    if has_symlink_component(root, &[".atlas/receipts"]) {
+        return out;
+    }
+    let base = root.join(".atlas").join("receipts");
     if std::fs::symlink_metadata(&base).is_ok_and(|m| m.file_type().is_dir()) {
         walk(&base, &mut out);
     }
@@ -284,31 +285,34 @@ fn receipt_named(root: &Path) -> HashSet<String> {
     named
 }
 
-/// True when the header claims `type: raw` (any spelling, even if it does not parse).
-pub fn typed_raw(path: &Path) -> bool {
-    let mut buf = Vec::new();
-    match std::fs::File::open(path) {
-        Ok(f) => {
-            if f.take(65536).read_to_end(&mut buf).is_err() {
-                return true;
-            }
-        }
+/// True for a path with a symlink component or an existing non-regular final entry.
+fn unsafe_path(root: &Path, rel: &str) -> bool {
+    if has_symlink_component(root, &[rel]) {
+        return true;
+    }
+    std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.file_type().is_file())
+}
+
+/// True when the header classifies as raw; fails closed when it cannot be read or parsed.
+pub fn typed_raw(path: &Path, schema_version: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return true,
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(_) => return true,
     }
-    let head = String::from_utf8_lossy(&buf).into_owned();
-    if !head.starts_with("---") {
-        return false;
+    match read_header(path, schema_version) {
+        Ok(meta) => is_raw_type(&meta),
+        Err(_) => true,
     }
-    let block = head[3..].split("\n---").next().unwrap_or("");
-    TYPE_RAW.is_match(block)
 }
 
 fn protected(root: &Path, candidates: &BTreeSet<String>) -> BTreeSet<String> {
     let named = receipt_named(root);
+    let version = schema_version(crate::core::schema::load_schema(root).ok().as_ref());
     let mut out: BTreeSet<String> = candidates.iter().filter(|p| named.contains(*p)).cloned().collect();
     for p in candidates {
-        if !out.contains(p) && typed_raw(&root.join(p)) {
+        if !out.contains(p) && (unsafe_path(root, p) || typed_raw(&root.join(p), &version)) {
             out.insert(p.clone());
         }
     }
@@ -331,27 +335,48 @@ fn stamp(path: &Path) -> (String, i128, u64) {
 }
 
 fn signature(root: &Path, touched: &BTreeSet<String>) -> Vec<(String, i128, u64)> {
-    let mut paths: Vec<PathBuf> = touched.iter().map(|p| root.join(p)).collect();
-    paths.extend(receipt_files(root));
-    paths.push(root.join(".atlas").join("redirects.yaml"));
-    paths.iter().map(|p| stamp(p)).collect()
+    let mut rels: Vec<String> = touched.iter().cloned().collect();
+    rels.extend(receipt_files(root).iter().filter_map(|p| {
+        p.strip_prefix(root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+    }));
+    rels.push(".atlas/redirects.yaml".to_string());
+    rels.iter()
+        .map(|rel| {
+            if has_symlink_component(root, &[rel.as_str()]) {
+                (root.join(rel).to_string_lossy().into_owned(), -1, 0)
+            } else {
+                stamp(&root.join(rel))
+            }
+        })
+        .collect()
 }
 
 fn safe_candidates(root: &Path, live: &BTreeSet<String>) -> BTreeSet<String> {
     live.iter()
         .filter(|rel| {
-            std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_file())
-                && !has_symlink_component(root, &[rel.as_str()])
+            !unsafe_path(root, rel) && std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_file())
         })
         .cloned()
         .collect()
 }
 
 /// Legacy pages present in the working tree and the paths whose history is not raw.
-pub fn analyse(root: &Path) -> Legacy {
+///
+/// Paths under `forbidden_roots` (excluded mesh members) are dropped before any
+/// filesystem access, so they are neither read nor exempt.
+pub fn analyse(root: &Path, forbidden_roots: &[PathBuf]) -> Legacy {
     let sc = scan(root);
     let mut touched: BTreeSet<String> = sc.live.clone();
     touched.extend(sc.events.iter().map(|(_, p)| p.clone()));
+    if !forbidden_roots.is_empty() {
+        let forbidden: Vec<PathBuf> = forbidden_roots.iter().map(|f| crate::core::paths::abspath(f)).collect();
+        touched.retain(|rel| {
+            let candidate = crate::core::paths::abspath(&root.join(rel));
+            !forbidden.iter().any(|f| candidate.starts_with(f))
+        });
+    }
     if !sc.available || touched.is_empty() {
         return Legacy {
             scan: sc,
@@ -383,7 +408,12 @@ pub fn analyse(root: &Path) -> Legacy {
 }
 
 pub fn legacy_pages(root: &Path) -> BTreeSet<String> {
-    analyse(root).pages
+    analyse(root, &[]).pages
+}
+
+/// `legacy_pages(root, forbidden_roots)`.
+pub fn legacy_pages_excluding(root: &Path, forbidden_roots: &[PathBuf]) -> BTreeSet<String> {
+    analyse(root, forbidden_roots).pages
 }
 
 /// Store-relative POSIX path of `path` when it is a legacy page.
@@ -397,7 +427,7 @@ pub fn legacy_rel(root: &Path, path: &Path) -> Option<String> {
 }
 
 pub fn finding_message(root: &Path) -> String {
-    let cutoff = analyse(root).scan.cutoff;
+    let cutoff = analyse(root, &[]).scan.cutoff;
     let place = match cutoff {
         Some(c) => format!(
             "before raw capture was first enabled (commit {})",
@@ -408,4 +438,96 @@ pub fn finding_message(root: &Path) -> String {
     format!(
         "legacy page: this file predates the reserved .raw.md suffix ({place}), has no admission receipt and is treated as an ordinary page, not raw evidence; rename it to the .memory.md suffix (git mv or atlas mv) and update references"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const ORDINARY: &[u8] = b"---\ntype: memory\ntitle: T\n---\nbody\n";
+
+    fn repo(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let root = crate::core::pyval::test_dir(name);
+        let git = |args: &[&str]| crate::core::gitcmd::out(&root, args, true).unwrap();
+        git(&["init", "-q"]);
+        for (rel, data) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, data).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "one"]);
+        root
+    }
+
+    fn commit_all(root: &Path) {
+        let git = |args: &[&str]| crate::core::gitcmd::out(root, args, true).unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "two"]);
+    }
+
+    #[test]
+    fn supported_raw_header_spellings_are_not_legacy() {
+        let cases: [(&str, &[u8]); 4] = [
+            ("crlf", b"---\r\ntype: raw\r\ntitle: T\r\n---\r\nbody\r\n"),
+            ("flow", b"---\n{type: raw, title: T}\n---\nbody\n"),
+            ("block", b"---\ntype: |\n  raw\ntitle: T\n---\nbody\n"),
+            ("unterminated", b"---\ntype: memory\n"),
+        ];
+        for (label, data) in cases {
+            let root = repo(&format!("legacy-hdr-{label}"), &[("n/old.raw.md", data)]);
+            assert!(!legacy_pages(&root).contains("n/old.raw.md"), "{label}");
+            assert!(!analyse(&root, &[]).exempt_paths.contains("n/old.raw.md"), "{label}");
+        }
+        let root = repo("legacy-hdr-ok", &[("n/old.raw.md", ORDINARY)]);
+        assert!(legacy_pages(&root).contains("n/old.raw.md"));
+        crate::core::gitcmd::out(&root, &["rm", "-q", "n/old.raw.md"], true).unwrap();
+        commit_all(&root);
+        assert!(analyse(&root, &[]).exempt_paths.contains("n/old.raw.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_candidate_parent_and_atlas_are_not_exempt() {
+        use std::os::unix::fs::symlink;
+        let root = repo(
+            "legacy-symlink",
+            &[("n/old.raw.md", ORDINARY), ("d/old.raw.md", ORDINARY)],
+        );
+        let outside = crate::core::pyval::test_dir("legacy-symlink-outside");
+        fs::write(outside.join("old.raw.md"), ORDINARY).unwrap();
+        fs::remove_file(root.join("n/old.raw.md")).unwrap();
+        symlink(outside.join("old.raw.md"), root.join("n/old.raw.md")).unwrap();
+        fs::remove_dir_all(root.join("d")).unwrap();
+        symlink(&outside, root.join("d")).unwrap();
+        let analysis = analyse(&root, &[]);
+        for rel in ["n/old.raw.md", "d/old.raw.md"] {
+            assert!(!analysis.pages.contains(rel), "{rel}");
+            assert!(!analysis.exempt_paths.contains(rel), "{rel}");
+        }
+        assert!(unsafe_path(&root, "d/old.raw.md"));
+
+        fs::create_dir_all(outside.join("receipts")).unwrap();
+        fs::write(outside.join("receipts/x.receipt.json"), r#"{"artifact_path": "a"}"#).unwrap();
+        symlink(&outside, root.join(".atlas")).unwrap();
+        assert!(receipt_files(&root).is_empty());
+        assert!(receipt_named(&root).is_empty());
+    }
+
+    #[test]
+    fn excluded_member_pages_are_dropped_before_access() {
+        let root = repo(
+            "legacy-excluded",
+            &[("n/old.raw.md", ORDINARY), ("member/n/old.raw.md", ORDINARY)],
+        );
+        assert!(legacy_pages(&root).contains("member/n/old.raw.md"));
+        let got = legacy_pages_excluding(&root, &[root.join("member")]);
+        assert_eq!(got, BTreeSet::from(["n/old.raw.md".to_string()]));
+        assert!(
+            !analyse(&root, &[root.join("member")])
+                .exempt_paths
+                .contains("member/n/old.raw.md")
+        );
+    }
 }

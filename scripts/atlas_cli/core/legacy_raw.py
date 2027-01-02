@@ -34,9 +34,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import stat
 from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,6 @@ RAW_GLOB = ":(glob)**/*.raw.md"
 CONTRACT_PATHS = ("SCHEMA.json", "CONTRACT.json", "schema.d")
 NO_REPLACE = "--no-replace-objects"
 MAX_RECEIPT_SCAN = 1 << 20
-_TYPE_RAW = re.compile(r"^[ \t]*[\"']?type[\"']?[ \t]*:[ \t]*[\"']?raw[\"']?[ \t]*(#.*)?$", re.I | re.M)
 
 
 @dataclass(frozen=True)
@@ -184,14 +183,26 @@ def _scan(root: Path, head: str) -> Scan:
     return Scan(True, cutoff, frozenset(live & tree), frozenset(events))
 
 
+def _receipt_files(root: Path) -> list[Path]:
+    """Receipt files under ``.atlas/receipts``; a symlinked component is never entered."""
+    from .paths import has_symlink_component
+
+    rel = ".atlas/receipts"
+    base = root / rel
+    if has_symlink_component(root, rel) or not base.is_dir():
+        return []
+    found: list[Path] = []
+    for folder, dirs, files in os.walk(base, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
+        found.extend(Path(folder) / n for n in files if n.endswith(".receipt.json"))
+    return sorted(found)
+
+
 def _receipt_named(root: Path) -> set[str]:
     from . import redirects
 
-    base = root / ".atlas" / "receipts"
     named: set[str] = set()
-    if not base.is_dir() or base.is_symlink():
-        return named
-    for path in sorted(base.rglob("*.receipt.json")):
+    for path in _receipt_files(root):
         try:
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RECEIPT_SCAN:
                 continue
@@ -210,41 +221,59 @@ def _receipt_named(root: Path) -> set[str]:
     return named
 
 
-def typed_raw(path: Path) -> bool:
-    """True when the header claims ``type: raw`` (any spelling, even if it does not parse)."""
+def _unsafe(root: Path, rel: str) -> bool:
+    """True for a path with a symlink component or an existing non-regular final entry."""
+    from .paths import has_symlink_component
+
+    if has_symlink_component(root, rel):
+        return True
     try:
-        with path.open("rb") as fh:
-            head = fh.read(65536).decode("utf-8", "replace")
+        return not stat.S_ISREG((root / rel).lstat().st_mode)
+    except OSError:
+        return False
+
+
+def typed_raw(path: Path, schema_version: str = "1.0") -> bool:
+    """True when the header classifies as raw; fails closed when it cannot be read or parsed."""
+    from .frontmatter import FrontmatterError, is_raw_type, read_header
+
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return True
+        return is_raw_type(read_header(path, schema_version))
     except FileNotFoundError:
         return False
-    except OSError:
+    except (FrontmatterError, OSError, UnicodeError, ValueError):
         return True
-    if not head.startswith("---"):
-        return False
-    block = head[3:].split("\n---", 1)[0]
-    return bool(_TYPE_RAW.search(block))
 
 
 def protected(root: Path, candidates: frozenset[str] | set[str]) -> set[str]:
-    """Candidates that are real raw evidence after all: receipt-named or typed raw."""
+    """Candidates that are real raw evidence after all: receipt-named, typed raw or unsafe to read."""
+    from .recall_config import schema_version
+    from .schema import load_schema
+
     root = Path(root)
     named = _receipt_named(root)
+    schema, _ = load_schema(root)
+    version = schema_version(schema)
     out = {p for p in candidates if p in named}
     for p in candidates:
-        if p not in out and typed_raw(root / p):
+        if p not in out and (_unsafe(root, p) or typed_raw(root / p, version)):
             out.add(p)
     return out
 
 
 def _signature(root: Path, live: frozenset[str] | set[str]) -> tuple:
+    from .paths import has_symlink_component
+
     sig: list[tuple[str, int, int]] = []
-    base = root / ".atlas" / "receipts"
     paths = [root / p for p in sorted(live)]
-    if base.is_dir():
-        paths.extend(sorted(base.rglob("*.receipt.json")))
+    paths.extend(_receipt_files(root))
     paths.append(root / ".atlas" / "redirects.yaml")
     for p in paths:
         try:
+            if has_symlink_component(root, p.relative_to(root).as_posix()):
+                raise OSError
             st = p.lstat()
             sig.append((str(p), st.st_mtime_ns, st.st_size))
         except OSError:
@@ -253,17 +282,7 @@ def _signature(root: Path, live: frozenset[str] | set[str]) -> tuple:
 
 
 def _safe_candidates(root: Path, live: frozenset[str] | set[str]) -> set[str]:
-    out: set[str] = set()
-    from .paths import has_symlink_component
-
-    for rel in live:
-        try:
-            st = (root / rel).lstat()
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode) and not has_symlink_component(root, rel):
-            out.add(rel)
-    return out
+    return {rel for rel in live if not _unsafe(root, rel) and (root / rel).is_file()}
 
 
 @dataclass
@@ -274,11 +293,23 @@ class Legacy:
     exempt_paths: frozenset[str] = frozenset()
 
 
-def analyse(root: Path) -> Legacy:
-    """Legacy pages present in the working tree and the paths whose history is not raw."""
+def _excluded(root: Path, rel: str, forbidden: tuple[Path, ...]) -> bool:
+    candidate = Path(os.path.abspath(root / rel))
+    return any(candidate == f or candidate.is_relative_to(f) for f in forbidden)
+
+
+def analyse(root: Path, forbidden_roots: Iterable[Path] = ()) -> Legacy:
+    """Legacy pages present in the working tree and the paths whose history is not raw.
+
+    Paths under ``forbidden_roots`` (excluded mesh members) are dropped before any
+    filesystem access, so they are neither read nor exempt.
+    """
     root = Path(root)
     sc = scan(root)
     touched = sc.live | {path for _, path in sc.events}
+    forbidden = tuple(Path(os.path.abspath(f)) for f in forbidden_roots)
+    if forbidden:
+        touched = frozenset(p for p in touched if not _excluded(root, p, forbidden))
     if not sc.available or not touched:
         return Legacy(sc)
     key = (str(root.resolve()), sc.cutoff, _signature(root, touched), touched)
@@ -288,8 +319,8 @@ def analyse(root: Path) -> Legacy:
     return Legacy(sc, frozenset(_safe_candidates(root, exempt & sc.live)), exempt)
 
 
-def legacy_pages(root: Path) -> frozenset[str]:
-    return analyse(root).pages
+def legacy_pages(root: Path, forbidden_roots: Iterable[Path] = ()) -> frozenset[str]:
+    return analyse(root, forbidden_roots).pages
 
 
 def is_legacy(root: Path, rel: str) -> bool:

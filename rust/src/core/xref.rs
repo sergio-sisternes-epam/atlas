@@ -205,7 +205,7 @@ fn raw_inodes(
                 }
             });
         }
-        let legacy = crate::core::legacy_raw::legacy_pages(root);
+        let legacy = crate::core::legacy_raw::legacy_pages_excluding(root, &forbidden);
         incomplete |= !paths::os_walk_checked(root, &mut |folder, dirs, files| {
             dirs.retain(|d| {
                 let p = folder.join(d);
@@ -444,7 +444,7 @@ pub fn refs_in(store_root: &Path, store_id: &str, opts: RefsIn<'_>) -> Result<Ve
         }
     };
     pyutil::sort_paths(&mut found);
-    let legacy_set = crate::core::legacy_raw::legacy_pages(base);
+    let legacy_set = crate::core::legacy_raw::legacy_pages_excluding(base, &forbidden);
     for path in found {
         let relp = path.strip_prefix(base).unwrap_or(&path);
         let first = relp
