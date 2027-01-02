@@ -965,7 +965,11 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
             commit = rest.to_string();
             continue;
         }
-        let path = if line.contains('\t') { line.split('\t').nth(1).unwrap_or("") } else { "" };
+        let path = if line.contains('\t') {
+            line.split('\t').nth(1).unwrap_or("")
+        } else {
+            ""
+        };
         if analysis.scan.events.contains(&(commit.clone(), path.to_string())) && legacy.contains(path) {
             continue;
         }

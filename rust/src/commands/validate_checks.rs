@@ -812,7 +812,9 @@ pub fn unknown_atlas_uri_warnings(root: &Path) -> Vec<Value> {
             .strip_prefix(root)
             .map(|r| legacy.contains(&r.to_string_lossy().replace('\\', "/")))
             .unwrap_or(false);
-        if (file_name(&path).ends_with(".raw.md") && !legacy_page) || raw_evidence_page(root, &path, &version, &captures) {
+        if (file_name(&path).ends_with(".raw.md") && !legacy_page)
+            || raw_evidence_page(root, &path, &version, &captures)
+        {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };

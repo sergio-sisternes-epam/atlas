@@ -557,7 +557,12 @@ pub fn inspect(m: &Matches) -> i32 {
         return fail(as_json, 2, "inspect target must be a .raw.md envelope", Obj::new());
     }
     if !raw::is_raw_path_in(&rel, &r) {
-        return fail(as_json, 2, "inspect target is a legacy page, not a raw envelope", Obj::new());
+        return fail(
+            as_json,
+            2,
+            "inspect target is a legacy page, not a raw envelope",
+            Obj::new(),
+        );
     }
     let env = read_env(&r, &rel);
     if let Some(err) = &env.error {

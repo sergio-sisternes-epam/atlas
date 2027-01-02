@@ -20,9 +20,8 @@ const RAW_GLOB: &str = ":(glob)**/*.raw.md";
 const CONTRACT_PATHS: [&str; 3] = ["SCHEMA.json", "CONTRACT.json", "schema.d"];
 const MAX_RECEIPT_SCAN: u64 = 1 << 20;
 
-static TYPE_RAW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?im)^[ \t]*["']?type["']?[ \t]*:[ \t]*["']?raw["']?[ \t]*(#.*)?$"#).unwrap()
-});
+static TYPE_RAW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?im)^[ \t]*["']?type["']?[ \t]*:[ \t]*["']?raw["']?[ \t]*(#.*)?$"#).unwrap());
 
 #[derive(Clone, Debug, Default)]
 pub struct Scan {
@@ -111,7 +110,15 @@ fn enabled_at(root: &Path, commit: &str) -> Result<bool, gitcmd::GitError> {
 }
 
 fn cutoff(root: &Path) -> Result<Option<String>, gitcmd::GitError> {
-    let mut args = vec!["log", "--first-parent", "--full-history", "-m", "--reverse", "--format=%H", "--"];
+    let mut args = vec![
+        "log",
+        "--first-parent",
+        "--full-history",
+        "-m",
+        "--reverse",
+        "--format=%H",
+        "--",
+    ];
     args.extend(CONTRACT_PATHS);
     let touching = git_text(root, &args)?;
     for commit in touching.split_whitespace() {
