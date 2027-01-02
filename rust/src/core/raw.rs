@@ -919,7 +919,8 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
     wt_args.extend(["--", specs[0], specs[2]]);
     let mut problems = Vec::new();
     let res = (|| -> Result<(String, String, String), gitcmd::GitError> {
-        let log = gitcmd::out(root, &log_args, true)?;
+        let log = gitcmd::git_env(root, &log_args, true, None, &gitcmd::NO_GRAFTS)
+            .map(|p| String::from_utf8_lossy(&p.stdout).trim().to_string())?;
         // A worktree diff of smudged payloads runs the LFS clean filter. Compare
         // those pointers via the index and stat instead, never via git diff.
         let staged = gitcmd::out(root, &staged_args, true)?;

@@ -395,8 +395,108 @@ class ClassificationAndPathSafety(LegacyCase):
 
         root = self.legacy_store()
         folder = root / "notes"
-        self.assertNotIn(folder / "old.raw.md", list(iter_concept_md(folder)))
+        # A subfolder is itself a valid embedded store: its history is scoped to the folder.
+        self.assertIn(folder / "old.raw.md", list(iter_concept_md(folder)))
         self.assertIn(folder / "old.raw.md", list(iter_concept_md(folder, store=root)))
+
+
+class GraftsEmbeddedAndDeleted(LegacyCase):
+    def graft_store(self) -> tuple[Path, str]:
+        root = self.legacy_store()
+        enable_raw(root)
+        commit_all(root, "enable raw")
+        c = contract(root)
+        c["capabilities"]["raw"]["enabled"] = False
+        set_contract(root, c)
+        write(root, "notes/new.raw.md", page("New memory"))
+        head = commit_all(root, "disable raw and add a post-cut-off page")
+        self.assertEqual(legacy_raw.legacy_pages(root), {LEGACY})
+        return root, head
+
+    def test_info_grafts_cannot_erase_the_cutoff(self) -> None:
+        root, head = self.graft_store()
+        first = git(root, "rev-list", "--max-parents=0", "HEAD")
+        write(root, ".git/info/grafts", f"{head} {first}\n")
+        self.assertEqual(len(git(root, "rev-list", "--first-parent", "HEAD").split()), 2)
+        legacy_raw._SCANS.clear()
+        self.assertEqual(legacy_raw.legacy_pages(root), {LEGACY})
+        self.assertNotIn("notes/new.raw.md", legacy_raw.analyse(root).exempt_paths)
+
+    def test_inherited_graft_file_cannot_erase_the_cutoff(self) -> None:
+        root, head = self.graft_store()
+        first = git(root, "rev-list", "--max-parents=0", "HEAD")
+        graft = write(self.tmp, "grafts", f"{head} {first}\n")
+        legacy_raw._SCANS.clear()
+        with patch.dict(os.environ, {"GIT_GRAFT_FILE": str(graft)}):
+            self.assertEqual(legacy_raw.legacy_pages(root), {LEGACY})
+
+    def test_embedded_store_keeps_legacy_exemptions_store_relative(self) -> None:
+        import shutil
+
+        project = self.tmp / "project"
+        project.mkdir()
+        git(project, "init", "-q", "-b", "main")
+        write(project, "README.md", "# Project\n")
+        store = make_store(project, "docs", capabilities=False, commit=False)
+        shutil.rmtree(store / ".git")
+        write(store, LEGACY, page("Old memory"))
+        write(project, "src/other.raw.md", page("Outside the store"))
+        commit_all(project, "pre-v0.15 project")
+        self.assertEqual(legacy_raw.legacy_pages(store), {LEGACY})
+        enable_raw(store)
+        write(store, "notes/new.raw.md", page("New memory"))
+        commit_all(project, "enable raw in the embedded store")
+        legacy_raw._SCANS.clear()
+        analysis = legacy_raw.analyse(store)
+        self.assertEqual(analysis.pages, {LEGACY})
+        self.assertIsNotNone(analysis.scan.cutoff)
+        self.assertNotIn("notes/new.raw.md", analysis.exempt_paths)
+
+    def converted_then_deleted(self, base: Path, *, commit_delete: bool) -> Path:
+        root = self.legacy_store(base)
+        enable_raw(root)
+        commit_all(root, "enable raw")
+        write(root, LEGACY, "---\ntype: raw\ntitle: Evidence\n---\nbody\n")
+        commit_all(root, "convert to raw")
+        git(root, "rm", "-q", "-f", LEGACY)
+        if commit_delete:
+            commit_all(root, "delete without receipt")
+        return root
+
+    def test_deleted_page_converted_to_raw_after_cutoff_is_not_exempt(self) -> None:
+        from atlas_cli.core import raw
+
+        for commit_delete in (True, False):
+            with self.subTest(commit_delete=commit_delete):
+                base = self.tmp / f"deleted-{commit_delete}"
+                base.mkdir()
+                root = self.converted_then_deleted(base, commit_delete=commit_delete)
+                self.assertNotIn(LEGACY, legacy_raw.analyse(root).exempt_paths)
+                self.assertTrue([p for p, _ in raw.mutation_problems(root) if p == LEGACY])
+
+    def test_deleted_page_converted_to_raw_in_last_version_is_not_exempt(self) -> None:
+        root = self.legacy_store()
+        write(root, LEGACY, "---\ntype: raw\ntitle: Evidence\n---\nbody\n")
+        commit_all(root, "convert before any cut-off")
+        git(root, "rm", "-q", "-f", LEGACY)
+        commit_all(root, "delete")
+        self.assertNotIn(LEGACY, legacy_raw.analyse(root).exempt_paths)
+
+    def test_one_inventory_per_walk(self) -> None:
+        from atlas_cli.core.paths import iter_concept_md
+
+        root = self.legacy_store()
+        for n in range(4):
+            write(root, f"notes/old{n}.raw.md", page(f"Old {n}"))
+        commit_all(root, "more legacy pages")
+        calls = []
+        real = legacy_raw._signature
+        with patch.object(legacy_raw, "_signature", lambda *a: calls.append(1) or real(*a)):
+            found = list(iter_concept_md(root))
+        self.assertEqual(len([p for p in found if p.name.endswith(".raw.md")]), 5)
+        self.assertEqual(len(calls), 1)
+        write(root, "notes/old0.raw.md", "---\ntype: raw\n---\n")
+        self.assertNotIn("notes/old0.raw.md", legacy_raw.legacy_pages(root))
 
 
 if __name__ == "__main__":

@@ -313,12 +313,16 @@ def refs_in(
         )
     if raw_captures is None:
         raw_captures = RawCaptures(lambda: [base, *(m for _, m in members(base))])
+    legacy: frozenset[str] | None = None
     for path in sorted(paths):
         parts = path.relative_to(base).parts
         if is_forbidden(path) or (parts and parts[0] in (".git", ".atlas")):
             continue
-        if path.name.endswith(".raw.md") and path.relative_to(base).as_posix() not in legacy_raw.legacy_pages(base, forbidden):
-            continue
+        if path.name.endswith(".raw.md"):
+            if legacy is None:
+                legacy = legacy_raw.legacy_pages(base, forbidden)
+            if path.relative_to(base).as_posix() not in legacy:
+                continue
         try:
             st = os.lstat(path)
             if not stat.S_ISREG(st.st_mode) or raw_captures.aliased_by(st):

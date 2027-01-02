@@ -323,10 +323,19 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING, store: Path 
     store = root if store is None else store
     root_res = root.resolve()
     staging = root / staging_dir
-    found: list[Path] = []
-    top = True
     mesh = skipping_symlinks()
     captures = store_raw_captures(store)
+    from .legacy_raw import pinned
+
+    # One legacy inventory per listing, not per raw-named file.
+    with pinned():
+        result = _concept_md(root, store, staging_dir, root_res, staging, captures, mesh)
+    yield from result
+
+
+def _concept_md(root, store, staging_dir, root_res, staging, captures, mesh):
+    found: list[Path] = []
+    top = True
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         if top:
@@ -339,6 +348,7 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING, store: Path 
         for name in filenames:
             if name.endswith(".md") and (not name.endswith(".raw.md") or _legacy_page(store, here / name)):
                 found.append(here / name)
+    result = []
     for path in sorted(found):
         if mesh and is_symlink_entry(path):
             continue
@@ -350,7 +360,8 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING, store: Path 
             continue
         if path.name == SCHEMA_NAME or raw_alias(store, path, captures):
             continue
-        yield path
+        result.append(path)
+    return result
 
 
 def staging_files(root: Path, staging_dir: str = DEFAULT_STAGING) -> list[Path]:

@@ -603,6 +603,7 @@ def mutation_problems(root: Path) -> list[tuple[str, str]]:
             "--diff-filter=MDRT",
             "--",
             *specs,
+            env=gitcmd.NO_GRAFTS,
         )
         # A worktree diff of smudged payloads runs the LFS clean filter. Compare
         # those pointers via the index and stat instead, never via git diff.

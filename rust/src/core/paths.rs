@@ -737,6 +737,11 @@ pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
 /// `iter_concept_md(root, staging_dir, store=store)`: `store` is the store root when
 /// `root` is a subfolder; legacy-page history is established relative to it.
 pub fn iter_concept_md_in(root: &Path, store: &Path, staging_dir: &str) -> Vec<PathBuf> {
+    // One legacy inventory per listing, not per raw-named file.
+    crate::core::legacy_raw::pinned(|| iter_concept_md_pinned(root, store, staging_dir))
+}
+
+fn iter_concept_md_pinned(root: &Path, store: &Path, staging_dir: &str) -> Vec<PathBuf> {
     if skipping_symlinks() && is_symlink_entry(root) {
         return Vec::new();
     }

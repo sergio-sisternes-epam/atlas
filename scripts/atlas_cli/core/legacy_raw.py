@@ -23,7 +23,16 @@ cut-off. The record is append-only Git history, not editable configuration.
 Later disabling, renaming the contract file between ``SCHEMA.json`` and
 ``CONTRACT.json``, or a side branch that enables raw (the merge into the first
 parent is the cut-off) cannot move the cut-off later. Replace refs and grafts are
-ignored (``--no-replace-objects``).
+ignored (``--no-replace-objects`` and an empty ``GIT_GRAFT_FILE``) for every history read.
+
+An embedded store (contract in a subfolder of a project repository) is read
+through the enclosing repository: HEAD is the repository's, and contract and page
+history is limited to the store's folder with store-relative paths.
+
+A candidate absent from the working tree (deleted, renamed away) is exempt only
+when its last committed version and every committed version after the cut-off
+are not raw-typed, so an ordinary page converted to ``type: raw`` and deleted
+still reports its history.
 
 History events (modify, delete, relocate) of a legacy path are not raw
 mutations: pre-cut-off events touch ordinary pages by definition, and a legacy
@@ -32,10 +41,12 @@ page renamed or edited after the cut-off is still an ordinary page.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from collections.abc import Iterable
 from pathlib import Path
@@ -57,6 +68,8 @@ class Scan:
     live: frozenset[str] = frozenset()
     # (full commit, path) history events that touched only a live legacy path.
     events: frozenset[tuple[str, str]] = frozenset()
+    # Commits at or after the cut-off on the first-parent history.
+    post: frozenset[str] = frozenset()
     reason: str = ""
 
 
@@ -64,16 +77,32 @@ _SCANS: dict[tuple[str, str], Scan] = {}
 _LEGACY: dict[tuple, frozenset[str]] = {}
 
 
+def _run(root: Path, *args: str, check: bool = True):
+    return gitcmd.git(root, NO_REPLACE, "-c", "core.quotepath=off", *args, check=check, env=gitcmd.NO_GRAFTS)
+
+
 def _git(root: Path, *args: str) -> str:
-    return gitcmd.git(root, NO_REPLACE, "-c", "core.quotepath=off", *args).stdout.decode("utf-8", "surrogateescape")
+    return _run(root, *args).stdout.decode("utf-8", "surrogateescape")
+
+
+def _head(root: Path) -> str | None:
+    """HEAD of the repository enclosing ``root`` (the store folder may be a subfolder of it)."""
+    inside = gitcmd.git(root, "rev-parse", "--is-inside-work-tree", check=False)
+    if inside.returncode != 0 or inside.stdout.strip() != b"true":
+        return None
+    proc = gitcmd.git(root, "rev-parse", "--verify", "-q", "HEAD", check=False)
+    return proc.stdout.decode().strip() or None if proc.returncode == 0 else None
 
 
 def _shallow(root: Path) -> bool:
     proc = gitcmd.git(root, "rev-parse", "--is-shallow-repository", check=False)
     if proc.returncode == 0 and proc.stdout.strip() == b"true":
         return True
-    gd = gitcmd.git_dir(root)
-    return gd is not None and (gd / "shallow").exists()
+    proc = gitcmd.git(root, "rev-parse", "--git-common-dir", check=False)
+    if proc.returncode != 0:
+        return False
+    common = Path(proc.stdout.decode().strip())
+    return (Path(root) / common / "shallow").exists()
 
 
 def _enables_raw(node: Any) -> bool:
@@ -90,14 +119,14 @@ def _enables_raw(node: Any) -> bool:
 def _enabled_at(root: Path, commit: str) -> bool:
     names = [
         os.fsdecode(n)
-        for n in gitcmd.git(root, NO_REPLACE, "ls-tree", "-r", "-z", "--name-only", commit, "--", *CONTRACT_PATHS)
+        for n in _run(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", *CONTRACT_PATHS)
         .stdout.split(b"\0")
         if n
     ]
     for name in names:
         if name.startswith("schema.d/") and not name.endswith(".json"):
             continue
-        data = gitcmd.git(root, NO_REPLACE, "cat-file", "blob", f"{commit}:{name}").stdout
+        data = _run(root, "cat-file", "blob", f"{commit}:./{name}").stdout
         try:
             if _enables_raw(json.loads(data.decode("utf-8"))):
                 return True
@@ -119,7 +148,7 @@ def _cutoff(root: Path) -> str | None:
 
 def scan(root: Path) -> Scan:
     root = Path(root)
-    head = gitcmd.head_commit(root)
+    head = _head(root)
     if head is None:
         return Scan(reason="no Git history")
     key = (str(root.resolve()), head)
@@ -144,7 +173,7 @@ def _scan(root: Path, head: str) -> Scan:
     post = set(chain[: chain.index(cutoff) + 1]) if cutoff is not None else set()
     log = _git(
         root, "log", "--first-parent", "--full-history", "-m", "--diff-merges=first-parent", "--reverse",
-        "--format=@@%H", "--name-status", "-M100%", "--diff-filter=AMDRT", "--", RAW_GLOB,
+        "--format=@@%H", "--name-status", "-M100%", "--diff-filter=AMDRT", "--relative", "--", RAW_GLOB,
     )
     live: set[str] = set()
     events: set[tuple[str, str]] = set()
@@ -178,10 +207,10 @@ def _scan(root: Path, head: str) -> Scan:
                 live.discard(path)
     tree = {
         os.fsdecode(n)
-        for n in gitcmd.git(root, NO_REPLACE, "ls-tree", "-r", "-z", "--name-only", head, "--").stdout.split(b"\0")
+        for n in _run(root, "ls-tree", "-r", "-z", "--name-only", head, "--").stdout.split(b"\0")
         if n.endswith(b".raw.md")
     }
-    return Scan(True, cutoff, frozenset(live & tree), frozenset(events))
+    return Scan(True, cutoff, frozenset(live & tree), frozenset(events), frozenset(post))
 
 
 def _receipt_files(root: Path) -> list[Path]:
@@ -248,8 +277,50 @@ def typed_raw(path: Path, schema_version: str = "1.0") -> bool:
         return True
 
 
-def protected(root: Path, candidates: frozenset[str] | set[str]) -> set[str]:
-    """Candidates that are real raw evidence after all: receipt-named, typed raw or unsafe to read."""
+def _committed_typed_raw(root: Path, rel: str, sc: Scan, version: str) -> bool:
+    """True when a committed version that matters for an absent candidate is raw-typed or unreadable.
+
+    The versions are the last committed one and every one at or after the cut-off.
+    """
+    from .frontmatter import FrontmatterError, is_raw_type, read_header_stream
+
+    def blob(commit: str) -> bytes | None:
+        proc = _run(root, "cat-file", "blob", f"{commit}:./{rel}", check=False)
+        return proc.stdout if proc.returncode == 0 else None
+
+    try:
+        touching = _git(
+            root, "log", "--first-parent", "--full-history", "-m", "--diff-merges=first-parent", "--format=%H",
+            "--", f":(literal){rel}",
+        ).split()
+        versions = []
+        if touching:
+            last = blob(touching[0])
+            versions.append(last if last is not None else blob(f"{touching[0]}^1"))
+            versions.extend(blob(c) for c in touching if c in sc.post)
+        for data in versions:
+            if data is not None and is_raw_type(read_header_stream(io.BytesIO(data), version)):
+                return True
+    except (gitcmd.GitError, FrontmatterError, OSError, UnicodeError, ValueError):
+        return True
+    return False
+
+
+def _absent(root: Path, rel: str) -> bool:
+    try:
+        (root / rel).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def protected(root: Path, candidates: frozenset[str] | set[str], sc: Scan | None = None) -> set[str]:
+    """Candidates that are real raw evidence after all: receipt-named, typed raw or unsafe to read.
+
+    A candidate absent from the working tree is judged by its committed versions.
+    """
     from .recall_config import schema_version
     from .schema import load_schema
 
@@ -259,7 +330,14 @@ def protected(root: Path, candidates: frozenset[str] | set[str]) -> set[str]:
     version = schema_version(schema)
     out = {p for p in candidates if p in named}
     for p in candidates:
-        if p not in out and (_unsafe(root, p) or typed_raw(root / p, version)):
+        if p in out:
+            continue
+        if _unsafe(root, p):
+            out.add(p)
+        elif _absent(root, p):
+            if sc is not None and _committed_typed_raw(root, p, sc, version):
+                out.add(p)
+        elif typed_raw(root / p, version):
             out.add(p)
     return out
 
@@ -321,6 +399,26 @@ def _active_forbidden(root: Path) -> tuple[Path, ...] | None:
         _DISCOVERING.active = False
 
 
+_PINNED = threading.local()
+
+
+@contextmanager
+def pinned():
+    """Share one legacy inventory across the lookups of one read-only operation.
+
+    Freshness is checked once, when the scope opens, instead of per looked-up file;
+    do not hold it across anything that changes pages, receipts or history.
+    """
+    if getattr(_PINNED, "memo", None) is not None:
+        yield
+        return
+    _PINNED.memo = {}
+    try:
+        yield
+    finally:
+        _PINNED.memo = None
+
+
 def analyse(root: Path, forbidden_roots: Iterable[Path] | None = None) -> Legacy:
     """Legacy pages present in the working tree and the paths whose history is not raw.
 
@@ -330,6 +428,18 @@ def analyse(root: Path, forbidden_roots: Iterable[Path] | None = None) -> Legacy
     nothing is read and nothing is exempt.
     """
     root = Path(root)
+    memo = getattr(_PINNED, "memo", None)
+    if memo is None:
+        return _analyse(root, forbidden_roots)
+    if forbidden_roots is not None:
+        forbidden_roots = list(forbidden_roots)
+    key = (str(root.resolve()), None if forbidden_roots is None else tuple(sorted(os.path.abspath(f) for f in forbidden_roots)))
+    if key not in memo:
+        memo[key] = _analyse(root, forbidden_roots)
+    return memo[key]
+
+
+def _analyse(root: Path, forbidden_roots: Iterable[Path] | None) -> Legacy:
     sc = scan(root)
     if forbidden_roots is None:
         forbidden = _active_forbidden(root)
@@ -345,7 +455,7 @@ def analyse(root: Path, forbidden_roots: Iterable[Path] | None = None) -> Legacy
     key = (str(root.resolve()), sc.cutoff, _signature(root, touched), touched)
     exempt = _LEGACY.get(key)
     if exempt is None:
-        exempt = _LEGACY[key] = frozenset(touched - protected(root, touched))
+        exempt = _LEGACY[key] = frozenset(touched - protected(root, touched, sc))
     return Legacy(sc, frozenset(_safe_candidates(root, exempt & sc.live)), exempt)
 
 
