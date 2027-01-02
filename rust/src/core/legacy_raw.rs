@@ -42,6 +42,11 @@ thread_local! {
     static LEGACY: RefCell<HashMap<LegacyKey, BTreeSet<String>>> = RefCell::new(HashMap::new());
 }
 
+#[cfg(test)]
+thread_local! {
+    static TYPED_RAW_CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
 fn git_text(root: &Path, args: &[&str]) -> Result<String, gitcmd::GitError> {
     let mut full = vec!["--no-replace-objects", "-c", "core.quotepath=off"];
     full.extend(args);
@@ -295,6 +300,8 @@ fn unsafe_path(root: &Path, rel: &str) -> bool {
 
 /// True when the header classifies as raw; fails closed when it cannot be read or parsed.
 pub fn typed_raw(path: &Path, schema_version: &str) -> bool {
+    #[cfg(test)]
+    TYPED_RAW_CALLS.with(|c| c.borrow_mut().push(path.to_string_lossy().into_owned()));
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.file_type().is_file() => return true,
         Ok(_) => {}
@@ -367,7 +374,44 @@ fn safe_candidates(root: &Path, live: &BTreeSet<String>) -> BTreeSet<String> {
 /// Paths under `forbidden_roots` (excluded mesh members) are dropped before any
 /// filesystem access, so they are neither read nor exempt.
 pub fn analyse(root: &Path, forbidden_roots: &[PathBuf]) -> Legacy {
+    analyse_with(root, Some(forbidden_roots))
+}
+
+/// `analyse` with the active mesh exclusions of the store derived from the same
+/// discovery xref uses. When that fails (or re-enters), nothing is read or exempt.
+pub fn analyse_active(root: &Path) -> Legacy {
+    analyse_with(root, None)
+}
+
+thread_local! {
+    static DISCOVERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn active_forbidden(root: &Path) -> Option<Vec<PathBuf>> {
+    if DISCOVERING.with(|d| d.replace(true)) {
+        return None;
+    }
+    let found = crate::core::xref::mesh_roots(root).ok().map(|(_, forbidden)| forbidden);
+    DISCOVERING.with(|d| d.set(false));
+    found
+}
+
+fn analyse_with(root: &Path, forbidden_roots: Option<&[PathBuf]>) -> Legacy {
     let sc = scan(root);
+    let derived;
+    let forbidden_roots = match forbidden_roots {
+        Some(f) => f,
+        None => {
+            let Some(f) = active_forbidden(root) else {
+                return Legacy {
+                    scan: sc,
+                    ..Default::default()
+                };
+            };
+            derived = f;
+            &derived
+        }
+    };
     let mut touched: BTreeSet<String> = sc.live.clone();
     touched.extend(sc.events.iter().map(|(_, p)| p.clone()));
     if !forbidden_roots.is_empty() {
@@ -408,7 +452,7 @@ pub fn analyse(root: &Path, forbidden_roots: &[PathBuf]) -> Legacy {
 }
 
 pub fn legacy_pages(root: &Path) -> BTreeSet<String> {
-    analyse(root, &[]).pages
+    analyse_active(root).pages
 }
 
 /// `legacy_pages(root, forbidden_roots)`.
@@ -448,7 +492,10 @@ mod tests {
     const ORDINARY: &[u8] = b"---\ntype: memory\ntitle: T\n---\nbody\n";
 
     fn repo(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
-        let root = crate::core::pyval::test_dir(name);
+        // Outside the checkout: its ancestor atlas-mesh.json must not decide mesh discovery.
+        let root = std::env::temp_dir().join(format!("atlas-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
         let git = |args: &[&str]| crate::core::gitcmd::out(&root, args, true).unwrap();
         git(&["init", "-q"]);
         for (rel, data) in files {
@@ -539,5 +586,46 @@ mod tests {
                 .exempt_paths
                 .contains("member/n/old.raw.md")
         );
+    }
+
+    fn excluded_member_store(name: &str) -> PathBuf {
+        let mesh =
+            br#"{"version":1,"stores":[{"id":"example.org/test-owner/member","path":"member","mesh_member":false}]}"#;
+        repo(
+            name,
+            &[
+                ("n/old.raw.md", ORDINARY),
+                ("member/n/old.raw.md", ORDINARY),
+                ("atlas-mesh.json", mesh),
+            ],
+        )
+    }
+
+    #[test]
+    fn page_lookups_derive_mesh_exclusions_before_access() {
+        let root = excluded_member_store("legacy-derived-excluded");
+        TYPED_RAW_CALLS.with(|c| c.borrow_mut().clear());
+        assert_eq!(
+            legacy_rel(&root, &root.join("n/old.raw.md")).as_deref(),
+            Some("n/old.raw.md")
+        );
+        assert_eq!(
+            crate::core::paths::raw_alias(&root, &root.join("n/old.raw.md"), None),
+            Ok(false)
+        );
+        assert_eq!(legacy_pages(&root), BTreeSet::from(["n/old.raw.md".to_string()]));
+        assert!(legacy_rel(&root, &root.join("member/n/old.raw.md")).is_none());
+        let calls = TYPED_RAW_CALLS.with(|c| c.borrow().clone());
+        assert!(!calls.iter().any(|c| c.contains("/member/")), "{calls:?}");
+        assert!(legacy_pages_excluding(&root, &[]).contains("member/n/old.raw.md"));
+    }
+
+    #[test]
+    fn reentrant_discovery_reads_nothing_and_exempts_nothing() {
+        let root = excluded_member_store("legacy-reentrant");
+        DISCOVERING.with(|d| d.set(true));
+        let got = analyse_active(&root);
+        DISCOVERING.with(|d| d.set(false));
+        assert!(got.pages.is_empty() && got.exempt_paths.is_empty());
     }
 }

@@ -340,6 +340,56 @@ class ClassificationAndPathSafety(LegacyCase):
         self.assertFalse([c for c in calls if "/member/" in c], calls)
         self.assertIn("member/notes/old.raw.md", legacy_raw.legacy_pages(root))
 
+    def excluded_member_store(self) -> Path:
+        import json
+
+        root = self.legacy_store()
+        write(root, "member/notes/old.raw.md", page("Member"))
+        write(
+            root,
+            "atlas-mesh.json",
+            json.dumps({"version": 1, "stores": [{"id": "example.org/test-owner/member", "path": "member", "mesh_member": False}]}),
+        )
+        commit_all(root, "excluded member")
+        return root
+
+    def spy_typed_raw(self):
+        calls: list[str] = []
+        real = legacy_raw.typed_raw
+
+        def spy(path: Path, version: str = "1.0") -> bool:
+            calls.append(os.fspath(path))
+            return real(path, version)
+
+        return calls, patch.object(legacy_raw, "typed_raw", spy)
+
+    def test_page_lookups_derive_mesh_exclusions(self) -> None:
+        from atlas_cli.core.paths import raw_alias
+
+        root = self.excluded_member_store()
+        calls, spy = self.spy_typed_raw()
+        with spy:
+            self.assertEqual(legacy_raw.legacy_rel(root, root / LEGACY), LEGACY)
+            self.assertFalse(raw_alias(root, root / LEGACY))
+            self.assertTrue(legacy_raw.is_legacy(root, LEGACY))
+            self.assertFalse(legacy_raw.is_legacy(root, "member/notes/old.raw.md"))
+            self.assertEqual(legacy_raw.legacy_pages(root), {LEGACY})
+        self.assertFalse([c for c in calls if "/member/" in c], calls)
+
+    def test_explicit_mapping_overrides_derived_exclusions(self) -> None:
+        root = self.excluded_member_store()
+        self.assertIn("member/notes/old.raw.md", legacy_raw.legacy_pages(root, []))
+
+    def test_failed_exclusion_discovery_reads_nothing_and_exempts_nothing(self) -> None:
+        from atlas_cli.core import xref
+
+        root = self.excluded_member_store()
+        calls, spy = self.spy_typed_raw()
+        with spy, patch.object(xref, "_mesh_roots", side_effect=xref.IncompleteScan("boom")):
+            self.assertEqual(legacy_raw.legacy_pages(root), frozenset())
+            self.assertIsNone(legacy_raw.legacy_rel(root, root / LEGACY))
+        self.assertEqual(calls, [])
+
     def test_focused_subfolder_walk_keeps_legacy_pages_with_store_root(self) -> None:
         from atlas_cli.core.paths import iter_concept_md
 

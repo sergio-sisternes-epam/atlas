@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 from dataclasses import dataclass
 from collections.abc import Iterable
 from pathlib import Path
@@ -298,16 +299,45 @@ def _excluded(root: Path, rel: str, forbidden: tuple[Path, ...]) -> bool:
     return any(candidate == f or candidate.is_relative_to(f) for f in forbidden)
 
 
-def analyse(root: Path, forbidden_roots: Iterable[Path] = ()) -> Legacy:
+_DISCOVERING = threading.local()
+
+
+def _active_forbidden(root: Path) -> tuple[Path, ...] | None:
+    """Excluded mesh member roots for the store at ``root``; None when they cannot be determined.
+
+    Uses the same discovery as xref. Re-entry (discovery classifying pages) also
+    returns None, so nothing is read and nothing is exempt.
+    """
+    from .xref import IncompleteScan, _mesh_roots
+
+    if getattr(_DISCOVERING, "active", False):
+        return None
+    _DISCOVERING.active = True
+    try:
+        return tuple(Path(os.path.abspath(f)) for f in _mesh_roots(root)[1])
+    except (IncompleteScan, OSError, RuntimeError, ValueError):
+        return None
+    finally:
+        _DISCOVERING.active = False
+
+
+def analyse(root: Path, forbidden_roots: Iterable[Path] | None = None) -> Legacy:
     """Legacy pages present in the working tree and the paths whose history is not raw.
 
     Paths under ``forbidden_roots`` (excluded mesh members) are dropped before any
-    filesystem access, so they are neither read nor exempt.
+    filesystem access, so they are neither read nor exempt. When ``forbidden_roots``
+    is None the active mesh exclusions of the store are derived; if that fails,
+    nothing is read and nothing is exempt.
     """
     root = Path(root)
     sc = scan(root)
+    if forbidden_roots is None:
+        forbidden = _active_forbidden(root)
+        if forbidden is None:
+            return Legacy(sc)
+    else:
+        forbidden = tuple(Path(os.path.abspath(f)) for f in forbidden_roots)
     touched = sc.live | {path for _, path in sc.events}
-    forbidden = tuple(Path(os.path.abspath(f)) for f in forbidden_roots)
     if forbidden:
         touched = frozenset(p for p in touched if not _excluded(root, p, forbidden))
     if not sc.available or not touched:
@@ -319,7 +349,7 @@ def analyse(root: Path, forbidden_roots: Iterable[Path] = ()) -> Legacy:
     return Legacy(sc, frozenset(_safe_candidates(root, exempt & sc.live)), exempt)
 
 
-def legacy_pages(root: Path, forbidden_roots: Iterable[Path] = ()) -> frozenset[str]:
+def legacy_pages(root: Path, forbidden_roots: Iterable[Path] | None = None) -> frozenset[str]:
     return analyse(root, forbidden_roots).pages
 
 

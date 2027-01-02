@@ -957,7 +957,7 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
             )];
         }
     };
-    let analysis = crate::core::legacy_raw::analyse(root, &[]);
+    let analysis = crate::core::legacy_raw::analyse_active(root);
     let legacy = &analysis.exempt_paths;
     let mut commit = String::new();
     for line in crate::util::splitlines(&log) {

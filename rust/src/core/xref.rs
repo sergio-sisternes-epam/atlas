@@ -100,7 +100,7 @@ fn restricted(text: &str) -> bool {
 /// `_mesh_roots(root)`: mounted member roots and roots that must not be inspected.
 type MeshRoots = (Vec<(String, PathBuf)>, Vec<PathBuf>);
 
-fn mesh_roots(root: &Path) -> Result<MeshRoots, IncompleteScan> {
+pub(crate) fn mesh_roots(root: &Path) -> Result<MeshRoots, IncompleteScan> {
     let root = paths::expanduser(&paths::s(root));
     let mesh = match mesh_scope::discover_opts(&GraphMeshDeps, &paths::s(&root), true, true) {
         Ok(mesh) => mesh,
