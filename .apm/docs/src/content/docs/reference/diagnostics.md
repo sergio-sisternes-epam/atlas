@@ -34,6 +34,7 @@ These warning ids are **non-blocking**. They are reported but never change the e
 - `JDEX-MIGRATION-PENDING`
 - `JDEX-POLICY-UNKNOWN` (when emitted as a warning)
 - `RAW-ORPHAN`
+- `RAW-LEGACY-PAGE`
 - `SELECTOR-OVERLAP`
 - `REDIRECT-CHAIN`
 - `JDEX-RULE` (when emitted as a warning, for example `JD013`)
@@ -191,6 +192,7 @@ Some raw problems are reported under core or admission ids rather than `RAW-*`:
 | `RAW-SOURCE-CREDENTIAL` | critical | compile, ingest | `source.uri` contains userinfo, a token-like query parameter or a signed URL. | Strip the credential before ingest. |
 | `RAW-REDACTION-UNDISCLOSED` | critical | compile | The receipt verdict is `transformed`, but the envelope says `redaction: none`. | Ingest again, so that the envelope records `redaction: transformed`. |
 | `RAW-ORPHAN` | warning (non-blocking) | compile; ingest (as a refusal) | No memory page has a `derived_from` edge to the capture. Or a `.raw.blob` is not referenced by any envelope in its folder. `atlas evidence verify` reports the unreferenced-blob case but not the uncited-capture case. `atlas ingest` refuses to prepare an uncited capture and exits 4 with this code. | Write a memory page that cites the capture, or accept the warning. |
+| `RAW-LEGACY-PAGE` | warning (non-blocking) | compile | A `*.raw.md` file predates raw capture (see [Upgrade a store](/atlas/guides/upgrade-a-store/)), has no admission receipt and is not `type: raw`. It is an ordinary page, not raw evidence. Nothing is reported as legacy in a shallow clone. | Rename it to `.memory.md` with `git mv` or `atlas mv`, and update references. |
 | `RAW-STAGED` | info | ingest | Written to the private ingest workspace's `manifest.json` while a verified capture waits for local publication. Compile does not emit it. | Resume the ingest with `--bundle` and the workspace path it printed. |
 
 ## SELECTOR-* provenance findings

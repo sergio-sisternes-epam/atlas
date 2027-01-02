@@ -164,7 +164,7 @@ These five keys are present on every store. Excerpt of `atlas compile --json` on
 | `1` | At least one actionable warning (for example `index_md_present`, `page_contract`). |
 | `2` | At least one critical finding, or an invalid `--now`. |
 
-Non-blocking warnings: `atlas_uri_unmounted`, `preferred_engine_invalid`, `preferred_index_failed`, `atlas_indexes_ignore_failed`, `atlas_index_ignore_failed`, `JDEX-MIGRATION-PENDING`, `JDEX-POLICY-UNKNOWN` (unless `--fleet-compliance`), `RAW-ORPHAN`, `SELECTOR-OVERLAP`, `REDIRECT-CHAIN`, `JDEX-RULE`. Full lists: [Diagnostics](/atlas/reference/diagnostics/) and [Exit codes](/atlas/reference/exit-codes/).
+Non-blocking warnings: `atlas_uri_unmounted`, `preferred_engine_invalid`, `preferred_index_failed`, `atlas_indexes_ignore_failed`, `atlas_index_ignore_failed`, `JDEX-MIGRATION-PENDING`, `JDEX-POLICY-UNKNOWN` (unless `--fleet-compliance`), `RAW-ORPHAN`, `RAW-LEGACY-PAGE`, `SELECTOR-OVERLAP`, `REDIRECT-CHAIN`, `JDEX-RULE`. Full lists: [Diagnostics](/atlas/reference/diagnostics/) and [Exit codes](/atlas/reference/exit-codes/).
 
 ## Examples
 

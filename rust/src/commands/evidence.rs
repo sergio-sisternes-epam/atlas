@@ -328,7 +328,7 @@ fn show_inner(
     as_json: bool,
 ) -> Result<i32, EvidenceError> {
     let page_rel = page_rel(r, page)?;
-    if raw::is_raw_path(&page_rel) {
+    if raw::is_raw_path_in(&page_rel, r) {
         return ev(2, "evidence starts from a memory page, not a raw file");
     }
     let allowed = eligible_pages(r, schema)?;
@@ -455,6 +455,9 @@ fn selector_inner(r: &Path, m: &Matches) -> Result<Value, EvidenceError> {
     if !rel.ends_with(".raw.md") {
         return ev(2, "selector target must be a .raw.md envelope");
     }
+    if !raw::is_raw_path_in(&rel, r) {
+        return ev(2, "selector target is a legacy page, not a raw envelope");
+    }
     let schema =
         load_schema(r).map_err(|e| EvidenceError(2, if e.is_empty() { "missing contract".into() } else { e }))?;
     let env = verified_target(r, &schema, &rel)?;
@@ -552,6 +555,9 @@ pub fn inspect(m: &Matches) -> i32 {
     }
     if !rel.ends_with(".raw.md") {
         return fail(as_json, 2, "inspect target must be a .raw.md envelope", Obj::new());
+    }
+    if !raw::is_raw_path_in(&rel, &r) {
+        return fail(as_json, 2, "inspect target is a legacy page, not a raw envelope", Obj::new());
     }
     let env = read_env(&r, &rel);
     if let Some(err) = &env.error {

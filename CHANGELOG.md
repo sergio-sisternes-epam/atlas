@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Fixed the v0.14 to v0.15 migration for stores that hold ordinary pages named
+  `*.raw.md`. The suffix was not reserved before v0.15.0. A `*.raw.md` file
+  that was present continuously from before raw capture was first enabled, has
+  no admission receipt and is not `type: raw` is now a *legacy page*: an
+  ordinary page for compile, validate, references (`relates_to`, links),
+  `atlas mv` and `atlas evidence`. Compile reports each one as the
+  non-blocking `RAW-LEGACY-PAGE` warning. Renaming or deleting a legacy page,
+  and history commits that touched only legacy pages, no longer raise
+  `RAW-MUTATED`. The cut-off is the first commit on the first-parent history
+  that enabled `capabilities.raw` in the contract files. It is decided by
+  ancestry, never by dates, and it fails closed on shallow clones. Real raw
+  evidence keeps its full protection. See
+  "Upgrade a store" guide (`.apm/docs/src/content/docs/guides/upgrade-a-store.md`).
+  Recall, projection and `atlas jdex migrate` still exclude legacy pages by
+  suffix until you rename them to `.memory.md`.
+
 ## 0.15.0 - 2026-12-28
 
 Store contract 0.14.0.

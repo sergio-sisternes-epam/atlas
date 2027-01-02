@@ -166,7 +166,6 @@ pub fn raw_edges(root: &Path, page_rel: &str, meta: &Obj) -> Vec<RawEdge> {
         if kind != "derived_from" || !target.split('#').next().unwrap_or("").ends_with(".raw.md") {
             continue;
         }
-        ordinal += 1;
         let cross = target.starts_with("atlas://") || target.contains("://");
         let mut resolved = if cross {
             None
@@ -191,6 +190,12 @@ pub fn raw_edges(root: &Path, page_rel: &str, meta: &Obj) -> Vec<RawEdge> {
                 }
             }
         }
+        if let Some(r) = &resolved
+            && crate::core::legacy_raw::legacy_pages(root).contains(r)
+        {
+            continue;
+        }
+        ordinal += 1;
         let selector = match item.get("selector") {
             Some(Value::Object(s)) => s.clone(),
             None | Some(Value::Null) => Obj::new(),

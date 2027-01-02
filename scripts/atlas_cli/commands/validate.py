@@ -247,6 +247,9 @@ def _folders_needing_index(root: Path, staging_dir: str) -> list[Path]:
     """Dirs that contain concept .md files (not only index/log) should have index.md."""
     need: list[Path] = []
     skip_top = {staging_dir, "templates", "mesh", ".atlas-index", ".atlas", "schema.d"}
+    from ..core.legacy_raw import legacy_pages
+
+    legacy = legacy_pages(root)
     for d in sorted(root.rglob("*")):
         if not d.is_dir():
             continue
@@ -261,7 +264,8 @@ def _folders_needing_index(root: Path, staging_dir: str) -> list[Path]:
         leaves = [
             f
             for f in d.iterdir()
-            if f.is_file() and f.suffix == ".md" and f.name not in RESERVED and not f.name.endswith(".raw.md")
+            if f.is_file() and f.suffix == ".md" and f.name not in RESERVED
+            and (not f.name.endswith(".raw.md") or f.relative_to(root).as_posix() in legacy)
         ]
         if leaves and not (d / "index.md").is_file():
             need.append(d)
@@ -302,8 +306,9 @@ def _check_relates_to(root: Path, path: Path, meta: dict) -> list[dict]:
         if str(item.get("kind") or item.get("role") or "").strip() == "derived_from" and target.endswith(".raw.md"):
             from ..core.provenance import raw_edges
 
-            if raw_edges(root, rel(root, path), {"relates_to": [item]})[0].resolved is not None:
-                continue
+            edges = raw_edges(root, rel(root, path), {"relates_to": [item]})
+            if edges and edges[0].resolved is not None:
+                continue  # a legacy *.raw.md page has no raw edge and is checked as an ordinary path below
         cand = (root / target).resolve()
         if not cand.exists():
             issues.append(
@@ -563,8 +568,11 @@ def _unknown_atlas_uri_warnings(root: Path) -> list[dict]:
     schema, _ = load_schema(root)
     version = schema_version(schema) if schema else "1.0"
     captures = store_raw_captures(root)
+    from ..core.legacy_raw import legacy_pages
+
+    legacy = legacy_pages(root)
     for path in root.rglob("*.md"):
-        if path.name.endswith(".raw.md") or _raw_evidence_page(root, path, version, captures):
+        if (path.name.endswith(".raw.md") and path.relative_to(root).as_posix() not in legacy) or _raw_evidence_page(root, path, version, captures):
             continue
         try:
             text = path.read_text(encoding="utf-8")

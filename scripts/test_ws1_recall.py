@@ -35,9 +35,9 @@ class RecallAccess(TmpCase):
         with patch.object(search.shutil, "which", return_value="rg"), patch.object(search.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess([], 1, "", "")
             search._grep_search(root, "rawsentinel", "staging", 10, False, gate=lambda _: False)
-            run.assert_not_called()
+            self.assertEqual([c for c in run.call_args_list if c.args[0][0] == "rg"], [])
             search._grep_search(root, "rawsentinel", "staging", 10, False, gate=lambda p: p == "notes/allowed.md")
-            argv = run.call_args.args[0]
+            argv = [c.args[0] for c in run.call_args_list if c.args[0][0] == "rg"][-1]
             self.assertEqual(argv[argv.index("rawsentinel") + 1:], [str(active)])
 
     def test_bounded_header_raw_aliases_and_stale_fts_generation(self):

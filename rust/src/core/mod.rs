@@ -40,6 +40,7 @@ pub mod provenance;
 pub mod pycasefold;
 pub mod pyhtml;
 pub mod pyval;
+pub mod legacy_raw;
 pub mod raw;
 pub mod recall;
 pub mod recall_config;

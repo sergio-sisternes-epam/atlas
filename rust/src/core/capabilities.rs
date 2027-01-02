@@ -27,10 +27,11 @@ pub const RAW_GITATTRIBUTES: [&str; 2] = [
 ];
 
 /// New compile warnings that never change the exit code.
-pub const NON_BLOCKING_CODES: [&str; 6] = [
+pub const NON_BLOCKING_CODES: [&str; 7] = [
     "JDEX-MIGRATION-PENDING",
     "JDEX-POLICY-UNKNOWN",
     "RAW-ORPHAN",
+    "RAW-LEGACY-PAGE",
     "SELECTOR-OVERLAP",
     "REDIRECT-CHAIN",
     "JDEX-RULE",

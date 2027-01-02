@@ -458,6 +458,7 @@ pub fn iter_raw_files(
     let mut envelopes = Vec::new();
     let mut payloads = Vec::new();
     let captures = check_type.then(|| crate::core::paths::store_raw_captures(root, false));
+    let legacy = crate::core::legacy_raw::legacy_pages(root);
     let staging = Path::new(staging_dir).components().collect::<PathBuf>();
     crate::core::projection::os_walk(root, &mut |here, dirnames, filenames| {
         let rel_dir = here.strip_prefix(root).map(Path::to_path_buf).unwrap_or_default();
@@ -472,7 +473,9 @@ pub fn iter_raw_files(
                 format!("{}/{name}", rel_dir.to_string_lossy().replace('\\', "/"))
             };
             if name.ends_with(".raw.md") {
-                envelopes.push(rel);
+                if !legacy.contains(&rel) {
+                    envelopes.push(rel);
+                }
             } else if name.ends_with(".raw.blob") {
                 payloads.push(rel);
             } else if let Some(captures) = &captures
@@ -504,6 +507,15 @@ pub fn iter_raw_files(
 pub fn is_raw_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or("");
     name.ends_with(".raw.md") || name.ends_with(".raw.blob")
+}
+
+/// `is_raw_path(path, root)`: a legacy `*.raw.md` page is an ordinary page.
+pub fn is_raw_path_in(path: &str, root: &Path) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("");
+    if name.ends_with(".raw.md") && crate::core::legacy_raw::legacy_pages(root).contains(path) {
+        return false;
+    }
+    is_raw_path(path)
 }
 
 // ---------------------------------------------------------------- receipts
@@ -877,10 +889,12 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
     let receipts_spec = format!(":(glob){RECEIPTS_DIR}/**/*.receipt.json");
     let specs = [":(glob)**/*.raw.md", ":(glob)**/*.raw.blob", receipts_spec.as_str()];
     let mut log_args = vec![
+        "--no-replace-objects",
         "-c",
         "core.quotepath=off",
         "log",
         "--first-parent",
+        "--full-history",
         "-m",
         "--diff-merges=first-parent",
         "--format=@@%H",
@@ -943,19 +957,28 @@ pub fn mutation_problems(root: &Path) -> Vec<(String, String)> {
             )];
         }
     };
+    let analysis = crate::core::legacy_raw::analyse(root);
+    let legacy = &analysis.exempt_paths;
     let mut commit = String::new();
     for line in crate::util::splitlines(&log) {
         if let Some(rest) = line.strip_prefix("@@") {
-            commit = first_chars(rest, 10);
+            commit = rest.to_string();
             continue;
         }
-        problems.extend(status_problem(line, &format!("commit {commit}")));
+        let path = if line.contains('\t') { line.split('\t').nth(1).unwrap_or("") } else { "" };
+        if analysis.scan.events.contains(&(commit.clone(), path.to_string())) && legacy.contains(path) {
+            continue;
+        }
+        problems.extend(status_problem(line, &format!("commit {}", first_chars(&commit, 10))));
     }
-    for line in crate::util::splitlines(&staged) {
-        problems.extend(status_problem(line, "index"));
-    }
-    for line in crate::util::splitlines(&wt) {
-        problems.extend(status_problem(line, "working tree"));
+    for (where_, text) in [("index", &staged), ("working tree", &wt)] {
+        for line in crate::util::splitlines(text) {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() > 1 && legacy.contains(parts[1]) && analysis.scan.live.contains(parts[1]) {
+                continue;
+            }
+            problems.extend(status_problem(line, where_));
+        }
     }
     problems
 }
@@ -1774,6 +1797,25 @@ pub fn validate_store(
             .collect()
     };
     let (envelopes, payloads) = iter_raw_files(root, include_staging, staging_dir, true);
+    let staging_rel = Path::new(staging_dir).components().collect::<PathBuf>();
+    let legacy: Vec<String> = crate::core::legacy_raw::legacy_pages(root)
+        .into_iter()
+        .filter(|p| include_staging || !Path::new(p).starts_with(&staging_rel))
+        .collect();
+    if !legacy.is_empty() {
+        let message = crate::core::legacy_raw::finding_message(root);
+        for path in &legacy {
+            report.add(finding(
+                crate::core::legacy_raw::LEGACY_CODE,
+                "warning",
+                path,
+                &message,
+                store_key,
+                Some(false),
+                Obj::new(),
+            ));
+        }
+    }
     if envelopes.is_empty() && payloads.is_empty() && !enabled {
         for (path, msg) in mutations() {
             report.add(finding(

@@ -205,13 +205,19 @@ fn raw_inodes(
                 }
             });
         }
+        let legacy = crate::core::legacy_raw::legacy_pages(root);
         incomplete |= !paths::os_walk_checked(root, &mut |folder, dirs, files| {
             dirs.retain(|d| {
                 let p = folder.join(d);
                 !forbidden_path(&p) && d != ".git" && d != ".atlas" && !paths::is_symlink_entry(&p)
             });
             for name in files {
-                let evidence = name.ends_with(".raw.md") || name.ends_with(".raw.blob");
+                let legacy_page = name.ends_with(".raw.md")
+                    && folder
+                        .strip_prefix(root)
+                        .map(|r| legacy.contains(&r.join(name).to_string_lossy().replace('\\', "/")))
+                        .unwrap_or(false);
+                let evidence = (name.ends_with(".raw.md") && !legacy_page) || name.ends_with(".raw.blob");
                 if !evidence && !name.ends_with(".md") {
                     continue;
                 }
@@ -438,6 +444,7 @@ pub fn refs_in(store_root: &Path, store_id: &str, opts: RefsIn<'_>) -> Result<Ve
         }
     };
     pyutil::sort_paths(&mut found);
+    let legacy_set = crate::core::legacy_raw::legacy_pages(base);
     for path in found {
         let relp = path.strip_prefix(base).unwrap_or(&path);
         let first = relp
@@ -445,7 +452,10 @@ pub fn refs_in(store_root: &Path, store_id: &str, opts: RefsIn<'_>) -> Result<Ve
             .next()
             .map(|c| c.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if is_forbidden(&path) || first == ".git" || first == ".atlas" || file_name(&path).ends_with(".raw.md") {
+        if is_forbidden(&path) || first == ".git" || first == ".atlas" {
+            continue;
+        }
+        if file_name(&path).ends_with(".raw.md") && !legacy_set.contains(&relp.to_string_lossy().replace('\\', "/")) {
             continue;
         }
         let st = match fsx::lstat(&path) {

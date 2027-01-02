@@ -249,8 +249,13 @@ def raw_alias(root: Path, path: Path, captures=None) -> bool:
     ``captures`` (an ``xref.RawCaptures``) lets one walk share an inventory;
     by default store scope inventories ``root`` and its permitted mesh members.
     """
-    if path.resolve().name.endswith((".raw.md", ".raw.blob")):
-        return True
+    resolved = path.resolve()
+    if resolved.name.endswith((".raw.md", ".raw.blob")):
+        from .legacy_raw import legacy_rel
+
+        # A legacy page (predates the reserved suffix) is an ordinary page.
+        if not (resolved.name.endswith(".raw.md") and legacy_rel(root, resolved)):
+            return True
     info = path.stat()
     if info.st_nlink > 1:
         mesh_alias = _MESH_RAW_ALIAS.get()
@@ -296,6 +301,12 @@ def walk_tops(root: Path, staging_dir: str = DEFAULT_STAGING) -> list[Path]:
     return tops
 
 
+def _legacy_page(root: Path, path: Path) -> bool:
+    from .legacy_raw import legacy_rel
+
+    return legacy_rel(root, path) is not None
+
+
 def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
     """Yield concept markdown files (skip staging, templates, mesh, index artifacts).
 
@@ -321,7 +332,9 @@ def iter_concept_md(root: Path, staging_dir: str = DEFAULT_STAGING):
         if mesh:
             dirnames[:] = [d for d in dirnames if not is_symlink_entry(here / d)]
         # Raw envelopes (*.raw.md) are evidence, never concept pages.
-        found.extend(here / name for name in filenames if name.endswith(".md") and not name.endswith(".raw.md"))
+        for name in filenames:
+            if name.endswith(".md") and (not name.endswith(".raw.md") or _legacy_page(root, here / name)):
+                found.append(here / name)
     for path in sorted(found):
         if mesh and is_symlink_entry(path):
             continue

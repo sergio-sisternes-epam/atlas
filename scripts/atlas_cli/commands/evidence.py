@@ -177,7 +177,7 @@ def show(page: str, root: str | None, edge: int | None, max_tokens: int | None, 
 
 def _show(r: Path, schema: dict[str, Any], page: str, n: int, max_tokens: int, fetch: bool, as_json: bool) -> int:
     page_rel = _page_rel(r, page)
-    if raw.is_raw_path(page_rel):
+    if raw.is_raw_path(page_rel, r):
         raise EvidenceError(2, "evidence starts from a memory page, not a raw file")
     try:
         manifest = eligibility.compute(r, schema)
@@ -254,6 +254,8 @@ def selector(raw_path: str, root: str | None, lines: str | None, pages: str | No
         rel = _page_rel(r, raw_path)
         if not rel.endswith(".raw.md"):
             raise EvidenceError(2, "selector target must be a .raw.md envelope")
+        if not raw.is_raw_path(rel, r):
+            raise EvidenceError(2, "selector target is a legacy page, not a raw envelope")
         schema, err = load_schema(r)
         if schema is None:
             raise EvidenceError(2, err or "missing contract")
@@ -314,6 +316,8 @@ def inspect(raw_path: str, root: str | None, allowed_signers: str | None, as_jso
         return _fail(as_json, 3, "staging evidence is not eligible")
     if not rel.endswith(".raw.md"):
         return _fail(as_json, 2, "inspect target must be a .raw.md envelope")
+    if not raw.is_raw_path(rel, r):
+        return _fail(as_json, 2, "inspect target is a legacy page, not a raw envelope")
     env = raw.read_envelope(r, rel)
     if env.error:
         return _fail(as_json, 4, f"envelope invalid: {env.error}")

@@ -634,7 +634,9 @@ pub fn raw_alias(root: &Path, path: &Path, captures: Option<&RawCaptures>) -> Re
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name.ends_with(".raw.md") || name.ends_with(".raw.blob") {
+    if (name.ends_with(".raw.md") || name.ends_with(".raw.blob"))
+        && !(name.ends_with(".raw.md") && crate::core::legacy_raw::legacy_rel(root, path).is_some())
+    {
         return Ok(true);
     }
     let info = crate::fsx::stat(path).map_err(|e| AliasError::Os(crate::core::jsonutil::oserror(&e, path)))?;
@@ -750,7 +752,7 @@ pub fn iter_concept_md(root: &Path, staging_dir: &str) -> Vec<PathBuf> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        n.ends_with(".md") && !n.ends_with(".raw.md")
+        n.ends_with(".md") && (!n.ends_with(".raw.md") || crate::core::legacy_raw::legacy_rel(root, p).is_some())
     });
     found.sort();
     found
